@@ -27,8 +27,17 @@ def _image_tools_digest(tools):
         'linux-apfs-rw': tools['linux-apfs-rw']['commit'],
         'guest': [tools['guest']['release'], *(deb['sha256'] for deb in tools['guest']['debs'])],
     }
-    state.update(json.dumps(meta, sort_keys=True).encode())
     files = ['image/apfs_vm.py', 'image/packed_ramdisk.py']
+    if sys.platform == 'darwin':
+        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
+        files.extend(('image/system_disk.py', 'image/apfs-tools/scripts/apfs-add-volumes.py'))
+        files.append('image/patches/apfsprogs-darwin.patch')
+        meta['guest'] = [tools['guest-arm64']['release'], *(deb['sha256'] for deb in tools['guest-arm64']['debs'])]
+        kit = os.environ.get('APFS_GUEST_KIT')
+        if kit:
+            for name in ('apfs.ko', 'apfsck', 'vmlinuz'):
+                meta.setdefault('kit', []).append(hashlib.sha256((Path(kit) / name).read_bytes()).hexdigest())
+    state.update(json.dumps(meta, sort_keys=True).encode())
     files += ['image/' + p for name in ('apfsprogs', 'linux-apfs-rw') for p in tools[name].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (REPO / rel).read_bytes() + b'\0')
@@ -177,9 +186,15 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None, cry
             verify_apple_file(path, want, f'Wrong {name} digest; supply the pinned input at {local}')
             images[comp] = path
 
+    tools = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
+    if sys.platform == 'darwin' and not os.environ.get('APFS_GUEST_KIT'):
+        # The arm64 helper guest kit (tools/apfs-guest-kit) lives beside the other inputs; it keys the disk cache.
+        kit = inputs / ('apfs-guest-kit-' + tools['guest-arm64']['release'])
+        if (kit / 'release').is_file():
+            os.environ['APFS_GUEST_KIT'] = str(kit)
+    kit = os.environ.get('APFS_GUEST_KIT', inputs / ('apfs-guest-kit-' + tools['guest-arm64']['release']))
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     need_headers = not os.environ.get('APFS_PREBUILT_DIR')
-    tools = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
     for name in ('apfsprogs', 'linux-apfs-rw'):
         pin = tools[name]
         archive = inputs / (name + '-' + pin['commit'][:8] + '.tar.gz')
@@ -187,7 +202,11 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None, cry
             env[pin['archive_env']] = str(archive)
 
     def run_volume(volume, extra_args=()):
-        env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest'], need_headers=need_headers))
+        if sys.platform != 'darwin':
+            env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest'], need_headers=need_headers))
+        elif volume == 'Disk' and not env.get('APFS_GUEST_KIT'):
+            raise SystemExit(f'macOS: no APFS helper guest kit at {kit}: build it with tools/apfs-guest-kit '
+                             'on arm64 Linux, or set APFS_GUEST_KIT')
         command = [sys.executable, IMAGE / 'build_volumes.py', volume, cache, work]
         if recipe:
             command += ['--recipe', recipe.resolve()]

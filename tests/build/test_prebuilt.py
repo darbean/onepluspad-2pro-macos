@@ -144,7 +144,7 @@ class PrebuiltTests(unittest.TestCase):
             # Hydrate into a brand-new output directory (zero Xcode, zero sources).
             hydrated = root / 'hydrated-out'
             host_tools = self.prebuilt['hydrate'](str(dist), inputs, hydrated, self.build)
-            self.assertEqual(host_tools, hydrated / 'prebuilt-host-tools')
+            self.assertEqual(host_tools, (hydrated / 'prebuilt-host-tools').resolve())
 
             # The installation environment is a release asset of its own, listed with the archives' digests.
             boot = tarfile.open(fileobj=__import__('io').BytesIO(subprocess.run(
@@ -184,7 +184,8 @@ class PrebuiltTests(unittest.TestCase):
             # Verify apfs_vm.Tools and trust_gate.prepare_scanner honor APFS_PREBUILT_DIR and reject tampering.
             import apfs_vm
             import trust_gate
-            with patch.dict(os.environ, {'APFS_PREBUILT_DIR': str(host_tools)}):
+            with patch.dict(os.environ, {'APFS_PREBUILT_DIR': str(host_tools)}), \
+                 patch.object(apfs_vm, 'DARWIN', False), patch.object(sys, 'platform', 'linux'):
                 tools = apfs_vm.Tools(root / 'vm-work')
                 self.assertEqual(tools.mkapfs(), host_tools / 'mkapfs')
                 self.assertEqual(tools.apfsck(), host_tools / 'apfsck')
@@ -276,6 +277,7 @@ class PrebuiltTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'does not match this repository checkout'):
                 self.prebuilt['hydrate'](str(dist), inputs, root / 'out', self.build)
 
+    @unittest.skipIf(sys.platform == 'darwin', 'macOS prebuilt builds still need the native APFS toolchain')
     def test_preflight_prebuilt_mode_skips_xcode_kdk_compilers_and_docker(self):
         preflight = runpy.run_path(str(REPO / 'tools/build-support/preflight.py'))
         with tempfile.TemporaryDirectory() as tmp:

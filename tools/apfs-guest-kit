@@ -1,0 +1,80 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build the arm64 APFS helper guest kit a macOS host needs for the system disk (image/apfs_vm.py, APFS_GUEST_KIT).
+#
+# Run as root on arm64 Linux with mmdebstrap (an Ubuntu VM on the Mac does). It makes an Ubuntu 24.04 arm64 root,
+# unpacks the kernel pinned in pins/image-tools.lock.toml [guest-arm64] and builds there, with the same code a Linux
+# host uses: apfs.ko against that kernel's headers, the guest's apfsck, a static busybox and GNU tar with its
+# libraries. Copy OUT to INPUTS/apfs-guest-kit-RELEASE on the Mac.
+#
+#   sudo tools/apfs-guest-kit OUT
+set -euo pipefail
+[ $# = 1 ] || { echo "usage: $0 OUT" >&2; exit 2; }
+[ "$(uname -m)" = aarch64 ] || { echo "$0: needs arm64 Linux" >&2; exit 1; }
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+OUT=$(realpath -m "$1")
+ROOT=${APFS_KIT_ROOT:-/var/tmp/apfs-guest-kit-root}
+DEBS=${APFS_KIT_DEBS:-/var/tmp/apfs-guest-kit-debs}
+LOCK=$REPO/pins/image-tools.lock.toml
+pin() { python3 -c 'import sys,tomllib;g=tomllib.load(open(sys.argv[1],"rb"))["guest-arm64"];exec(sys.argv[2])' "$LOCK" "$1"; }
+RELEASE=$(pin 'print(g["release"])')
+SUITE=$(pin 'print(g["suite"])')
+MIRROR=$(pin 'print(g["mirror"])')
+
+if [ ! -L "$ROOT/lib" ] || [ ! -x "$ROOT/usr/bin/python3" ]; then
+    rm -rf "$ROOT"
+    mmdebstrap --variant=minbase --architectures=arm64 \
+        --include=gcc,make,busybox-static,tar,file,libc6-dev,ca-certificates,git,patch,python3,bc,flex,bison,libelf1t64,cpio,kmod \
+        "$SUITE" "$ROOT" "deb $MIRROR $SUITE main universe" "deb $MIRROR $SUITE-updates main universe"
+fi
+
+mkdir -p "$DEBS"
+pin 'for d in g["debs"]: print(d["filename"], d["url"], d["sha256"])' |
+while read -r name url sha; do
+    deb=$DEBS/$name
+    [ -f "$deb" ] || curl -fsSL -o "$deb.part" "$url" && { [ -f "$deb" ] || mv "$deb.part" "$deb"; }
+    echo "$sha  $deb" | sha256sum -c --quiet
+    # Unpack beside the root, then merge: dpkg-deb -x would replace the usrmerge /lib link with a directory.
+    x=$(mktemp -d)
+    dpkg-deb -x "$deb" "$x"
+    tar -C "$x" -cf - . | tar -C "$ROOT" -xf - --keep-directory-symlink
+    rm -rf "$x"
+done
+
+cp /etc/resolv.conf "$ROOT/etc/resolv.conf"
+mkdir -p "$ROOT/repo" "$ROOT/work"
+mountpoint -q "$ROOT/repo" || mount --bind "$REPO" "$ROOT/repo"
+mountpoint -q "$ROOT/proc" || mount -t proc proc "$ROOT/proc"
+mountpoint -q "$ROOT/dev" || mount --bind /dev "$ROOT/dev"
+trap 'umount "$ROOT/repo" "$ROOT/proc" "$ROOT/dev" 2>/dev/null || true' EXIT
+
+cat > "$ROOT/work/kit.py" <<'PY'
+import shutil, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, '/repo/image')
+import apfs_vm
+release = sys.argv[1]
+out = Path('/work/kit')
+if out.exists():
+    shutil.rmtree(out)
+(out / 'root').mkdir(parents=True)
+tools = apfs_vm.Tools('/work', release)
+shutil.copy2(tools.module(), out / 'apfs.ko')
+shutil.copy2(tools.apfsck(), out / 'apfsck')
+shutil.copy2(tools.kernel(), out / 'vmlinuz')
+busybox = shutil.which('busybox')
+assert 'statically linked' in subprocess.check_output(['file', '-L', busybox], text=True)
+shutil.copy2(busybox, out / 'root/busybox')
+for guest, binary in apfs_vm._binaries().items():
+    # The helper scripts call /usr/bin/tar; in the root shutil.which may find the usrmerge /bin copy.
+    guest = '/usr/bin/tar' if Path(guest).name == 'tar' else guest
+    target = out / 'root' / guest.lstrip('/')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, target)
+(out / 'release').write_text(release + '\n')
+PY
+chroot "$ROOT" /usr/bin/python3 /work/kit.py "$RELEASE"
+rm -rf "$OUT"
+cp -a "$ROOT/work/kit" "$OUT"
+(cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+echo "$OUT: guest kit for $RELEASE"

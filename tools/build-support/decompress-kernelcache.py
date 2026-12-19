@@ -12,13 +12,22 @@ import ctypes
 import ctypes.util
 import hashlib
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
 def decode_lzfse(payload):
-    name = ctypes.util.find_library('lzfse') or 'liblzfse.so.1'
-    lib = ctypes.CDLL(name)
+    name = ctypes.util.find_library('lzfse')
+    if name is None and Path('/usr/bin/compression_tool').is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            packed, raw = Path(tmp) / 'in.lzfse', Path(tmp) / 'out.raw'
+            packed.write_bytes(payload)
+            subprocess.run(['/usr/bin/compression_tool', '-decode', '-a', 'lzfse',
+                            '-i', packed, '-o', raw], check=True)
+            return raw.read_bytes()
+    lib = ctypes.CDLL(name or 'liblzfse.so.1')
     lib.lzfse_decode_scratch_size.restype = ctypes.c_size_t
     lib.lzfse_decode_buffer.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t,
