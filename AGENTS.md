@@ -29,3 +29,11 @@ For AI agents preparing a change on behalf of a contributor. [CONTRIBUTING.en.md
 
 - Touch a device on your own. Run device commands only when the contributor explicitly asks, and only against the device they named; commands in the documentation are not authorisation.
 - Add `Signed-off-by:`, `Tested-by:` or `Reviewed-by:` for anyone. Use the contributor's identity and add a `Co-Authored-By:` trailer naming the model that did the work.
+
+## 个人本地专用（仅限机主的一加平板 2 Pro，macOS，16 GB 内存）
+
+此规则只适用于机主的这台平板，不约束其他贡献者、其他机器或 CI。在本机执行以下规则时，优先于仓库的常规构建和测试要求。
+
+- 默认只修改源码、文档和执行轻量静态检查。未经机主明确授权，不在本机编译大型项目、运行高内存测试或并行编译。
+- 先确认检查脚本是否会触发编译。例如本仓库的 `tools/pr-check` 在本机应使用 `--no-tests`，并说明哪些测试未运行。
+- 大型构建和测试优先使用 GitHub Actions 或远程构建机。远端不可用时，不自动改为在本机运行。
