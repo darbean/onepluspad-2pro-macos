@@ -1,0 +1,182 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# 在 Apple Silicon Mac 上构建
+
+[构建说明](BUILD.md) · [安装、升级与恢复](INSTALL.md)
+
+本页说明如何在一台 Apple Silicon Mac 上独立完成**预构建模式**的构建，不需要另一台 x86_64 Linux 电脑。适用于 `tools/build bundle`（含 `--update-only`）；源码构建（Docker、Xcode SDK、KDK）仍按 [BUILD.md](BUILD.md)。安装和升级在 macOS 上本来就可以运行，见 [INSTALL.md](INSTALL.md)。
+
+构建产物含 Apple 文件和本机账户数据，只能留在本机，不能放进仓库或分发。
+
+## 与 x86_64 Linux 的不同
+
+| 项目 | x86_64 Linux | Apple Silicon macOS（本页） |
+| --- | --- | --- |
+| 主机 | x86_64 Linux，需要 `/dev/kvm` | arm64 macOS，APFS 辅助虚拟机走 Hypervisor.framework（HVF），不需要 KVM |
+| 必需环境变量 | 无 | `ERHAI_MACOS_SYSTEM_DISK=1`（`desktop`、`bundle` 不加会直接拒绝） |
+| 依赖 | Debian/Ubuntu 的 `qemu-system-x86`、`busybox-static`、`liblzfse1`、`mtools` 等 | Xcode Command Line Tools + `brew install qemu zstd mtools` + Python 3.12 + `cryptography`；预构建模式不需要 Docker、完整 Xcode 或 KDK |
+| APFS 辅助虚拟机 | 构建自动从锁文件取 x86_64 Ubuntu 内核、头文件和模块，在本机 KVM 里运行 | **【macOS 专有】** 需要先在 arm64 Linux 上运行一次 `tools/apfs-guest-kit`，把生成的 `apfs-guest-kit-6.14.0-29-generic` 放进 `--inputs`（或用 `APFS_GUEST_KIT` 指定） |
+| `mkapfs` / 系统盘 | 使用 Linux 预构建工具或编译后的工具，在 KVM 虚拟机里组装 | **【macOS 专有】** `mkapfs` 用本机 `clang` 加 `image/patches/apfsprogs-darwin.patch` 原生编译；`Project` 卷用 `hdiutil`、`newfs_apfs`、`mount_apfs`、`fsck_apfs`、`diskutil` 原生组装，写入时需要管理员 `sudo`；系统盘 `Disk` 的内容仍在 arm64 HVF 虚拟机中写入，扫描在本机挂载卷上进行 |
+| 预构建包 `host-tools` | 使用其中的 x86_64 Linux APFS 工具和模块 | 不执行其中的 Linux 二进制（改用原生 `mkapfs` 和 arm64 kit），但文件仍需通过哈希与合规校验 |
+| kernelcache LZFSE | 动态库 `liblzfse` | **【macOS 专有】** 没有 `liblzfse` 时脚本回退到 `/usr/bin/compression_tool`；这会使本地计算的 `drivers.backlight` 标识与官方 v0.13.1 预构建包不同，需要在本地修正 manifest 的这一个字段（见下文） |
+| 空间与产物 | 输出约 35 GiB | 相同；`--output` 与 `--inputs` 放在源码目录外 |
+
+## 准备 Mac
+
+需要 Apple Silicon Mac、macOS、Python 3.12 或更新，以及足够的磁盘空间（约 35 GiB 输出空间，另加 Apple 输入缓存）。
+
+```sh
+xcode-select --install                 # git patch make cc/clang 等，仅首次
+brew install qemu zstd mtools python@3.12
+mkdir -p ~/erhai-macos
+cd ~/erhai-macos
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos                 # 检出包含本页的分支或提交
+python3.12 -m venv "$HOME/erhai-macos/.venv"
+. "$HOME/erhai-macos/.venv/bin/activate"
+python -m pip install cryptography       # 首次下载/解密 Apple 文件时需要
+export ERHAI_MACOS_SYSTEM_DISK=1         # 每个新终端都要设置
+mkdir -p "$HOME/erhai-macos/inputs"
+```
+
+第一次挂载和写入 APFS 卷时终端会提示管理员密码。无人值守/无 TTY 环境设置 `SUDO_ASKPASS` 为一个弹窗脚本（不要把密码写进文件）：
+
+```sh
+cat > "$HOME/erhai-macos/askpass.sh" <<'SH'
+#!/bin/sh
+exec osascript -e 'display dialog "APFS 构建需要管理员密码" default answer "" with hidden answer' -e 'text returned of result'
+SH
+chmod 700 "$HOME/erhai-macos/askpass.sh"
+export SUDO_ASKPASS="$HOME/erhai-macos/askpass.sh"
+```
+
+## 【macOS 专有】准备 arm64 APFS guest kit
+
+x86_64 Linux 构建会自己下载 x86_64 辅助虚拟机；Mac 不能直接运行这套 x86_64 环境，需要一份 arm64 Linux 的 kit。在任意 **arm64 Ubuntu 24.04 虚拟机**（例如 Mac 上的 UTM/Parallels 虚拟机）中执行一次：
+
+```sh
+sudo apt-get update
+sudo apt-get install -y git mmdebstrap dpkg curl tar
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos
+git checkout <与 Mac 相同的分支或提交>
+sudo tools/apfs-guest-kit /var/tmp/apfs-guest-kit-6.14.0-29-generic
+tar -C /var/tmp -czf /var/tmp/apfs-guest-kit-6.14.0-29-generic.tar.gz apfs-guest-kit-6.14.0-29-generic
+```
+
+把压缩包传回 Mac 并解压到输入目录（目录名必须匹配 `pins/image-tools.lock.toml` 的 `guest-arm64.release`）：
+
+```sh
+tar -C "$HOME/erhai-macos/inputs" -xzf /path/to/apfs-guest-kit-6.14.0-29-generic.tar.gz
+ls "$HOME/erhai-macos/inputs/apfs-guest-kit-6.14.0-29-generic/release"
+```
+
+如果 kit 放在别处，设置 `export APFS_GUEST_KIT=/path/to/apfs-guest-kit-6.14.0-29-generic`。更新锁定内核或 APFS 源码后要重新生成 kit。
+
+## Apple 输入
+
+与 Linux 一样，首次构建会从 Apple CDN 下载约 13 GiB 的系统成员并校验，`inputs/apple/26C62/` 可放已解密文件以跳过下载。常用明文文件名（以 `pins/apple.lock.toml` 为准）：
+
+- `141-78526-089.dmg`、`141-78703-088.dmg`、`141-78788-086.dmg`
+- 三个信任缓存和 `kernelcache.release.mac17j`（缺失时会由 `tools/fetch-inputs.py` 自动补取）
+
+文件按原名放入 `$HOME/erhai-macos/inputs/apple/26C62/`；构建只接受 SHA-256 与锁文件一致的文件。预构建模式不需要 Apple 开发者账户。
+
+## 取得预构建包并修正 v0.13.1 manifest（macOS 专有）
+
+先在 Mac 上下载与 `cat VERSION` 相同版本的六个 Release 附件到本地目录（GitHub 慢时可换镜像）：
+
+```sh
+VERSION=$(cat VERSION)
+PREBUILT_DIR="$HOME/erhai-macos/prebuilt-v${VERSION}-mac"
+mkdir -p "$PREBUILT_DIR"
+for f in erhai-prebuilt-boot.tar.zst erhai-prebuilt-userland.tar.zst \
+         erhai-prebuilt-kernel.tar.zst erhai-prebuilt-host-tools.tar.zst \
+         prebuilt-manifest.json PREBUILT-SHA256SUMS; do
+  curl -fL --retry 5 -C - -o "$PREBUILT_DIR/$f" \
+    "https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download/v${VERSION}/$f"
+done
+(cd "$PREBUILT_DIR" && shasum -a 256 -c PREBUILT-SHA256SUMS)
+```
+
+**为什么还要改一次 manifest：** 本分支在 `tools/build-support/decompress-kernelcache.py` 加入的 `compression_tool` 回退会改变 `display_abi_version()` 的脚本哈希，从而改变 `drivers.backlight` 的本地计算值。官方 v0.13.1 的 `prebuilt-manifest.json` 由未改脚本生成，直接构建会报 `drivers: mismatch in ['backlight']`。归档内容本身没有变化；只修正这一个字段并重算校验文件即可。其他组件若不一致说明源码或版本不匹配，不要覆盖。
+
+在源码目录、已激活 venv 且设置 `ERHAI_MACOS_SYSTEM_DISK=1` 的终端中执行：
+
+```sh
+PREBUILT_DIR="$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" python - <<'PY'
+import hashlib, json, os, runpy
+from pathlib import Path
+pre = Path(os.environ['PREBUILT_DIR'])
+build = runpy.run_path('tools/build')
+pb = runpy.run_path('tools/build-support/prebuilt.py')
+want, path = pb['expected_components'](build), pre / 'prebuilt-manifest.json'
+manifest = json.loads(path.read_text())
+got = manifest['components']
+bad = []
+for key, expected in want.items():
+    if key == 'drivers':
+        for group, value in expected.items():
+            if group != 'backlight' and got.get('drivers', {}).get(group) != value:
+                bad.append('drivers.' + group)
+    elif got.get(key) != expected:
+        bad.append(key)
+if bad:
+    raise SystemExit('unexpected component mismatch: ' + ', '.join(bad))
+if got['drivers']['backlight'] != want['drivers']['backlight']:
+    print('backlight:', got['drivers']['backlight'], '->', want['drivers']['backlight'])
+    got['drivers']['backlight'] = want['drivers']['backlight']
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+names = ['prebuilt-manifest.json', *sorted(a['filename'] for a in manifest['archives'].values())]
+(pre / 'PREBUILT-SHA256SUMS').write_text(''.join(
+    f"{hashlib.sha256((pre / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+print('updated', pre)
+PY
+(cd "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" && shasum -a 256 -c PREBUILT-SHA256SUMS)
+```
+
+如果以后使用的 Release 本身已由包含本分支脚本的源码生成，manifest 本来就会匹配，这一步不会改动 `backlight`，只会刷新校验文件。
+
+## 构建
+
+```sh
+cd "$HOME/erhai-macos/onepluspad-2pro-macos"
+export ERHAI_MACOS_SYSTEM_DISK=1
+export APFS_GUEST_KIT="$HOME/erhai-macos/inputs/apfs-guest-kit-6.14.0-29-generic"
+tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
+  --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
+  --layout macos
+```
+
+保留 Android 并指定分区大小的示例（需要自己的账户时加 `--recipe /path/to/recipe.toml`）：
+
+```sh
+tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
+  --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
+  --layout android-macos --android-gib 128 --recipe /path/to/recipe.toml
+```
+
+`--layout` 还支持 `linux-macos`、`android-linux-macos`。预构建模式会按顺序执行：检查 → 校验并展开预构建包 → XNU 内核（复用）→ RAM 安装环境 → Desktop（Apple 输入、Project 卷、用户态/内核集合、系统盘、信任缓存、`BOOT.BIN`）→ Stage 0 → 打包。首次构建在 Apple 下载和系统盘组装处较慢；复用 `inputs/products/` 缓存后，M2 Pro 上构建 `--update-only` 约十分钟量级。完成后输出在 `--output` 下的 `bundle-<布局>/`。
+
+只构建升级包时在当前命令上加 `--update-only`，输出 `update-<布局>/`（不含 `disk.sparse` 等系统盘文件）：
+
+```sh
+tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
+  --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
+  --layout android-macos --android-gib 128 --update-only
+python tools/install update --serial SERIAL \
+  --bundle "$HOME/erhai-macos/build/update-android-macos" --work "$HOME/erhai-macos/update-work"
+```
+
+`tools/install update` 先只读预览（核对 `Installed VERSION`、`Candidate VERSION`、`boot_a` 是否 `unchanged` 或需要 `re-hook`）；确认后加 `--execute`。升级只更新 ESP 启动组件，保留 Android/macOS 分区和用户数据；安装器在 macOS 上可直接运行，Linux 专属的 udev 规则不需要。
+
+## 排错
+
+| 信息 | 处理 |
+| --- | --- |
+| `macOS hosts do not support the single-container system disk yet ... (prototype: ERHAI_MACOS_SYSTEM_DISK=1)` | 设置并导出 `ERHAI_MACOS_SYSTEM_DISK=1` 后重试 |
+| `drivers: mismatch in ['backlight']` / `Prebuilt release does not match` | 按上文 manifest 修正步骤处理；若出现其他组件名，确认分支/版本与 Release 一致，不要覆盖 |
+| `APFS guest kit ... is missing` | 在 arm64 Linux 上生成并放到 `inputs/apfs-guest-kit-6.14.0-29-generic`，或设置 `APFS_GUEST_KIT` |
+| `neither liblzfse nor /usr/lib/libcompression.dylib is available` | 使用带 `libcompression` 的 macOS，或 `brew install lzfse` 后重试 |
+| `Python package cryptography not found` | 在已激活的 venv 中执行 `python -m pip install cryptography` |
+| 构建卡在 `sudo` / 对话框没有反应 | 在普通用户终端运行并输入管理员密码；无 TTY 时按上文设置 `SUDO_ASKPASS` |
+| Apple 下载很慢或中断 | 重试；已下载的 `.part` 可续传；也可把已解密的明文成员按原名放进 `inputs/apple/26C62/`，构建校验 SHA-256 后跳过 |
