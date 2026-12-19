@@ -26,3 +26,4 @@ unheld-memoryless-colors-left-out.patch
 adreno-830-dont-care-store.patch
 metal-varyings-map-infinities.patch
 mtlb-2-2-optional-extended-header.patch
+macos-qos-test-closure.patch
