@@ -136,6 +136,24 @@ PY
 
 如果以后使用的 Release 本身已由包含本分支脚本的源码生成，manifest 本来就会匹配，这一步不会改动 `backlight`，只会刷新校验文件。
 
+## 修改默认用户名和密码
+
+不指定 `--recipe` 时，构建使用仓库公开的默认账户 `erhai` / `yzddmr6`（自动登录、跳过设置助理），只适合试验；日常使用前应改成自己的账户。**在构建前**在仓库外写一个 recipe（例如 `$HOME/erhai-macos/account.toml`）：
+
+```toml
+[settings]
+user = "myname"
+password = "replace-with-your-password"
+auto_login = true
+accessibility_keyboard = true
+skip_setup = true
+```
+
+- `user` 必须以小写字母开头，只含小写字母、数字、下划线，最长 31 个字符；`password` 不能为空且不能包含 NUL。
+- 只要传了 `--recipe`，默认设置就**不会合并**：`auto_login`、`accessibility_keyboard`、`skip_setup` 等未写的键不会补默认值，不需要的键可省略。语言、时区、Wi‑Fi 国家码和额外文件见[自定义账户与文件](BUILD.md#自定义账户与文件)。
+- 构建时加 `--recipe "$HOME/erhai-macos/account.toml"`（`volumes`、`desktop`、`bundle` 都接受）。recipe 含明文密码，请放在私密目录（`chmod 600`），不要提交到仓库，也不要写进日志或上传；构建产物同样不要分发。
+- 已经装好 macOS 后：只改登录密码可在“系统设置 → 用户与群组”修改；要改初始短用户名、自动登录或跳过设置助理等构建期默认值，需要用新 recipe 按 [INSTALL.md](INSTALL.md) 只重装 macOS。
+
 ## 构建
 
 ```sh
@@ -147,12 +165,12 @@ tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
   --layout macos
 ```
 
-保留 Android 并指定分区大小的示例（需要自己的账户时加 `--recipe /path/to/recipe.toml`）：
+保留 Android 并指定分区大小的示例（使用自定义账户时加 `--recipe "$HOME/erhai-macos/account.toml"`）：
 
 ```sh
 tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
   --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
-  --layout android-macos --android-gib 128 --recipe /path/to/recipe.toml
+  --layout android-macos --android-gib 128 --recipe "$HOME/erhai-macos/account.toml"
 ```
 
 `--layout` 还支持 `linux-macos`、`android-linux-macos`。预构建模式会按顺序执行：检查 → 校验并展开预构建包 → XNU 内核（复用）→ RAM 安装环境 → Desktop（Apple 输入、Project 卷、用户态/内核集合、系统盘、信任缓存、`BOOT.BIN`）→ Stage 0 → 打包。首次构建在 Apple 下载和系统盘组装处较慢；复用 `inputs/products/` 缓存后，M2 Pro 上构建 `--update-only` 约十分钟量级。完成后输出在 `--output` 下的 `bundle-<布局>/`。
