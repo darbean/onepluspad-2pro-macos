@@ -32,7 +32,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from apfs_vm import HERE, Tools, job, q, run, volume_job
+from apfs_vm import HERE, Tools, guest_kit, job, q, run, volume_job
 from packed_ramdisk import pack
 import seed_settings as seed
 import system_disk
@@ -250,7 +250,11 @@ def main():
     recipe = tomllib.loads(args.recipe.read_text()) if args.recipe else {}
     if args.recipe:
         recipe['base'] = args.recipe.parent
-    tools = Tools(work, args.release, args.kernel)
+    macos = sys.platform == 'darwin'
+    # A Mac writes the system disk in the arm64 helper guest (apfs_vm.py, APFS_GUEST_KIT); the project image natively.
+    if macos and args.volume != 'Project':
+        guest_kit()  # before anything is written
+    tools = None if macos and args.volume == 'Project' else Tools(work, args.release, args.kernel)
     with tempfile.TemporaryDirectory(dir=work) as tmpdir:
         tmp = Path(tmpdir)
         if args.volume == 'Disk':
@@ -264,8 +268,15 @@ def main():
             return
         disk = tmp / 'project.img'
         empty(disk, (args.size_mib or project_size_mib(recipe)) << 20)
-        run([tools.mkapfs(), '-L', 'Project', '-u', UUID['Project'], disk])
-        project(tools, disk, tmp, recipe)
+        if macos:
+            import apfs_macos
+            apfs_macos.format_volume(disk, 'Project', UUID['Project'])
+            archive = tmp / 'overlay.tar'
+            overlay(archive, 'Project', recipe, {}, {})
+            apfs_macos.stage_project(disk, archive, MOUNTS, work / 'Project.log')
+        else:
+            run([tools.mkapfs(), '-L', 'Project', '-u', UUID['Project'], disk])
+            project(tools, disk, tmp, recipe)
         packed = tmp / 'scratch-project.img'
         print(pack(disk, packed))
         packed.chmod(0o600)

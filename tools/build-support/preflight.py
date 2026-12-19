@@ -44,6 +44,28 @@ PROGRAMS = [
     ('mcopy', 'mtools', 'install bundle ESP image', True),
 ]
 
+# (program, where it comes from, what calls it on the host)
+DARWIN_PROGRAMS = [
+    ('git', 'Xcode Command Line Tools', 'pinned source checkouts'),
+    ('patch', 'Xcode Command Line Tools', 'source patch series'),
+    ('tar', 'macOS system', 'source archives and APFS volume staging'),
+    ('cpio', 'macOS system', 'APFS helper VM initramfs'),
+    ('file', 'macOS system', 'APFS helper VM binaries'),
+    ('cc', 'Xcode Command Line Tools', 'native Mach-O trust-gate scanner'),
+    ('hdiutil', 'macOS system', 'raw APFS image attachment'),
+    ('newfs_apfs', 'macOS system', 'APFS volume formatting'),
+    ('mount_apfs', 'macOS system', 'native APFS volume mounting'),
+    ('fsck_apfs', 'macOS system', 'APFS volume verification'),
+    ('diskutil', 'macOS system', 'APFS volume UUID verification'),
+    ('make', 'Xcode Command Line Tools', 'mkapfs for the system disk'),
+    ('qemu-system-aarch64', 'brew install qemu', 'APFS helper VM for the system disk (Hypervisor.framework)'),
+    ('zstd', 'brew install zstd', 'prebuilt release archives'),
+    ('mformat', 'brew install mtools', 'install bundle ESP image'),
+    ('mmd', 'brew install mtools', 'install bundle ESP image'),
+    ('mcopy', 'brew install mtools', 'install bundle ESP image'),
+]
+DOCKER_MIN_MEM_GIB = 14
+
 
 def library(name):
     try:
@@ -86,6 +108,34 @@ def docker_problems(pin):
     return []
 
 
+def darwin_docker_problems(pin):
+    if not shutil.which('docker'):
+        return ['host: docker not found (source builds run every compiler in a pinned local container; '
+                'prebuilt mode does not need Docker)']
+    info = subprocess.run(['docker', 'info', '--format', '{{.DockerRootDir}}\n{{.NCPU}}\n{{.MemTotal}}'],
+                          capture_output=True, text=True)
+    if info.returncode:
+        reason = (info.stderr.strip().splitlines() or ['no answer'])[-1]
+        return [f'host: the Docker daemon is not usable by this user: {reason} '
+                '(start Docker Desktop or OrbStack)']
+    lines = info.stdout.strip().splitlines()
+    root = Path(lines[0]) if lines else Path('/')
+    vm_cpus = int(lines[1]) if len(lines) > 1 and lines[1].isdigit() else 0
+    vm_mem = int(lines[2]) if len(lines) > 2 and lines[2].isdigit() else 0
+    problems = []
+    if vm_cpus and vm_cpus < 8:
+        problems.append(f'host: Docker VM has {vm_cpus} CPUs; raise it to at least 8 CPUs in Docker Desktop / OrbStack settings')
+    if vm_mem and vm_mem < DOCKER_MIN_MEM_GIB * GIB:
+        problems.append(f'host: Docker VM has {vm_mem / GIB:.1f} GiB RAM; raise it to at least {DOCKER_MIN_MEM_GIB} GiB in Docker Desktop / OrbStack settings')
+    image = subprocess.run(['docker', 'image', 'inspect', pin['container']['image']], capture_output=True).returncode == 0
+    if not image and root.is_dir():
+        space, where = free_gib(root)
+        if space < DOCKER_GIB:
+            problems.append(f'disk: {where} (Docker) has {space:.0f} GiB free; the build images need '
+                            f'about {DOCKER_GIB} GiB')
+    return problems
+
+
 def apple_members(output, inputs, pin):
     """The pinned Apple members this build still has to download."""
     lock = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())
@@ -101,47 +151,78 @@ def apple_members(output, inputs, pin):
 
 def check(output, inputs, pin, digest, *, prebuilt=False):
     problems = []
-    if sys.platform != 'linux' or platform.machine() != 'x86_64':
+    macos = sys.platform == 'darwin'
+    if macos:
+        if platform.machine() not in ('arm64', 'x86_64'):
+            problems.append(f'host: macOS on Apple Silicon is required; this is {sys.platform} {platform.machine()}')
+    elif sys.platform != 'linux' or platform.machine() != 'x86_64':
         problems.append(f'host: x86_64 Linux is required; this is {sys.platform} {platform.machine()}')
     if sys.version_info < (3, 12):
         problems.append(f'host: Python 3.12 or newer is required; this is {platform.python_version()}')
+
     absent = {}
-    for name, package, use, in_prebuilt in PROGRAMS:
-        if prebuilt and not in_prebuilt:
-            continue
-        if not shutil.which(name):
-            absent.setdefault((package, use), []).append(name)
+    if macos:
+        for name, source, use in DARWIN_PROGRAMS:
+            if not shutil.which(name):
+                absent.setdefault((source, use), []).append(name)
+    else:
+        for name, package, use, in_prebuilt in PROGRAMS:
+            if prebuilt and not in_prebuilt:
+                continue
+            if not shutil.which(name):
+                absent.setdefault((package, use), []).append(name)
     for (package, use), names in absent.items():
-        problems.append(f'host: {", ".join(names)} not found ({use}; Debian/Ubuntu package {package})')
-    if shutil.which('tar') and 'GNU tar' not in subprocess.run(['tar', '--version'], capture_output=True,
-                                                               text=True).stdout:
-        problems.append('host: tar is not GNU tar (the APFS helper VM copies it to keep owners and hard links)')
-    busybox = static_busybox()
-    if not busybox:
-        problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
-                        'busybox-static)')
-    if not prebuilt and shutil.which('cc') and subprocess.run(['cc', '-E', '-x', 'c', '-o', os.devnull, '-'],
-                                                              input='#include <stdlib.h>\n',
-                                                              capture_output=True, text=True).returncode:
-        problems.append('host: the C compiler finds no C library headers (APFS tools; Debian/Ubuntu package '
-                        'libc6-dev)')
-    if not prebuilt and not library('elf'):
-        problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
-                        'Debian/Ubuntu package libelf1t64 or libelf1)')
-    if not library('lzfse'):
-        problems.append('host: liblzfse not found (decompresses Apple\'s kernel collection for linking and decrypts '
-                        'AEA members; Debian/Ubuntu package liblzfse1)')
-    if not os.access('/dev/kvm', os.R_OK | os.W_OK):
-        problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
-                        'enable virtualization and add the user to the kvm group)')
+        source_hint = package if macos else f'Debian/Ubuntu package {package}'
+        problems.append(f'host: {", ".join(names)} not found ({use}; {source_hint})')
+
+    if macos:
+        if not prebuilt:
+            selected = subprocess.run(['/usr/bin/xcrun', '--find', 'clang'], capture_output=True)
+            if selected.returncode:
+                problems.append('host: install Xcode Command Line Tools with xcode-select --install '
+                                '(APFS mkapfs and inventory scanner)')
+        if os.geteuid() != 0 and not shutil.which('sudo'):
+            problems.append('host: sudo not found (needed to preserve root:wheel ownership when staging APFS volumes)')
+        if not (library('lzfse') or library('compression')):
+            problems.append('host: neither liblzfse nor /usr/lib/libcompression.dylib is available '
+                            '(decrypts AEA members)')
+        tools_lock = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
+        release = tools_lock['guest-arm64']['release']
+        kit = Path(os.environ.get('APFS_GUEST_KIT') or (inputs / f'apfs-guest-kit-{release}'))
+        if not (kit / 'release').is_file() or (kit / 'release').read_text().strip() != release:
+            problems.append(f'input: APFS guest kit {kit} for {release} is missing: build it with tools/apfs-guest-kit '
+                            'on arm64 Linux or set APFS_GUEST_KIT')
+    else:
+        if shutil.which('tar') and 'GNU tar' not in subprocess.run(['tar', '--version'], capture_output=True,
+                                                                   text=True).stdout:
+            problems.append('host: tar is not GNU tar (the APFS helper VM copies it to keep owners and hard links)')
+        busybox = static_busybox()
+        if not busybox:
+            problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
+                            'busybox-static)')
+        if not prebuilt and shutil.which('cc') and subprocess.run(['cc', '-E', '-x', 'c', '-o', os.devnull, '-'],
+                                                                  input='#include <stdlib.h>\n',
+                                                                  capture_output=True, text=True).returncode:
+            problems.append('host: the C compiler finds no C library headers (APFS tools; Debian/Ubuntu package '
+                            'libc6-dev)')
+        if not prebuilt and not library('elf'):
+            problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
+                            'Debian/Ubuntu package libelf1t64 or libelf1)')
+        if not library('lzfse'):
+            problems.append('host: liblzfse not found (decompresses Apple\'s kernel collection for linking and decrypts '
+                            'AEA members; Debian/Ubuntu package liblzfse1)')
+        if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+            problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
+                            'enable virtualization and add the user to the kvm group)')
 
     downloads = apple_members(output, inputs, pin)
     if downloads:
         try:
             import cryptography  # noqa: F401  tools/fetch-inputs.py imports it before any Apple download
         except ImportError:
+            pkg = 'pip install cryptography' if macos else 'Debian/Ubuntu package python3-cryptography'
             problems.append(f'host: Python package cryptography not found (downloads {len(downloads)} Apple '
-                            f'members such as {downloads[0]}; Debian/Ubuntu package python3-cryptography)')
+                            f'members such as {downloads[0]}; {pkg})')
 
     if not prebuilt:
         sdk_tool = f'tools/apple-sdk --inputs {inputs} XCODE.xip'
@@ -169,7 +250,7 @@ def check(output, inputs, pin, digest, *, prebuilt=False):
         problems.append(f'project: pins/kernel-build.lock.toml [container] image must end in :{recipe}, '
                         'the start of the SHA-256 of tools/build-support/Dockerfile')
     if not prebuilt:
-        problems += docker_problems(pin)
+        problems += darwin_docker_problems(pin) if macos else docker_problems(pin)
 
     fresh_gib = PREBUILT_OUTPUT_GIB if prebuilt else FRESH_OUTPUT_GIB
     needed = BUNDLE_OUTPUT_GIB if (output / 'desktop/volumes/disk.img').is_file() else fresh_gib

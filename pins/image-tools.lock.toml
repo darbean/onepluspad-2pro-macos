@@ -13,6 +13,7 @@ commit = "1bd1c1c2140d13d1b6d2e03379316572bee70aa3"
 archive_sha256 = "6055716b3c3f8a6db71b899a7b9340ecf801c24f06ba86e30c0a6129beb3e546"
 archive_env = "APFSPROGS_ARCHIVE"
 patches = ["patches/apfsprogs-root-owner.patch", "apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch"]
+# A macOS host builds mkapfs natively (image/apfs_vm.py) with this patch and -Icompat.
 
 [guest]
 release = "6.14.0-29-generic"
@@ -37,3 +38,26 @@ filename = "linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
 url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-hwe-6.14/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
 mirror = "https://launchpadlibrarian.net/811178248/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
 sha256 = "b495d267b3f9054349dc0ffaf71b783b09880188f124cb9f8e25ce1b00e8f520"
+
+# The helper guest on an Apple Silicon Mac: the same kernel release for arm64, run by qemu-system-aarch64 under
+# Hypervisor.framework. Its module, apfsck and userland come from the guest kit (tools/apfs-guest-kit).
+[guest-arm64]
+release = "6.14.0-29-generic"
+version = "6.14.0-29.29~24.04.1"
+suite = "noble"
+mirror = "http://ports.ubuntu.com/ubuntu-ports"
+
+[[guest-arm64.debs]]
+filename = "linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_arm64.deb"
+url = "https://launchpad.net/ubuntu/+archive/primary/+files/linux-image-6.14.0-29-generic_6.14.0-29.29~24.04.1_arm64.deb"
+sha256 = "38bb9127bcaee159c0826df7824abcba6369fb85c8814e057c74f284b4e2c1b2"
+
+[[guest-arm64.debs]]
+filename = "linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_arm64.deb"
+url = "https://launchpad.net/ubuntu/+archive/primary/+files/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_arm64.deb"
+sha256 = "da425474da017a9b0ed2b113124671d33fa0df149320ab1580874d04065408ca"
+
+[[guest-arm64.debs]]
+filename = "linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+url = "https://launchpad.net/ubuntu/+archive/primary/+files/linux-hwe-6.14-headers-6.14.0-29_6.14.0-29.29~24.04.1_all.deb"
+sha256 = "116ab8f92824f585791715feda9da3d889b391c17d147a8b3a3917f98fc29146"
