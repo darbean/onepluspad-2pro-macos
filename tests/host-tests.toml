@@ -2395,6 +2395,7 @@ MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings
 [[test]]
 name = "metal-unheld-colors"
 paths = [
+  "userland/metal/patches/macos-qos-test-closure.patch",
   "userland/metal/patches/unheld-memoryless-colors-left-out.patch",
   "userland/metal/patches/series",
   "pins/metal2vulkan.lock.toml",
