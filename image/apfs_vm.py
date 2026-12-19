@@ -13,6 +13,10 @@ writes a file.
 
 Host needs: qemu-system-x86_64 with /dev/kvm, busybox-static, git, make and the compiler used by the guest
 headers. The build entry point extracts the pinned kernel and headers into its output directory.
+
+An Apple Silicon Mac runs the same guest for arm64 under qemu-system-aarch64 and Hypervisor.framework. Its kernel,
+apfs.ko, apfsck and userland (static busybox, GNU tar and its libraries) come from a guest kit that
+tools/apfs-guest-kit builds in an arm64 Ubuntu 24.04 root; APFS_GUEST_KIT names it. mkapfs is built natively.
 """
 import hashlib
 import json
@@ -20,12 +24,14 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE.parent / 'pins/image-tools.lock.toml'
 OK = 'APFS-JOB-OK'
+DARWIN = sys.platform == 'darwin'
 
 
 class Failed(Exception):
@@ -41,17 +47,34 @@ def sha256_file(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def guest_kit():
+    """On a Mac, the arm64 helper guest kit APFS_GUEST_KIT names (tools/apfs-guest-kit), checked against the lock."""
+    kit = Path(os.environ.get('APFS_GUEST_KIT', ''))
+    if not os.environ.get('APFS_GUEST_KIT') or not (kit / 'release').is_file():
+        raise Failed('macOS: set APFS_GUEST_KIT to a guest kit built by tools/apfs-guest-kit')
+    want = tomllib.loads(LOCK.read_text())['guest-arm64']['release']
+    if (kit / 'release').read_text().strip() != want:
+        raise Failed(f'{kit}: not a guest kit for {want}')
+    return kit
+
+
 class Tools:
     """The pinned APFS tools, built under WORK/tools (kept between runs)."""
 
     def __init__(self, work, release=None, kernel=None):
+        self.lock = tomllib.loads(LOCK.read_text())
+        self.kit = None
+        if DARWIN and os.environ.get('APFS_GUEST_KIT'):
+            self.kit = guest_kit()
+            release, kernel = self.lock['guest-arm64']['release'], self.kit / 'vmlinuz'
         self.work = Path(work) / 'tools'
         self.work.mkdir(parents=True, exist_ok=True)
-        self.lock = tomllib.loads(LOCK.read_text())
         self.release = release or self.lock['guest']['release']
         self.kernel_image = Path(kernel) if kernel else Path(f'/boot/vmlinuz-{self.release}')
         self.headers = Path(f'/lib/modules/{self.release}/build')
-        self.prebuilt = Path(os.environ['APFS_PREBUILT_DIR']) if os.environ.get('APFS_PREBUILT_DIR') else None
+        # Prebuilt host tools are Linux x86_64 binaries for the KVM guest; a Mac uses its arm64 kit instead.
+        self.prebuilt = None if DARWIN else (Path(os.environ['APFS_PREBUILT_DIR'])
+                                             if os.environ.get('APFS_PREBUILT_DIR') else None)
         self._prebuilt_meta = None
         if not release and not kernel and os.environ.get('APFS_GUEST_ROOT'):
             root = Path(os.environ['APFS_GUEST_ROOT'])
@@ -114,6 +137,15 @@ class Tools:
         return tree
 
     def mkapfs(self):
+        if DARWIN:
+            # apfs_macos builds the Darwin formatter in a private tree; keep a copy named by what it was built from.
+            import apfs_macos
+            key = sha256_file(HERE / 'patches/apfsprogs-darwin.patch')[:12] + '-' + self.lock['apfsprogs']['commit'][:8]
+            binary = self.work / f'mkapfs-darwin-{key}'
+            if not binary.is_file():
+                with apfs_macos.mkapfs() as built:
+                    shutil.copy2(built, binary)
+            return binary
         prebuilt = self._prebuilt_tool('mkapfs', 'apfsprogs')
         if prebuilt is not None:
             return prebuilt
@@ -124,6 +156,9 @@ class Tools:
         return binary
 
     def apfsck(self):
+        """The guest's apfsck (on a Mac, the kit's Linux arm64 build: it runs only in the guest there)."""
+        if DARWIN:
+            return guest_kit() / 'apfsck'
         prebuilt = self._prebuilt_tool('apfsck', 'apfsprogs')
         if prebuilt is not None:
             return prebuilt
@@ -134,6 +169,8 @@ class Tools:
         return binary
 
     def module(self):
+        if DARWIN:
+            return guest_kit() / 'apfs.ko'
         prebuilt = self._prebuilt_tool(f'apfs-{self.release}.ko', 'linux-apfs-rw', check_release=True)
         if prebuilt is not None:
             return prebuilt
@@ -150,20 +187,26 @@ class Tools:
         return built
 
     def kernel(self):
+        if DARWIN and not self.kit:
+            guest_kit()
         if not os.access(self.kernel_image, os.R_OK):
             raise Failed(f'supply a readable guest kernel for {self.release}')
         return self.kernel_image
 
 
-def _binaries():
-    """GNU tar and its libraries (busybox's tar keeps neither every owner nor every hard link)."""
+def _binaries(tools=None):
+    """GNU tar and its libraries (busybox's tar keeps neither every owner nor every hard link): {guest path: host file}."""
+    if tools is not None and tools.kit:
+        root = tools.kit / 'root'
+        return {'/' + str(f.relative_to(root)): f for f in sorted(root.rglob('*'))
+                if f.is_file() and f.name != 'busybox'}
     files = {shutil.which('tar')}
     for line in subprocess.check_output(['ldd', shutil.which('tar')], text=True).splitlines():
         parts = line.split()
         for part in parts:
             if part.startswith('/'):
                 files.add(part)
-    return sorted(Path(f) for f in files)
+    return {str(f): Path(f) for f in sorted(files)}
 
 
 INIT = """#!/bin/busybox sh
@@ -192,12 +235,12 @@ def initramfs(tools, script, path, binaries=None):
         shutil.rmtree(root)
     for directory in ('bin', 'dev', 'proc', 'sys', 'tmp', 'm', 'usr/bin'):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    busybox = shutil.which('busybox')
+    busybox = str(tools.kit / 'root/busybox') if tools.kit else shutil.which('busybox')
     if not busybox or 'statically linked' not in subprocess.check_output(['file', '-L', busybox], text=True):
         raise Failed('a static busybox is needed (Debian/Ubuntu: busybox-static)')
     shutil.copy2(busybox, root / 'bin/busybox')
-    for binary in _binaries():
-        target = root / str(binary).lstrip('/')
+    for guest, binary in _binaries(tools).items():
+        target = root / guest.lstrip('/')
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, target)
     for guest, program in (binaries or {}).items():
@@ -221,8 +264,12 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
     """
     work = tools.work.parent
     image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
-    command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
-               '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
+    if DARWIN:
+        machine, console = ['qemu-system-aarch64', '-M', 'virt', '-accel', 'hvf', '-cpu', 'host'], 'ttyAMA0'
+    else:
+        machine, console = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host'], 'ttyS0'
+    command = [*machine, '-m', str(memory_mib), '-smp', str(cpus),
+               '-kernel', tools.kernel(), '-initrd', image, '-append', f'console={console} panic=-1 loglevel=3',
                '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']
     for index, (path, writable) in enumerate(disks):
         if not Path(path).is_file():

@@ -93,7 +93,13 @@ def copy_into(source, disk, offset):
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                if hasattr(os, 'copy_file_range'):
+                    done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                else:   # macOS
+                    chunk = os.pread(src.fileno(), min(end - done, 64 * MIB), done)
+                    if not chunk:
+                        raise OSError(f'{source}: short read at {done}')
+                    done += os.pwrite(dst.fileno(), chunk, offset + done)
 
 
 def volume_tools(mkapfs):
@@ -109,7 +115,7 @@ def isc_container(tools, mkapfs, path, uuids):
     """The iBoot system container: an xART and a Hardware volume. mkapfs makes the first volume; its role is set in place."""
     with open(path, 'xb') as handle:
         handle.truncate(ISC_BYTES)
-    tools.subprocess.run(['unshare', '-r', str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
+    tools.subprocess.run([*tools.AS_ROOT, str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
                          stdout=tools.subprocess.DEVNULL)
     image = tools.Image(path)
     (_, _, block, apsb), = tools.Container(image).volumes()

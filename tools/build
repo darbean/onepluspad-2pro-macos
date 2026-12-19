@@ -1740,8 +1740,10 @@ def main():
     parser.add_argument('--dist', type=Path, help='prebuilt: output directory for prebuilt release archives and manifest')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
     args = parser.parse_args()
-    if sys.platform != 'linux':
-        parser.error(f'tools/build requires an x86_64 Linux host (got {sys.platform})')
+    if sys.platform == 'darwin' and args.target in ('desktop', 'bundle') and not os.environ.get('ERHAI_MACOS_SYSTEM_DISK'):
+        # Prototype: volumes builds the system disk in the arm64 helper guest; desktop and bundle are not yet tried on a Mac.
+        parser.error('macOS hosts do not support the single-container system disk yet; build desktop and bundle on Linux '
+                     '(prototype: ERHAI_MACOS_SYSTEM_DISK=1)')
     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or
                                  (args.target == 'boot' and not args.data_seed)):
         parser.error('--persistent-data requires desktop, collection, wifi, or boot with a matching seed and trust cache')

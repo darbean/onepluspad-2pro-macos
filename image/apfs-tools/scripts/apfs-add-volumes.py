@@ -31,6 +31,8 @@ grow = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(grow)
 PAGE, Image, Checkpoint, bit = grow.PAGE, grow.Image, grow.Checkpoint, grow.bit
 MKAPFS = ROOT / 'sources/apfsprogs/mkapfs/mkapfs'
+# Linux: root of a user namespace. macOS: the project's mkapfs patch already gives the root directory root:wheel.
+AS_ROOT = [] if sys.platform == 'darwin' else ['unshare', '-r']
 
 OBJECT_TYPE_BTREE, OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_OMAP, OBJECT_TYPE_FS = 0x2, 0x3, 0xb, 0xd
 OBJ_PHYSICAL, OBJ_VIRTUAL = 0x40000000, 0x00000000
@@ -206,7 +208,7 @@ def empty_volume(name, sensitive, volume_uuid):
         with open(path, 'wb') as handle:
             handle.truncate(64 << 20)
         # mkapfs gives the root directory its own euid and egid: run as root of a user namespace, so it is root:wheel as on a Mac
-        subprocess.run(['unshare', '-r', str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
+        subprocess.run([*AS_ROOT, str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
                        stdout=subprocess.DEVNULL)
         source = Container(Image(path))
         (_, _, apsb_block, apsb), = source.volumes()
