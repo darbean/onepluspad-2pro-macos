@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-<!-- Aqua LaunchAgent for ErhaiVKeyboard Liquid Glass virtual keyboard. -->
+<!-- LoginWindow and Aqua LaunchAgent for ErhaiVKeyboard Liquid Glass virtual keyboard. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>org.erhai.vkeyboard</string>
@@ -10,7 +10,10 @@
     <string>/Applications/ErhaiVKeyboard.app/Contents/MacOS/ErhaiVKeyboard</string>
   </array>
   <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
+  <array>
+    <string>LoginWindow</string>
+    <string>Aqua</string>
+  </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>2</integer>
