@@ -2,6 +2,7 @@
 // ErhaiVKeyboard entry point and menu bar controller.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <unistd.h>
 #import "VKeyHidBridge.h"
 #import "VKeyPanelController.h"
 
@@ -17,6 +18,14 @@ static BOOL sessionDictionaryBool(CFDictionaryRef dictionary, CFStringRef key) {
         if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &number)) return number != 0 ? YES : NO;
     }
     return NO;
+}
+
+static BOOL runningInLoginWindowSession(void) {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return geteuid() == 0 ? YES : NO;
+    const BOOL loginDone = sessionDictionaryBool(session, kCGSessionLoginDoneKey);
+    CFRelease(session);
+    return !loginDone;
 }
 
 static BOOL screenIsLocked(void) {
@@ -38,7 +47,10 @@ static BOOL screenIsLocked(void) {
     BOOL _autoPopup;
     BOOL _silenceOnExternal;
     BOOL _sessionActive;
+    BOOL _loginWindowSession;
     BOOL _screenLocked;
+    BOOL _displayAsleep;
+    NSUInteger _presentationGeneration;
     id _screenObserver;
     id _themeObserver;
     id _appActivateObserver;
@@ -47,13 +59,61 @@ static BOOL screenIsLocked(void) {
     id _sessionInactiveObserver;
     id _screenLockObserver;
     id _screenUnlockObserver;
+    id _willSleepObserver;
+    id _didWakeObserver;
+    id _screensSleepObserver;
+    id _screensWakeObserver;
 }
 
-- (void)updateDesktopKeyboard {
-    if (_screenLocked || !_sessionActive) {
+- (BOOL)presentationActive {
+    return _loginWindowSession || _screenLocked;
+}
+
+- (void)cancelPresentationReassert {
+    _presentationGeneration++;
+}
+
+- (void)refreshLockKeyboard {
+    if (![self presentationActive] || _displayAsleep) return;
+    if (!_bridge.hidConnected) return;
+    if (_bridge.hasExternalKeyboard && _silenceOnExternal) return;
+    [_panels handleEditableFocus:YES secure:YES autoPopupEnabled:YES newFocus:YES];
+}
+
+- (void)schedulePresentationReassert {
+    [self cancelPresentationReassert];
+    if (_displayAsleep || ![self presentationActive]) return;
+    const NSUInteger generation = _presentationGeneration;
+    const int64_t delaysMs[3] = {150, 500, 1200};
+    __weak typeof(self) weakSelf = self;
+    for (int i = 0; i < 3; ++i) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delaysMs[i] * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || s->_displayAsleep || s->_presentationGeneration != generation || ![s presentationActive]) return;
+            [s->_panels refreshLoginOverlay];
+            [s refreshLockKeyboard];
+        });
+    }
+}
+
+- (void)updatePresentation {
+    const BOOL presentation = [self presentationActive];
+    [_panels setLoginPresentation:presentation];
+    if (_displayAsleep || !_sessionActive) {
+        [self cancelPresentationReassert];
         [_bridge stop];
         [_panels teardown];
+        [self rebuildMenu];
+        return;
+    }
+    if (presentation) {
+        [_bridge start];
+        [_panels handleExternalKeyboard:_bridge.hasExternalKeyboard silenceEnabled:_silenceOnExternal];
+        [self refreshLockKeyboard];
+        [self schedulePresentationReassert];
     } else {
+        [self cancelPresentationReassert];
         [_bridge start];
         [_panels handleExternalKeyboard:_bridge.hasExternalKeyboard silenceEnabled:_silenceOnExternal];
         [_bridge refreshFrontmostApp];
@@ -61,9 +121,25 @@ static BOOL screenIsLocked(void) {
     [self rebuildMenu];
 }
 
+- (void)handleDisplaySleep {
+    _displayAsleep = YES;
+    [self cancelPresentationReassert];
+    [_bridge stop];
+    [_panels teardown];
+    [self rebuildMenu];
+}
+
+- (void)handleDisplayWake {
+    _displayAsleep = NO;
+    _screenLocked = screenIsLocked();
+    [self updatePresentation];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     _sessionActive = YES;
+    _displayAsleep = NO;
+    _loginWindowSession = runningInLoginWindowSession();
     _screenLocked = screenIsLocked();
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     _autoPopup = [ud objectForKey:@"VKeyAutoPopup"] ? [ud boolForKey:@"VKeyAutoPopup"] : YES;
@@ -77,11 +153,13 @@ static BOOL screenIsLocked(void) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         [s rebuildMenu];
+        if ([s presentationActive]) [s refreshLockKeyboard];
     };
     _bridge.onExternalKeyboardChanged = ^(BOOL connected) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         [s->_panels handleExternalKeyboard:connected silenceEnabled:s->_silenceOnExternal];
+        if ([s presentationActive]) [s refreshLockKeyboard];
     };
     _bridge.onEditableFocusChanged = ^(BOOL editable, BOOL secure, BOOL newFocus) {
         __strong typeof(weakSelf) s = weakSelf;
@@ -91,24 +169,26 @@ static BOOL screenIsLocked(void) {
         __strong typeof(weakSelf) s = weakSelf;
         if (s) [s->_panels updateInputBadge:badge];
     };
-    _panels.onSettingsChanged = ^{
+    _panels.onSettingsChanged = ^ {
         [weakSelf rebuildMenu];
     };
 
-    _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSStatusBarButton *btn = _statusItem.button;
-    if (btn) {
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:@"虚拟键盘"];
-        if (img) {
-            img.template = YES;
-            btn.image = img;
-        } else {
-            btn.title = @"KB";
+    if (!_loginWindowSession) {
+        _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        NSStatusBarButton *btn = _statusItem.button;
+        if (btn) {
+            NSImage *img = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:@"虚拟键盘"];
+            if (img) {
+                img.template = YES;
+                btn.image = img;
+            } else {
+                btn.title = @"KB";
+            }
         }
+        _menu = [[NSMenu alloc] initWithTitle:@"ErhaiVKeyboard"];
+        _menu.delegate = self;
+        _statusItem.menu = _menu;
     }
-    _menu = [[NSMenu alloc] initWithTitle:@"ErhaiVKeyboard"];
-    _menu.delegate = self;
-    _statusItem.menu = _menu;
 
     _screenObserver = [NSNotificationCenter.defaultCenter
         addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -138,7 +218,7 @@ static BOOL screenIsLocked(void) {
             if (!s) return;
             s->_sessionActive = YES;
             s->_screenLocked = screenIsLocked();
-            [s updateDesktopKeyboard];
+            [s updatePresentation];
         }];
     _sessionInactiveObserver = [wsNC addObserverForName:NSWorkspaceSessionDidResignActiveNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
@@ -146,7 +226,7 @@ static BOOL screenIsLocked(void) {
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             s->_sessionActive = NO;
-            [s updateDesktopKeyboard];
+            [s updatePresentation];
         }];
     _screenLockObserver = [NSDistributedNotificationCenter.defaultCenter
         addObserverForName:@"com.apple.screenIsLocked" object:nil queue:NSOperationQueue.mainQueue
@@ -155,7 +235,7 @@ static BOOL screenIsLocked(void) {
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             s->_screenLocked = YES;
-            [s updateDesktopKeyboard];
+            [s updatePresentation];
         }];
     _screenUnlockObserver = [NSDistributedNotificationCenter.defaultCenter
         addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:NSOperationQueue.mainQueue
@@ -164,7 +244,31 @@ static BOOL screenIsLocked(void) {
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             s->_screenLocked = NO;
-            [s updateDesktopKeyboard];
+            [s updatePresentation];
+        }];
+    _willSleepObserver = [wsNC addObserverForName:NSWorkspaceWillSleepNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s handleDisplaySleep];
+        }];
+    _screensSleepObserver = [wsNC addObserverForName:NSWorkspaceScreensDidSleepNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s handleDisplaySleep];
+        }];
+    _didWakeObserver = [wsNC addObserverForName:NSWorkspaceDidWakeNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s handleDisplayWake];
+        }];
+    _screensWakeObserver = [wsNC addObserverForName:NSWorkspaceScreensDidWakeNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s handleDisplayWake];
         }];
     _appActivateObserver = [wsNC addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                              object:nil
@@ -173,6 +277,10 @@ static BOOL screenIsLocked(void) {
         (void)n;
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
+        if ([s presentationActive]) {
+            [s refreshLockKeyboard];
+            return;
+        }
         [s->_panels raiseIfVisible];
         [s->_bridge refreshFrontmostApp];
     }];
@@ -182,10 +290,12 @@ static BOOL screenIsLocked(void) {
                                    usingBlock:^(NSNotification * _Nonnull n) {
         (void)n;
         __strong typeof(weakSelf) s = weakSelf;
-        if (s) [s->_panels raiseIfVisible];
+        if (!s) return;
+        if ([s presentationActive]) [s->_panels refreshLoginOverlay];
+        else [s->_panels raiseIfVisible];
     }];
 
-    [self updateDesktopKeyboard];
+    [self updatePresentation];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -195,6 +305,7 @@ static BOOL screenIsLocked(void) {
 
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
+    [self cancelPresentationReassert];
     if (_screenObserver) [NSNotificationCenter.defaultCenter removeObserver:_screenObserver];
     if (_themeObserver) [NSDistributedNotificationCenter.defaultCenter removeObserver:_themeObserver];
     NSNotificationCenter *wsNC = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -204,6 +315,10 @@ static BOOL screenIsLocked(void) {
     if (_sessionActiveObserver) [wsNC removeObserver:_sessionActiveObserver];
     if (_screenLockObserver) [NSDistributedNotificationCenter.defaultCenter removeObserver:_screenLockObserver];
     if (_screenUnlockObserver) [NSDistributedNotificationCenter.defaultCenter removeObserver:_screenUnlockObserver];
+    if (_willSleepObserver) [wsNC removeObserver:_willSleepObserver];
+    if (_didWakeObserver) [wsNC removeObserver:_didWakeObserver];
+    if (_screensSleepObserver) [wsNC removeObserver:_screensSleepObserver];
+    if (_screensWakeObserver) [wsNC removeObserver:_screensWakeObserver];
     [_bridge stop];
     [_panels teardown];
 }
