@@ -8,33 +8,14 @@
 extern "C" {
 #endif
 
-// Policy for automatically showing macOS's Accessibility Keyboard when neither
-// the magnetic cover nor an external physical keyboard is attached.
-enum ErhaiOskAction {
-    ERHAI_OSK_NONE = 0,
-    ERHAI_OSK_SHOW = 1,
-    ERHAI_OSK_HIDE = 2,
-};
-
-typedef struct {
-    bool initialized;
-    bool coverAttached;
-    unsigned externalCount;
-    bool lastHasKeyboard;
-} ErhaiOskPolicy;
-
-typedef struct {
-    enum ErhaiOskAction action;
-    bool hasKeyboard;
-    const char *reason;
-} ErhaiOskDecision;
-
-static inline void erhai_osk_init(ErhaiOskPolicy *p) {
-    memset(p, 0, sizeof(*p));
-}
-
 static inline bool erhai_osk_streq(const char *a, const char *b) {
     return a && b && strcmp(a, b) == 0;
+}
+
+#define ERHAI_VKEYBOARD_PRODUCT "ErhaiVKeyboard"
+
+static inline bool erhai_osk_is_virtual_keyboard(const char *product) {
+    return erhai_osk_streq(product, ERHAI_VKEYBOARD_PRODUCT);
 }
 
 // USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06).
@@ -62,46 +43,18 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
     return !erhai_osk_streq(transport, "Virtual");
 }
 
-// Without a physical keyboard the on-screen keyboard is the only way to type, at the login window too, so it comes
-// back whenever it is closed. With one, it hides when the keyboard arrives and is otherwise the user's to open.
-static inline ErhaiOskDecision erhai_osk_evaluate(ErhaiOskPolicy *p,
-                                                  bool coverAttached,
-                                                  unsigned externalCount,
-                                                  bool oskEnabled,
-                                                  bool switchControlActive) {
-    p->coverAttached = coverAttached;
-    p->externalCount = externalCount;
-    const bool hasKeyboard = coverAttached || externalCount > 0;
-    ErhaiOskDecision out = {ERHAI_OSK_NONE, hasKeyboard, "unchanged"};
-    const bool wasInit = p->initialized;
-    const bool changed = !wasInit || (hasKeyboard != p->lastHasKeyboard);
-    p->initialized = true;
-    p->lastHasKeyboard = hasKeyboard;
-
-    // Never interfere when Switch Control is active.
-    if (switchControlActive) {
-        if (changed) out.reason = "switch-control-active";
-        return out;
-    }
-
-    if (!hasKeyboard) {
-        if (oskEnabled) {
-            if (changed) out.reason = wasInit ? "already-shown" : "startup-already-shown";
-            return out;
-        }
-        out.action = ERHAI_OSK_SHOW;
-        out.reason = !wasInit ? "startup-no-keyboard" : changed ? "keyboard-removed" : "closed-without-keyboard";
-        return out;
-    }
-
-    if (!changed) return out;
-    if (!oskEnabled) {
-        out.reason = wasInit ? "already-hidden" : "startup-already-hidden";
-        return out;
-    }
-    out.action = ERHAI_OSK_HIDE;
-    out.reason = wasInit ? "keyboard-present" : "startup-keyboard-present";
-    return out;
+// Virtual keyboards from this project are never physical keyboards, even if a
+// property such as Transport is missing or reports a non-Virtual string.
+static inline bool erhai_osk_is_external_keyboard_ex(bool builtIn,
+                                                     const char *product,
+                                                     uint32_t vendorId,
+                                                     uint32_t productId,
+                                                     const char *transport,
+                                                     uint32_t primaryUsagePage,
+                                                     uint32_t primaryUsage) {
+    if (erhai_osk_is_virtual_keyboard(product)) return false;
+    return erhai_osk_is_external_keyboard(builtIn, vendorId, productId, transport,
+                                          primaryUsagePage, primaryUsage);
 }
 
 #ifdef __cplusplus

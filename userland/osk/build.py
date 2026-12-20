@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build, sign and stage the automatic on-screen keyboard LaunchAgent."""
+"""Build, sign and stage the read-only keyboard diagnostic utility."""
 import os
 from pathlib import Path
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -12,14 +11,10 @@ import sys
 def build(work):
     source = Path(__file__).resolve().parent
     obj = work / 'erhai-osk.o'
-    ent = work / 'erhai-osk.entitlements.plist'
     root = work / 'install'
     target = root / 'usr/local/libexec/erhai-osk'
     target.parent.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
-    ent.write_bytes(plistlib.dumps({
-        'com.apple.private.accessibility.visuals': True,
-    }))
     subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
                     '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
                     '-I', source, '-c', source / 'erhai-osk.m', '-o', obj], check=True)
@@ -28,7 +23,7 @@ def build(work):
                     '-framework', 'Foundation', '-framework', 'CoreFoundation',
                     '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
-                    'org.erhai.osk', '--entitlements-xml-file', ent, target], check=True)
+                    'org.erhai.osk', target], check=True)
     target.chmod(0o755)
     launch = root / 'Library/LaunchAgents/org.erhai.osk.plist'
     launch.parent.mkdir(parents=True, exist_ok=True)
