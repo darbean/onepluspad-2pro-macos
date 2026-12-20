@@ -198,11 +198,12 @@ def files(settings, originals):
         yield 'private/etc/kcpassword', encoded, 0o600, 0, 0
     access = {key: True for option, key in DISPLAY_OPTIONS.items() if settings.get(option)}
     if settings.get('accessibility_keyboard'):
-        # The system keyboard is available on the password screen. Desktop
-        # keyboard preferences are separate and belong to the user.
+        # ErhaiVKeyboard replaces the system Accessibility Keyboard at the
+        # login window and lock screen too; keep the system keyboard off so
+        # only one on-screen keyboard appears.
         previous = plistlib.loads(originals[LOGIN]) if LOGIN in originals else {}
         keyboard = dict(previous.get('accessibilitySettings', {}))
-        keyboard.update(virtualKeyboardOnOff=True, AssistiveControlType=2)
+        keyboard.update(virtualKeyboardOnOff=False, AssistiveControlType=0)
         login['accessibilitySettings'] = keyboard
     if access:
         yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist', access, uid=uid, gid=20)

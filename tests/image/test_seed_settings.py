@@ -35,8 +35,8 @@ class LoginKeyboard(unittest.TestCase):
         original = plistlib.dumps({'accessibilitySettings': {'voiceOverOnOff': True}})
         entries = seeded({seed.LOGIN: original}, accessibility_keyboard=True)
         options = entries[seed.LOGIN][0]['accessibilitySettings']
-        self.assertTrue(options['virtualKeyboardOnOff'])
-        self.assertEqual(options['AssistiveControlType'], 2)
+        self.assertFalse(options['virtualKeyboardOnOff'])
+        self.assertEqual(options['AssistiveControlType'], 0)
         self.assertTrue(options['voiceOverOnOff'])
         self.assertNotIn(HOME + '/Library/Preferences/com.apple.universalaccess.plist', entries)
 
