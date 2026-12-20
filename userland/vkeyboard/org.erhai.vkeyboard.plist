@@ -17,6 +17,5 @@
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>2</integer>
-  <key>StandardErrorPath</key><string>/tmp/ErhaiVKeyboard.err.log</string>
 </dict>
 </plist>
