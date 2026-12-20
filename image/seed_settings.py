@@ -214,11 +214,12 @@ def files(settings, originals):
         yield 'private/etc/kcpassword', encoded, 0o600, 0, 0
     access = {key: True for option, key in DISPLAY_OPTIONS.items() if settings.get(option)}
     if settings.get('accessibility_keyboard'):
-        # AssistiveControlType 2 is the keyboard, as the System Settings switch writes it; the login window reads the
-        # same keys from loginwindow's accessibilitySettings.
-        keyboard = {'virtualKeyboardOnOff': True, 'AssistiveControlType': 2}
+        # The system keyboard is available on the password screen. Desktop
+        # keyboard preferences are separate and belong to the user.
+        previous = plistlib.loads(originals[LOGIN]) if LOGIN in originals else {}
+        keyboard = dict(previous.get('accessibilitySettings', {}))
+        keyboard.update(virtualKeyboardOnOff=True, AssistiveControlType=2)
         login['accessibilitySettings'] = keyboard
-        access.update(keyboard, virtualKeyboardEnabledByAccessibility=True)
     if access:
         yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist', access, uid=uid, gid=20)
     if login:

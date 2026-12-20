@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for erhai-osk automatic Accessibility Keyboard policy and HID keyboard classification.
+// Host tests for erhai-osk replacement policy and HID keyboard classification.
 #include "../OskPolicy.h"
 #include <cassert>
 #include <cstdio>
@@ -23,7 +23,7 @@ static void testDeviceClassification() {
     assert(!erhai_osk_is_external_keyboard(false, 0x22d9, 0x3869, "Serial", 1u, 6u));
     // Built-In wins over transport and vendor.
     assert(!erhai_osk_is_external_keyboard(true, 0x05ac, 0x029c, "Bluetooth", 1u, 6u));
-    // Software/virtual keyboards never suppress OSK.
+    // Software/virtual keyboards never suppress the on-screen keyboard.
     assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "Virtual", 1u, 6u));
 
     // Non-keyboard PrimaryUsage values (e.g. BLE styluses, mice, pointers, gamepads,
@@ -46,100 +46,19 @@ static void testDeviceClassification() {
     assert(erhai_osk_is_external_keyboard(false, 0x22d9, 0x3869, "BluetoothLowEnergy", 1u, 6u));
 }
 
-static void testStartupAndCoverTransitions() {
-    // Boot with cover attached and seeded OSK enabled -> hides OSK immediately.
-    ErhaiOskPolicy p;
-    erhai_osk_init(&p);
-    ErhaiOskDecision d = erhai_osk_evaluate(&p, true, 0, true, false);
-    assert(d.action == ERHAI_OSK_HIDE && d.hasKeyboard);
-    assert(std::strcmp(d.reason, "startup-keyboard-present") == 0);
-
-    // Duplicate attached notification does not override manual user toggle (user opened OSK manually).
-    d = erhai_osk_evaluate(&p, true, 0, true, false);
-    assert(d.action == ERHAI_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
-
-    // Cover detaches while OSK is currently off -> shows OSK.
-    d = erhai_osk_evaluate(&p, false, 0, false, false);
-    assert(d.action == ERHAI_OSK_SHOW && !d.hasKeyboard);
-    assert(std::strcmp(d.reason, "keyboard-removed") == 0);
-
-    // Closed by the user with no physical keyboard -> shown again (the only way to type, also at the login window).
-    d = erhai_osk_evaluate(&p, false, 0, false, false);
-    assert(d.action == ERHAI_OSK_SHOW && !d.hasKeyboard);
-    assert(std::strcmp(d.reason, "closed-without-keyboard") == 0);
-
-    // The OSK reported on again after that -> nothing to do.
-    d = erhai_osk_evaluate(&p, false, 0, true, false);
-    assert(d.action == ERHAI_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
-
-    // Cover re-attaches while OSK is on -> hides OSK.
-    d = erhai_osk_evaluate(&p, true, 0, true, false);
-    assert(d.action == ERHAI_OSK_HIDE && d.hasKeyboard);
-    assert(std::strcmp(d.reason, "keyboard-present") == 0);
-
-    // Boot with no cover and OSK off -> shows OSK on startup.
-    erhai_osk_init(&p);
-    d = erhai_osk_evaluate(&p, false, 0, false, false);
-    assert(d.action == ERHAI_OSK_SHOW && !d.hasKeyboard);
-    assert(std::strcmp(d.reason, "startup-no-keyboard") == 0);
-
-    // Boot with no cover and OSK already on -> leaves it alone.
-    erhai_osk_init(&p);
-    d = erhai_osk_evaluate(&p, false, 0, true, false);
-    assert(d.action == ERHAI_OSK_NONE && !d.hasKeyboard);
-    assert(std::strcmp(d.reason, "startup-already-shown") == 0);
-}
-
-static void testExternalKeyboardInteraction() {
-    ErhaiOskPolicy p;
-    erhai_osk_init(&p);
-
-    // Start detached with no external keyboard -> OSK shown.
-    ErhaiOskDecision d = erhai_osk_evaluate(&p, false, 0, false, false);
-    assert(d.action == ERHAI_OSK_SHOW);
-
-    // Plug in USB keyboard -> hides OSK.
-    d = erhai_osk_evaluate(&p, false, 1, true, false);
-    assert(d.action == ERHAI_OSK_HIDE && d.hasKeyboard);
-
-    // Attach cover while USB keyboard is still plugged -> still has keyboard, no-op.
-    d = erhai_osk_evaluate(&p, true, 1, false, false);
-    assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
-
-    // Detach cover while USB keyboard remains plugged -> stays hidden!
-    d = erhai_osk_evaluate(&p, false, 1, false, false);
-    assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
-
-    // With a keyboard, closing the OSK and opening it by hand are both left alone.
-    d = erhai_osk_evaluate(&p, false, 1, true, false);
-    assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
-    d = erhai_osk_evaluate(&p, false, 1, false, false);
-    assert(d.action == ERHAI_OSK_NONE && d.hasKeyboard);
-
-    // Unplug USB keyboard with cover detached -> shows OSK.
-    d = erhai_osk_evaluate(&p, false, 0, false, false);
-    assert(d.action == ERHAI_OSK_SHOW && !d.hasKeyboard);
-}
-
-static void testSwitchControl() {
-    // Switch Control must never be clobbered on startup, attach, or detach.
-    ErhaiOskPolicy p;
-    erhai_osk_init(&p);
-    ErhaiOskDecision d = erhai_osk_evaluate(&p, false, 0, false, true);
-    assert(d.action == ERHAI_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
-    d = erhai_osk_evaluate(&p, true, 0, true, true);
-    assert(d.action == ERHAI_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
-
-    // Once Switch Control is turned off, subsequent keyboard transitions resume normal OSK handling.
-    d = erhai_osk_evaluate(&p, false, 0, false, false);
-    assert(d.action == ERHAI_OSK_SHOW && std::strcmp(d.reason, "keyboard-removed") == 0);
+static void testVirtualKeyboardClassification() {
+    assert(erhai_osk_is_virtual_keyboard(ERHAI_VKEYBOARD_PRODUCT));
+    assert(!erhai_osk_is_virtual_keyboard("Other keyboard"));
+    // Even if a property such as Transport is missing or misleading, the
+    // project's virtual keyboard must not be mistaken for a physical keyboard.
+    assert(!erhai_osk_is_external_keyboard_ex(false, ERHAI_VKEYBOARD_PRODUCT, 0, 0, "USB", 1u, 6u));
+    assert(!erhai_osk_is_external_keyboard_ex(false, ERHAI_VKEYBOARD_PRODUCT, 0, 0, "", 1u, 6u));
+    assert(erhai_osk_is_external_keyboard_ex(false, "USB Keyboard", 0x05ac, 0x024f, "USB", 1u, 6u));
 }
 
 int main() {
     testDeviceClassification();
-    testStartupAndCoverTransitions();
-    testExternalKeyboardInteraction();
-    testSwitchControl();
+    testVirtualKeyboardClassification();
     std::puts("osk policy PASS");
     return 0;
 }

@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// erhai-osk: event-driven LaunchAgent that shows macOS's native Accessibility
-// Keyboard when neither the magnetic keyboard cover nor an external physical
-// keyboard is attached, and hides it when a physical keyboard is attached.
-//
-// Runs in both LoginWindow and Aqua sessions via org.erhai.osk.plist. Event-driven, with zero polling:
-//   - ErhaiKeyboard's "erhai-keyboard-attached" property (kIOMessageServicePropertyChange)
-//   - External keyboard IOHIDDevice arrival/termination (PrimaryUsage 0x01/0x06)
-//   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
-//
-// Diagnostics:
-//   erhai-osk --probe | --once | --stderr
+// Read-only diagnostics for macOS Accessibility Keyboard and attached HID devices.
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -34,22 +24,12 @@ _Static_assert(ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
 #define APP_ID "org.erhai.osk"
 #define COVER_CLASS "ErhaiKeyboard"
 #define COVER_ATTACH_KEY "erhai-keyboard-attached"
-// Posted to the distributed center by UAVirtualKeyboardSetEnabled (UniversalAccessCore) after it writes the setting,
-// with the poster's pid in userInfo (libUAPreferences UAPreferencesSendNotification).
-#define UA_DOMAIN CFSTR("com.apple.universalaccess")
-#define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
-
 typedef Boolean (*UABoolGetFn)(void);
-typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,
-                                       Boolean dwell,
-                                       Boolean startStopAssistiveControl,
-                                       Boolean startStopDwell);
 
 typedef struct {
     bool ready;
     const char *library;
     UABoolGetFn isEnabled;
-    UAVirtualKeyboardSetFn setEnabled;
     UABoolGetFn switchControlEnabled;
     UABoolGetFn outsideLoginWindow;
     char error[160];
@@ -66,34 +46,11 @@ typedef struct {
     char product[128];
 } ExternalKeyboard;
 
-static os_log_t gLog;
-static bool gStderr = false;
-static bool gRunning = false;
 static UaBackend gUa;
-static ErhaiOskPolicy gPolicy;
-
-static IONotificationPortRef gPort = NULL;
-static io_iterator_t gCoverMatchIter = 0;
-static io_service_t gCoverService = 0;
-static io_object_t gCoverInterest = 0;
-static bool gCoverAttached = false;
-
-static io_iterator_t gHidMatchIter = 0;
-static io_iterator_t gHidTermIter = 0;
+static bool gCoverAttached;
 enum { kMaxExternalKeyboards = 32 };
 static ExternalKeyboard gExternals[kMaxExternalKeyboards];
-static unsigned gExternalCount = 0;
-
-static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void note(const char *fmt, ...) {
-    char line[512];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
-    va_end(ap);
-    if (gLog) os_log(gLog, "%{public}s", line);
-    if (gStderr) fprintf(stderr, "erhai-osk: %s\n", line);
-}
+static unsigned gExternalCount;
 
 static bool loadUaBackend(void) {
     static const char *const kLibs[] = {
@@ -106,24 +63,24 @@ static bool loadUaBackend(void) {
         void *handle = dlopen(kLibs[i], RTLD_LAZY | RTLD_LOCAL);
         if (!handle) continue;
         UABoolGetFn isEn = (UABoolGetFn)dlsym(handle, "UAVirtualKeyboardIsEnabled");
-        UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(handle, "UAVirtualKeyboardSetEnabled");
-        if (!isEn || !setEn) continue;
+        if (!isEn) continue;
         gUa.ready = true;
         gUa.library = kLibs[i];
         gUa.isEnabled = isEn;
-        gUa.setEnabled = setEn;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
         gUa.outsideLoginWindow = (UABoolGetFn)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
         return true;
     }
     snprintf(gUa.error, sizeof(gUa.error),
-             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled/SetEnabled unavailable");
+             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled unavailable");
     return false;
 }
 
 static const char *sessionName(void) {
     if (!gUa.outsideLoginWindow) return "unknown";
-    return gUa.outsideLoginWindow() ? "aqua" : "loginwindow";
+    // On this macOS, UAIsRunningOutsideLoginWindowSession() returns true in
+    // the loginwindow session and false in the Aqua user session.
+    return gUa.outsideLoginWindow() ? "loginwindow" : "aqua";
 }
 
 static bool readBoolProperty(io_service_t service, CFStringRef key, bool *out) {
@@ -231,12 +188,13 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
-    *isExternal = erhai_osk_is_external_keyboard(builtIn,
-                                                 info->vendorId,
-                                                 info->productId,
-                                                 info->transport,
-                                                 info->primaryUsagePage,
-                                                 info->primaryUsage);
+    *isExternal = erhai_osk_is_external_keyboard_ex(builtIn,
+                                                    info->product,
+                                                    info->vendorId,
+                                                    info->productId,
+                                                    info->transport,
+                                                    info->primaryUsagePage,
+                                                    info->primaryUsage);
 }
 
 static bool addExternalKeyboard(const ExternalKeyboard *info) {
@@ -244,163 +202,11 @@ static bool addExternalKeyboard(const ExternalKeyboard *info) {
         if (gExternals[i].regId == info->regId) return false;
     }
     if (gExternalCount >= kMaxExternalKeyboards) {
-        note("external keyboard table full (%u), ignoring %#llx", gExternalCount, (unsigned long long)info->regId);
+        fprintf(stderr, "external keyboard table full (%u), ignoring %#llx\n", gExternalCount, (unsigned long long)info->regId);
         return false;
     }
     gExternals[gExternalCount++] = *info;
     return true;
-}
-
-static bool removeExternalKeyboard(uint64_t regId, ExternalKeyboard *removed) {
-    for (unsigned i = 0; i < gExternalCount; ++i) {
-        if (gExternals[i].regId == regId) {
-            if (removed) *removed = gExternals[i];
-            gExternals[i] = gExternals[--gExternalCount];
-            return true;
-        }
-    }
-    return false;
-}
-
-static void refreshCoverAttached(void) {
-    bool attached = false;
-    if (gCoverService && readBoolProperty(gCoverService, CFSTR(COVER_ATTACH_KEY), &attached)) {
-        gCoverAttached = attached;
-    } else {
-        gCoverAttached = false;
-    }
-}
-
-static void reconcile(const char *trigger) {
-    if (!gUa.ready) return;
-    const bool enabled = gUa.isEnabled() != false;
-    const bool switchControl = gUa.switchControlEnabled ? (gUa.switchControlEnabled() != false) : false;
-    const ErhaiOskDecision d = erhai_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, switchControl);
-
-    if (d.action == ERHAI_OSK_SHOW) {
-        gUa.setEnabled(true, false, true, true);
-        const bool after = gUa.isEnabled() != false;
-        note("trigger=%s cover=%d ext=%u -> SHOW (%s) enabled=%d->%d",
-             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
-             enabled ? 1 : 0, after ? 1 : 0);
-    } else if (d.action == ERHAI_OSK_HIDE) {
-        gUa.setEnabled(false, false, true, true);
-        const bool after = gUa.isEnabled() != false;
-        note("trigger=%s cover=%d ext=%u -> HIDE (%s) enabled=%d->%d",
-             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
-             enabled ? 1 : 0, after ? 1 : 0);
-    } else if (strcmp(trigger, "startup") == 0 ||
-               strcmp(d.reason, "switch-control-active") == 0) {
-        note("trigger=%s cover=%d ext=%u -> NONE (%s) switch=%d enabled=%d",
-             trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
-             switchControl ? 1 : 0, enabled ? 1 : 0);
-    }
-}
-
-static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
-    (void)ctx;
-    (void)service;
-    (void)argument;
-    if (messageType == kIOMessageServiceIsTerminated) {
-        note("%s terminated", COVER_CLASS);
-        if (gCoverInterest) IOObjectRelease(gCoverInterest);
-        if (gCoverService) IOObjectRelease(gCoverService);
-        gCoverInterest = 0;
-        gCoverService = 0;
-        gCoverAttached = false;
-        if (gRunning) reconcile("cover-terminated");
-        return;
-    }
-    if (messageType == kIOMessageServicePropertyChange) {
-        const bool prev = gCoverAttached;
-        refreshCoverAttached();
-        if (prev != gCoverAttached) {
-            note("%s %s=%d", COVER_CLASS, COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
-        }
-        if (gRunning) reconcile("cover-property");
-    }
-}
-
-static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name,
-                              const void *object, CFDictionaryRef userInfo) {
-    (void)center;
-    (void)observer;
-    (void)name;
-    (void)object;
-    // Our own SHOW or HIDE is not a change by the user.
-    CFNumberRef pid = userInfo ? CFDictionaryGetValue(userInfo, CFSTR("pid")) : NULL;
-    int poster = 0;
-    if (pid && CFGetTypeID(pid) == CFNumberGetTypeID() && CFNumberGetValue(pid, kCFNumberIntType, &poster) &&
-        poster == getpid()) {
-        return;
-    }
-    CFPreferencesAppSynchronize(UA_DOMAIN);
-    if (gRunning) reconcile("ua-changed");
-}
-
-static void drainCoverIterator(io_iterator_t iterator, bool notifyReconcile) {
-    bool foundNew = false;
-    for (io_service_t s; (s = IOIteratorNext(iterator));) {
-        if (gCoverService) {
-            IOObjectRelease(s);
-            continue;
-        }
-        gCoverService = s;
-        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, coverInterestCallback, NULL, &gCoverInterest);
-        refreshCoverAttached();
-        note("watching %s (%s=%d)", COVER_CLASS, COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
-        foundNew = true;
-    }
-    if (foundNew && notifyReconcile && gRunning) reconcile("cover-matched");
-}
-
-static void coverMatchedCallback(void *ctx, io_iterator_t iterator) {
-    (void)ctx;
-    drainCoverIterator(iterator, true);
-}
-
-static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
-    bool changed = false;
-    for (io_service_t s; (s = IOIteratorNext(iterator));) {
-        ExternalKeyboard info;
-        bool isExternal = false;
-        inspectHidDevice(s, &info, NULL, &isExternal);
-        IOObjectRelease(s);
-        if (isExternal && addExternalKeyboard(&info)) {
-            note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s (total=%u)",
-                 (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
-                 info.primaryUsagePage, info.primaryUsage,
-                 info.transport[0] ? info.transport : "-", info.product[0] ? info.product : "-", gExternalCount);
-            changed = true;
-        }
-    }
-    if (changed && notifyReconcile && gRunning) reconcile("hid-added");
-}
-
-static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
-    bool changed = false;
-    for (io_service_t s; (s = IOIteratorNext(iterator));) {
-        uint64_t regId = 0;
-        IORegistryEntryGetRegistryEntryID(s, &regId);
-        IOObjectRelease(s);
-        ExternalKeyboard removed;
-        if (removeExternalKeyboard(regId, &removed)) {
-            note("external keyboard removed: reg=%#llx class=%s vid=%#06x pid=%#06x (total=%u)",
-                 (unsigned long long)removed.regId, removed.ioClass, removed.vendorId, removed.productId, gExternalCount);
-            changed = true;
-        }
-    }
-    if (changed && notifyReconcile && gRunning) reconcile("hid-removed");
-}
-
-static void hidMatchedCallback(void *ctx, io_iterator_t iterator) {
-    (void)ctx;
-    drainHidMatched(iterator, true);
-}
-
-static void hidTerminatedCallback(void *ctx, io_iterator_t iterator) {
-    (void)ctx;
-    drainHidTerminated(iterator, true);
 }
 
 static void scanSnapshot(bool verboseProbe) {
@@ -447,86 +253,19 @@ static void scanSnapshot(bool verboseProbe) {
         IOObjectRelease(it);
     }
 
-    if (verboseProbe) {
-        ErhaiOskPolicy preview;
-        erhai_osk_init(&preview);
-        const bool enabled = gUa.ready ? (gUa.isEnabled() != false) : false;
-        const bool switchControl = (gUa.ready && gUa.switchControlEnabled) ? (gUa.switchControlEnabled() != false) : false;
-        const ErhaiOskDecision d = erhai_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, switchControl);
-        const char *act = d.action == ERHAI_OSK_SHOW ? "show" : d.action == ERHAI_OSK_HIDE ? "hide" : "none";
-        printf("  external-keyboards: %u\n", gExternalCount);
-        printf("  decision: %s (reason=%s has-keyboard=%d)\n",
-               act, d.reason, d.hasKeyboard ? 1 : 0);
-    }
+    if (verboseProbe) printf("  external-keyboards: %u\n", gExternalCount);
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        bool doProbe = false, doOnce = false;
         for (int i = 1; i < argc; ++i) {
-            if (strcmp(argv[i], "--probe") == 0) doProbe = true;
-            else if (strcmp(argv[i], "--once") == 0) doOnce = true;
-            else if (strcmp(argv[i], "--stderr") == 0) gStderr = true;
-            else {
+            if (strcmp(argv[i], "--probe") && strcmp(argv[i], "--once") && strcmp(argv[i], "--stderr")) {
                 fprintf(stderr, "usage: erhai-osk [--probe | --once] [--stderr]\n");
                 return 2;
             }
         }
-
-        gLog = os_log_create(APP_ID, "daemon");
         loadUaBackend();
-
-        if (doProbe) {
-            scanSnapshot(true);
-            return gUa.ready ? 0 : 1;
-        }
-
-        if (!gUa.ready) {
-            note("%s; exiting cleanly", gUa.error);
-            return doOnce ? 1 : 0;
-        }
-
-        erhai_osk_init(&gPolicy);
-        if (doOnce) {
-            scanSnapshot(false);
-            reconcile("startup");
-            return 0;
-        }
-
-        gPort = IONotificationPortCreate(kIOMainPortDefault);
-        if (!gPort) {
-            note("IONotificationPortCreate failed");
-            return 1;
-        }
-        IONotificationPortSetDispatchQueue(gPort, dispatch_get_main_queue());
-
-        // Arm IOKit matching/termination watchers and drain initial iterators before reconciling.
-        // Arm termination before first-match so a device removed during startup cannot be missed.
-        if (IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification,
-                                             IOServiceMatching("IOHIDDevice"),
-                                             hidTerminatedCallback, NULL, &gHidTermIter) == KERN_SUCCESS) {
-            for (io_service_t s; (s = IOIteratorNext(gHidTermIter));) IOObjectRelease(s);
-        }
-        if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
-                                             IOServiceMatching(COVER_CLASS),
-                                             coverMatchedCallback, NULL, &gCoverMatchIter) == KERN_SUCCESS) {
-            drainCoverIterator(gCoverMatchIter, false);
-        }
-        if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
-                                             IOServiceMatching("IOHIDDevice"),
-                                             hidMatchedCallback, NULL, &gHidMatchIter) == KERN_SUCCESS) {
-            drainHidMatched(gHidMatchIter, false);
-        }
-
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, uaChangedCallback, UA_CHANGED,
-                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
-
-        gRunning = true;
-        note("started (session=%s cover=%d ext=%u)",
-             sessionName(), gCoverAttached ? 1 : 0, gExternalCount);
-        reconcile("startup");
-        // The distributed center delivers on the main run loop, which also drains the main queue.
-        CFRunLoopRun();
+        scanSnapshot(true);
+        return gUa.ready ? 0 : 1;
     }
-    return 0;
 }
