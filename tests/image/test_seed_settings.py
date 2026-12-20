@@ -30,6 +30,17 @@ def seeded(originals=None, **settings):
             for path, data, mode, uid, gid in entries}
 
 
+class LoginKeyboard(unittest.TestCase):
+    def test_seed_preserves_other_accessibility_options(self):
+        original = plistlib.dumps({'accessibilitySettings': {'voiceOverOnOff': True}})
+        entries = seeded({seed.LOGIN: original}, accessibility_keyboard=True)
+        options = entries[seed.LOGIN][0]['accessibilitySettings']
+        self.assertTrue(options['virtualKeyboardOnOff'])
+        self.assertEqual(options['AssistiveControlType'], 2)
+        self.assertTrue(options['voiceOverOnOff'])
+        self.assertNotIn(HOME + '/Library/Preferences/com.apple.universalaccess.plist', entries)
+
+
 class NativeDefaults(unittest.TestCase):
     def test_desktop_keeps_default_media_routing(self):
         overrides = plistlib.loads(seed.launchd_overrides(None))
