@@ -23,6 +23,29 @@ def board():
     return tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['wifi']
 
 
+def firmware(model=None):
+    """The Wi-Fi files MODEL loads, each with its PATH under firmware/vendor/erhai/WCN7860: the board's, with the model's
+    own in place of those it names. The service is built once for every model, so a model's file keeps the size."""
+    files = {f['name']: dict(f, path=f['name']) for f in board()['firmware']}
+    variants = {v['name']: v for v in tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['variants']}
+    for own in variants[model].get('wifi_firmware', []) if model else []:
+        if own['name'] not in files or own['size'] != files[own['name']]['size']:
+            raise ValueError(f'{model} Wi-Fi file {own["name"]}: a model replaces a board file of the same size')
+        files[own['name']] = own
+    return list(files.values())
+
+
+def place_firmware(root, model=None):
+    fw = root / 'Library/Firmware/WCN7860'
+    fw.mkdir(parents=True, exist_ok=True)
+    for f in firmware(model):
+        src = PROJECT / 'firmware/vendor/erhai/WCN7860' / f['path']
+        data = src.read_bytes()
+        if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
+            raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')
+        (fw / f['name']).write_bytes(data)
+
+
 def kext_version():
     digest = hashlib.sha256()
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
@@ -37,7 +60,7 @@ def kext_version():
 
 
 def artifacts_version():
-    """Content key covering every input to the WCN7860 userland services and firmware overlay."""
+    """Content key covering every input to the WCN7860 userland services."""
     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
     fw_spec = board()['firmware']
     meta = {'container': pin['container'], 'mac_sdk': pin['mac_sdk'], 'firmware': fw_spec}
@@ -48,7 +71,6 @@ def artifacts_version():
         KEXT / 'Sm8750Wifi/Sm8750WifiNet.h',
         KEXT / 'Sm8750Wifi/WifiProfile.h',
         *(p for p in pc['sources'](SERVICES) if p.suffix != '.license'),
-        *(PROJECT / 'firmware/vendor/erhai/WCN7860' / f['name'] for f in fw_spec),
     ]
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()
@@ -110,44 +132,23 @@ def trust(output, original):
     return tc['trust_bundle'](hashes, original, namespace='org.erhai.wifi')
 
 
-def artifacts(output, inputs, build):
+def artifacts(output, inputs, build, model=None):
+    """The Wi-Fi services, built once (the product cache keeps them), and MODEL's firmware beside them."""
     work = output / 'wifi'
     work.mkdir(exist_ok=True)
     root = work / 'install'
     stamp = work / '.artifacts-version'
     key = artifacts_version()
-    if (stamp.is_file() and stamp.read_text() == key and (work / 'install.tar').is_file()
-            and all(p.is_file() for p, _ in install_entries(root))):
-        return root
-    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
-    cache_root = pc['resolve'](inputs)
-    if pc['restore_tree'](cache_root, 'wifi-user', key,
-                          [('install', root), ('install.tar', work / 'install.tar')]) is not None:
-        if all(p.is_file() for p, _ in install_entries(root)):
-            stamp.write_text(key)
-            return root
-        pc['evict'](cache_root, 'wifi-user', key)
-    shutil.rmtree(root, ignore_errors=True)
-    sdk_pin = build['PIN']['mac_sdk']
-    sdk = (inputs / sdk_pin['directory']).resolve()
-    if not sdk.is_dir() or build['digest'](sdk / 'SDKSettings.json') != sdk_pin['settings_sha256']:
-        raise ValueError(f'Supply the pinned macOS SDK at {sdk}')
-    image = build['container_image'](inputs, work)
-    jobs = build['build_jobs']()
-    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
-                    '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
-                    '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
-                    *build['compile_cache_args'](inputs),
-                    '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
-                    'python3', '/project/tools/build-support/wifi.py'], check=True)
-    fw = root / 'Library/Firmware/WCN7860'
-    fw.mkdir(parents=True, exist_ok=True)
-    for f in board()['firmware']:
-        src = PROJECT / 'firmware/vendor/erhai/WCN7860' / f['name']
-        data = src.read_bytes()
-        if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
-            raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')
-        (fw / f['name']).write_bytes(data)
+    services = lambda: all(p.is_file() for p, _ in install_entries(root) if 'Firmware' not in p.parts)
+    if not (stamp.is_file() and stamp.read_text() == key and services()):
+        pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+        cache_root = pc['resolve'](inputs)
+        if pc['restore_tree'](cache_root, 'wifi-user', key, [('install', root)]) is None or not services():
+            pc['evict'](cache_root, 'wifi-user', key)
+            build_services(output, inputs, build, root)
+            pc['store_tree'](cache_root, 'wifi-user', key, [('install', root)])
+        stamp.write_text(key)
+    place_firmware(root, model)
     with tarfile.open(work / 'install.tar.tmp', 'w') as tar:
         for path, mode in install_entries(root):
             info = tar.gettarinfo(str(path), arcname=str(path.relative_to(root)))
@@ -157,10 +158,23 @@ def artifacts(output, inputs, build):
             with path.open('rb') as data:
                 tar.addfile(info, data)
     (work / 'install.tar.tmp').replace(work / 'install.tar')
-    stamp.write_text(key)
-    pc['store_tree'](cache_root, 'wifi-user', key, [('install', root), ('install.tar', work / 'install.tar')])
     return root
 
+
+def build_services(output, inputs, build, root):
+    shutil.rmtree(root, ignore_errors=True)
+    sdk_pin = build['PIN']['mac_sdk']
+    sdk = (inputs / sdk_pin['directory']).resolve()
+    if not sdk.is_dir() or build['digest'](sdk / 'SDKSettings.json') != sdk_pin['settings_sha256']:
+        raise ValueError(f'Supply the pinned macOS SDK at {sdk}')
+    image = build['container_image'](inputs, output / 'wifi')
+    jobs = build['build_jobs']()
+    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
+                    '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
+                    '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
+                    *build['compile_cache_args'](inputs),
+                    '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
+                    'python3', '/project/tools/build-support/wifi.py'], check=True)
 
 if __name__ == '__main__':
     compile_services()

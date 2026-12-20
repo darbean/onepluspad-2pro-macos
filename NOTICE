@@ -227,6 +227,9 @@ Native build inputs
   545f65bf3395ad80407faffc13aec7bf98e458d9 and
   bfb49d4e7230e03898a51dea0d51c2ba79e69645; metal-compositor-worker-adapt
   fits them to the pinned metal2vulkan. The Metal patch
+  metallib-format-2-2 takes the format 2.2 metallib reader of
+  steelbrain/metal2vulkan (MIT, Anees Iqbal) 4bcb58dbb1899aaefed8e301a68e3e16e5547036,
+  86a813dc0, ca4759d43 and 9df5c5a8a, adapted to the pinned revision. The Metal patch
   metal-purgeable-placement-arc ports UniXNU/AdrenoMetal (MIT)
   b077ca6e4ea58119f12c3a5ace4075f52132b988. The Metal patch
   metal-device-query-abi ports EnglandLobster's UniXNU/AdrenoMetal change
@@ -374,13 +377,16 @@ BSD-2-Clause-Patent
   supplies the Erhai DMA mapping, read-only ESP window and Darwin bundle handoff.
 
 Ubuntu kernel
-  The RAM installer runs the Linux kernel and device tree of
-  ubuntu-pad2pro-v1.0.1-setup-boot.img, a release asset of
+  The installation environment runs the Linux kernel, device tree and
+  firmware of ubuntu-pad2pro-v1.0.2-setup-boot.img, a release asset of
   yzddmr6/onepluspad-2pro-mainline built from yzddmr6/linux-sm8750
-  923afcd8b90b809a1a2925408b03434fe92df3ce (GPL-2.0-only), and the macOS
-  boot images use that device tree as their bootloader device tree. The
-  build downloads the image from the URL and hash in
-  pins/kernel-build.lock.toml and does not modify the kernel; the macOS boot
+  e87020348141086978e542fcd9661fbf4359e82a (tag erhai-v1.0.2,
+  GPL-2.0-only), and the macOS boot images use that device tree as their
+  bootloader device tree. The build downloads the image from the URL and
+  hash in pins/kernel-build.lock.toml ([linux_boot]) and does not modify
+  the kernel or the firmware. The environment's kernel modules (socinfo
+  and linux-apfs-rw) are built from the source of that same
+  commit; the macOS boot
   images name the device tree's splash framebuffer reservation
   splash_region. Multi-boot entries are launched by UniXNU.efi from
   linux_rootfs without rewriting boot_a.
@@ -417,6 +423,9 @@ OnePlus stock firmware and configuration
   the same way in pins/sensors.lock.toml; the installer combines them with
   each tablet's own persist registry into its sensor pack. Original vendor
   terms apply to the stock files.
+  drivers/soc/display/Sm8750Dpu/DpuScaleLut.h holds the scaler coefficient
+  table sep1DLUTs of vendor.img /lib64/libqseed3.so from the same update,
+  recorded in pins/stock-license-status.lock.toml.
   No separate license text was identified for members labeled
   LicenseRef-OnePlus-C34-Stock. The byte-identical linux-firmware GMU image
   is also distributed under LICENSE.qcom, accompanied by NOTICE.qcom.
@@ -780,7 +789,7 @@ Board device tree
   (BSD-3-Clause). LICENSES/BSD-3-Clause.txt provides the license terms;
   copyright and attribution remain with each source file and its origin.
 
-Standalone host installer and RAM environment
+Installer and installation environment
   Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline,
   0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, by yzddmr6.
   tools/installer/layout.py adapts tools/prepare-dualboot.py; the host transaction
@@ -788,15 +797,34 @@ Standalone host installer and RAM environment
   adapts initramfs/init and initramfs/usb-acm. These adaptations are GPL-2.0-only;
   the standalone transport, sparse encoder and packaging helpers are original
   BSD-2-Clause-Patent code.
-  The generated RAM image includes unmodified Ubuntu arm64 BusyBox, GPT fdisk
-  and their runtime libraries, downloaded from the URLs and hashes in
-  pins/installer.lock.toml.
+  The generated installation environment includes unmodified Ubuntu arm64
+  packages (BusyBox, GPT fdisk, e2fsprogs, dosfstools, mtools, util-linux,
+  GNU tar, wpa_supplicant, CA certificates, Python 3.12,
+  python3-cryptography, liblzfse and their runtime libraries), downloaded
+  from the URLs and hashes in pins/installer.lock.toml.
   It preserves each distribution package's copyright/license notices under
   usr/share/doc. Binaries are generated build outputs, not source-tree files.
-  It also carries boot/installer/socinfo.ko (GPL-2.0-only), the unmodified
-  socinfo module of the erhai-kernel 1.0.1 package built from
-  yzddmr6/linux-sm8750 923afcd8b90b809a1a2925408b03434fe92df3ce and pinned
-  in pins/installer.lock.toml, to read the SoC identity for the sensor pack.
+  Its kernel module socinfo (GPL-2.0-only) is built unmodified
+  from yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a; socinfo
+  reads the SoC identity for the sensor pack. Its apfs.ko is
+  linux-apfs/linux-apfs-rw 03187127cd2e62cf78321cdb942eb3a7b17981f9
+  (GPL-2.0-only) with the patches in image/patches and
+  boot/installer/patches/linux-apfs-rw-linux-7.4.patch, which adapts it to
+  the 7.4 kernel; its b_folio change follows upstream linux-apfs-rw ddaa3d8.
+  It also carries static mkapfs and apfsck from the pinned apfsprogs (see
+  Disk image tools).
+  The touch interface boot/installer/ui (original, BSD-2-Clause-Patent) is
+  linked with, and the environment carries, inputs pinned in
+  pins/installer-ui.lock.toml and downloaded at build time, unmodified:
+  LVGL 9.6.1 (lvgl/lvgl a57f5f6880774798fed780267f0c7f7ed28e4973, release
+  asset lvgl-v9.6.1-lite.zip; MIT, LVGL LLC), including its fbdev and evdev
+  drivers and tiny_ttf (stb_truetype); cJSON.c and cJSON.h of
+  DaveGamble/cJSON c859b25da02955fef659d658b8f324b5cde87be3 (MIT, Dave
+  Gamble and cJSON contributors); and Noto Sans CJK SC Regular of
+  notofonts/noto-cjk 523d033d6cb47f4a80c58a35753646f5c3608a78
+  (Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf; OFL-1.1, Adobe and
+  Google). Their licence texts are under usr/share/doc/erhai-installer-ui in
+  the environment.
   tools/installer/sensors.py (GPL-2.0-only) takes the hw_platform and
   platform_subtype names and the soc0 attribute formats from Qualcomm's Android
   socinfo driver (The Linux Foundation, Linaro Ltd., Qualcomm Innovation

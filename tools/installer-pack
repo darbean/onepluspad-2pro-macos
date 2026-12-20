@@ -15,12 +15,13 @@ import sys
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 from main import UPDATE_FORMAT, digest, update_files
-from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, need, disk_capacity_mib, macos_bytes
+from layout import (DEFAULT_MODEL, DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, VARIANTS, need, disk_capacity_mib,
+                    macos_bytes)
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
 sys.path.insert(0, str(REPO / 'image'))
 from packed_ramdisk import split
-from root_inputs import STAMP, disk_stat, recorded
+from root_inputs import disk_stat
 import system_disk
 
 
@@ -51,14 +52,6 @@ def root_code(disk):
     return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def recorded_inputs(stamp, disk):
-    """The input identity the desktop build recorded for disk.img, checked to be this file's."""
-    record = recorded(stamp)
-    need(record, f'No {STAMP} beside disk.img; rebuild the desktop volumes')
-    need(record['disk_stat'] == disk_stat(disk), f'The {STAMP} beside disk.img describes another file; rebuild the desktop volumes')
-    return record['root_inputs_sha256']
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--update-only', action='store_true', help='Package for tools/install update')
@@ -72,6 +65,8 @@ def main():
     p.add_argument('--output', type=Path)
     p.add_argument('--layout', choices=LAYOUTS, required=True,
                    help='Target layout; build a separate full-capacity payload for each layout')
+    p.add_argument('--model', choices=VARIANTS, default=DEFAULT_MODEL,
+                   help=f'Tablet model (default: {DEFAULT_MODEL})')
     p.add_argument('--disk-gib', type=int, choices=sorted(DISK_PRESETS), default=512,
                    help='Target UFS SKU in GB for data sizing (256 or 512, default: 512)')
     p.add_argument('--disk-sectors', type=int,
@@ -83,8 +78,8 @@ def main():
     p.add_argument('--print-disk-size-mib', action='store_true',
                    help='Print the system disk size for --layout, without packaging')
     args = p.parse_args()
-    sizes = dict(disk_sectors=args.disk_sectors or DISK_PRESETS[args.disk_gib], android_gib=args.android_gib,
-                 linux_gib=args.linux_gib)
+    sizes = dict(model=args.model, disk_sectors=args.disk_sectors or DISK_PRESETS[args.disk_gib],
+                 android_gib=args.android_gib, linux_gib=args.linux_gib)
     capacity = disk_capacity_mib(args.layout, **sizes)
     if args.print_disk_size_mib:
         print(capacity)
@@ -127,8 +122,7 @@ def main():
     if 'linux' in LAYOUT_SYSTEMS[args.layout]:
         add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi')
     store_bytes = macos_bytes(args.layout, **sizes)
-    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=root_code(args.disk),
-                   root_inputs_sha256=recorded_inputs(args.disk.parent / STAMP, args.disk))
+    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=root_code(args.disk))
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
     disks = payload_disks(args.payload)
     if len(disks) == 2:
@@ -158,7 +152,7 @@ def main():
         for name in ('BOOT.BIN', 'VERSION'):
             subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
         add('esp', image)
-    manifest = dict(format=UPDATE_FORMAT if args.update_only else 2, layout=args.layout, **version,
+    manifest = dict(format=UPDATE_FORMAT if args.update_only else 2, layout=args.layout, model=args.model, **version,
                     store_bytes=store_bytes, files=files)
     (out / 'install.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(out / 'install.json')

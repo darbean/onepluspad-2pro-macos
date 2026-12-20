@@ -2971,5 +2971,23 @@
   "__ZN12AppleUSBXHCID2Ev": "0xfffffe000b460128",
   "__ZN12AppleUSBXHCI10gMetaClassE": "0xfffffe000cc88478",
   "__ZTV12AppleUSBXHCI": "0xfffffe0008a12008"
+ },
+ "interrupter_routing": {
+  "about": "xhci-abi.py route-ir0: the request classes' literal interrupter targets, found by instruction pattern in these functions, all set to 0 (counts per function), and the SHA-256 of AppleUSBXHCI's __TEXT_EXEC once they are",
+  "sites": {
+   "__ZN19AppleUSBXHCIRequest7prepareEv": {
+    "trb": 6,
+    "addTD": 2
+   },
+   "__ZN30AppleUSBXHCIIsochronousRequest7prepareEv": {
+    "trb": 3,
+    "addTD": 2
+   },
+   "__ZN25AppleUSBXHCISparseRequest7prepareEv": {
+    "trb": 1,
+    "addTD": 1
+   }
+  },
+  "text_sha256": "331049cb570d0cd94f4ab5edbe9e661a341707416ac0c9f66c97068aa2974bd2"
  }
 }

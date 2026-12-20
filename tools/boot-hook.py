@@ -48,7 +48,8 @@ BUNDLE_HEADER = 16 + 1024  # struct boot_bundle: four sizes and the command line
 EMBEDDED_MANAGER_MAGIC = 0x4d42554e58696e55  # "UniXNUBM"
 BOOT_VERSION_PROPS = ('com.android.build.boot.os_version', 'com.android.build.boot.security_patch')
 SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
-SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
+# Bytes the stock firmware was seen to change across boots (0x55: it clears bit 0).
+SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, 0x55, *range(0x5A, 0x62), 0x67, 0x7C}
 
 # struct stage0_meta after the 16-byte magic (256 bytes total -> 272 with magic):
 #   Q   stage0_offset
@@ -156,18 +157,18 @@ def load_board_config(board_path, gop_path=None):
     need(isinstance(sdam_ppid, int) and not isinstance(sdam_ppid, bool) and 0 < sdam_ppid <= 0xFFF,
          f'{board_path}: sdam_ppid must be in 0x1..0xfff')
     sdam_offset = pick('sdam_offset')
-    need(isinstance(sdam_offset, int) and not isinstance(sdam_offset, bool) and 0x45 <= sdam_offset <= 0x78,
-         f'{board_path}: sdam_offset {sdam_offset!r} must place 8 bytes inside 0x45..0x7f')
-    need(not any(b in SDAM_RESERVED for b in range(sdam_offset, sdam_offset + 8)),
-         f'{board_path}: sdam_offset {sdam_offset:#x}..{sdam_offset + 7:#x} overlaps reserved SDAM bytes')
+    need(isinstance(sdam_offset, int) and not isinstance(sdam_offset, bool) and 0x45 <= sdam_offset <= 0x7E,
+         f'{board_path}: sdam_offset {sdam_offset!r} must place 2 bytes inside 0x45..0x7f')
+    need(not any(b in SDAM_RESERVED for b in range(sdam_offset, sdam_offset + 2)),
+         f'{board_path}: sdam_offset {sdam_offset:#x}..{sdam_offset + 1:#x} overlaps reserved SDAM bytes')
     sdam_stage_offset = pick('sdam_stage_offset')
     need(isinstance(sdam_stage_offset, int) and not isinstance(sdam_stage_offset, bool) and 0x45 <= sdam_stage_offset <= 0x7E,
          f'{board_path}: sdam_stage_offset {sdam_stage_offset!r} must lie inside 0x45..0x7e for 2 bytes')
     stage_end = sdam_stage_offset + 1
     need(not any(b in SDAM_RESERVED for b in range(sdam_stage_offset, sdam_stage_offset + 2)),
          f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reserved SDAM bytes')
-    need(not (sdam_stage_offset < sdam_offset + 8 and sdam_offset < sdam_stage_offset + 2),
-         f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps boot mailbox {sdam_offset:#x}..{sdam_offset + 7:#x}')
+    need(not (sdam_stage_offset < sdam_offset + 2 and sdam_offset < sdam_stage_offset + 2),
+         f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps boot request {sdam_offset:#x}..{sdam_offset + 1:#x}')
     poll_off = raw.get('sleep', {}).get('sdam_poll_offset')
     if poll_off is not None:
         need(not (sdam_stage_offset < poll_off + 8 and poll_off < sdam_stage_offset + 2),

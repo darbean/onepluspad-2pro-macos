@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Boot switcher and boot-guard helper:
- *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts, dump, boot-stage
- *   macOS: next <macos|linux|android|menu>, clear-attempts
+ *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu|fastboot>, clear-attempts, dump, boot-stage
+ *   macOS: next <macos|linux|android|menu|fastboot>, clear-attempts
  *
- * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
- * ErhaiBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
- * via `lsblk` and delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
+ * The one-shot request uses `boot/stage0/handoff.h` and the boot guard counters
+ * `boot/guard/boot_guard.h`: on Linux through the PMIC SDAM2 nvmem sysfs and the
+ * macos_nvram block device, on macOS through the ErhaiBootMailbox IOKit service.
+ * On Linux, partitions are verified by GPT type and name via `lsblk`; ESP
+ * operations delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +33,7 @@
 #endif
 
 #include "../../boot/stage0/handoff.h"
+#include "../../boot/guard/boot_guard.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -43,20 +46,21 @@ struct cli_opts {
     const char *target;
     const char *config_path;
     const char *mailbox_file;
+    const char *nvram_file;
     int         no_reboot;
 };
 
 static void usage(FILE *out)
 {
 #ifdef __APPLE__
-    fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu> [--no-reboot]\n"
+    fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot]\n"
                  "  boot-switch clear-attempts\n");
 #else
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
-                 "  boot-switch next <macos|linux|android|menu> [--no-reboot] [--mailbox-file FILE]\n"
-                 "  boot-switch clear-attempts [--mailbox-file FILE]\n"
-                 "  boot-switch dump [--mailbox-file FILE]\n"
+                 "  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot] [--mailbox-file FILE] [--nvram-file FILE]\n"
+                 "  boot-switch clear-attempts [--nvram-file FILE]\n"
+                 "  boot-switch dump [--mailbox-file FILE] [--nvram-file FILE]\n"
                  "  boot-switch boot-stage [--mailbox-file FILE]\n");
 #endif
 }
@@ -69,7 +73,8 @@ static int parse_target(const char *s, const char **canonical, unsigned *id_out)
     if (strcasecmp(s, "linux") == 0 || strcasecmp(s, "ubuntu") == 0) {
         *canonical = "linux"; *id_out = STAGE0_ID_LINUX; return 0;
     }
-    if (strcasecmp(s, "menu") == 0)    { *canonical = "menu";    *id_out = STAGE0_ID_MENU;    return 0; }
+    if (strcasecmp(s, "menu") == 0)     { *canonical = "menu";     *id_out = STAGE0_ID_MENU;     return 0; }
+    if (strcasecmp(s, "fastboot") == 0) { *canonical = "fastboot"; *id_out = STAGE0_ID_FASTBOOT; return 0; }
     return -1;
 }
 
@@ -101,6 +106,7 @@ static int parse_cli(int argc, char **argv, struct cli_opts *o)
 #ifdef __linux__
         else if (!under_pkexec && strcmp(arg, "--config") == 0 && i < argc) o->config_path = argv[i++];
         else if (!under_pkexec && strcmp(arg, "--mailbox-file") == 0 && i < argc) o->mailbox_file = argv[i++];
+        else if (!under_pkexec && strcmp(arg, "--nvram-file") == 0 && i < argc) o->nvram_file = argv[i++];
 #endif
         else { (void)under_pkexec; return -1; }
     }
@@ -223,7 +229,7 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
 {
     const char *canonical = NULL;
     unsigned id = 0;
-    if (is_write && (parse_target(target_os, &canonical, &id) != 0 || id == STAGE0_ID_MENU)) {
+    if (is_write && (parse_target(target_os, &canonical, &id) != 0 || !stage0_id_is_os(id))) {
         fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", target_os);
         return -1;
     }
@@ -257,13 +263,15 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
     return run_argv(args);
 }
 
-static int resolve_verified_esp_device(char *part_dev, size_t cap)
+/* The partition named `name` with GPT type `type`, resolved from its by-partlabel link (`link_env` overrides it). */
+static int resolve_verified_partition(const char *name, const char *type, const char *link_env, char *part_dev, size_t cap)
 {
-    const char *link_path = "/dev/disk/by-partlabel/" BOOT_SWITCH_DEFAULT_ESP;
+    char link_path[PATH_MAX];
     const char *lsblk_bin = "/usr/bin/lsblk";
+    snprintf(link_path, sizeof(link_path), "/dev/disk/by-partlabel/%s", name);
     if (getenv("PKEXEC_UID") == NULL) {
-        const char *override = getenv("BOOT_SWITCH_ESP_LINK");
-        if (override && override[0]) link_path = override;
+        const char *override = getenv(link_env);
+        if (override && override[0] && strlen(override) < sizeof(link_path)) strcpy(link_path, override);
         lsblk_bin = "lsblk";
     }
     char resolved[PATH_MAX], line[256], guid[64], label[64], extra[8];
@@ -273,14 +281,18 @@ static int resolve_verified_esp_device(char *part_dev, size_t cap)
     }
     if (capture_lsblk(lsblk_bin, resolved, line, sizeof(line)) != 0 ||
         sscanf(line, "%63s %63s %7s", guid, label, extra) != 2 ||
-        strcasecmp(guid, EFI_SYSTEM_PART_GUID) != 0 ||
-        strcmp(label, BOOT_SWITCH_DEFAULT_ESP) != 0) {
-        fprintf(stderr, "boot-switch: %s failed lsblk EFI System Partition / '%s' check\n",
-                resolved, BOOT_SWITCH_DEFAULT_ESP);
+        strcasecmp(guid, type) != 0 ||
+        strcmp(label, name) != 0) {
+        fprintf(stderr, "boot-switch: %s failed lsblk type %s / '%s' check\n", resolved, type, name);
         return -1;
     }
     strcpy(part_dev, resolved);
     return 0;
+}
+
+static int resolve_verified_esp_device(char *part_dev, size_t cap)
+{
+    return resolve_verified_partition(BOOT_SWITCH_DEFAULT_ESP, EFI_SYSTEM_PART_GUID, "BOOT_SWITCH_ESP_LINK", part_dev, cap);
 }
 
 static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out, size_t cap)
@@ -498,15 +510,92 @@ static int linux_sdam_op(const char *file_override, int op, unsigned target)
     int rc = 0;
     if (op == 1) {
         rc = stage0_sdam_request_write(&io, target);
-        if (rc == 0) (void)stage0_sdam_guard_clear(&io);
-    } else if (op == 2) {
-        rc = stage0_sdam_request_clear(&io) ? 0 : -1;
     } else {
-        rc = stage0_sdam_guard_clear(&io);
+        rc = stage0_sdam_request_clear(&io) ? 0 : -1;
     }
     if (file_override) (void)fsync(fd);
     close(fd);
     return rc;
+}
+
+/* The boot guard slots in macos_nvram, or in `--nvram-file` for tests. */
+struct nvram_ctx {
+    int            fd;
+    unsigned char *block;
+};
+
+static int nvram_read(void *ctx, unsigned slot, boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES])
+{
+    const struct nvram_ctx *c = ctx;
+    if (pread(c->fd, c->block, BOOT_GUARD_SLOT_BYTES, (off_t)slot * BOOT_GUARD_SLOT_BYTES) != BOOT_GUARD_SLOT_BYTES)
+        return -1;
+    memcpy(record, c->block, BOOT_GUARD_RECORD_BYTES);
+    return 0;
+}
+
+static int nvram_write(void *ctx, unsigned slot, const boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES])
+{
+    const struct nvram_ctx *c = ctx;
+    memset(c->block, 0, BOOT_GUARD_SLOT_BYTES);
+    memcpy(c->block, record, BOOT_GUARD_RECORD_BYTES);
+    return pwrite(c->fd, c->block, BOOT_GUARD_SLOT_BYTES, (off_t)slot * BOOT_GUARD_SLOT_BYTES) == BOOT_GUARD_SLOT_BYTES
+        ? 0 : -1;
+}
+
+/* Writes reach the medium before pwrite returns: O_DSYNC on a block device with O_DIRECT is a FUA write. */
+static int nvram_open(const char *file_override, int writable, struct nvram_ctx *c, struct boot_guard_io *io)
+{
+    char dev[PATH_MAX];
+    const char *path = file_override;
+    int flags = (writable ? O_RDWR | O_DSYNC : O_RDONLY) | O_CLOEXEC;
+    if (!path) {
+        if (resolve_verified_partition(BOOT_GUARD_PART_NAME, BOOT_GUARD_PART_TYPE, "BOOT_SWITCH_NVRAM_LINK",
+                                       dev, sizeof(dev)) != 0)
+            return -1;
+        path = dev;
+        flags |= O_DIRECT;
+    }
+    if (posix_memalign((void **)&c->block, BOOT_GUARD_SLOT_BYTES, BOOT_GUARD_SLOT_BYTES) != 0) return -1;
+    c->fd = open(path, flags);
+    if (c->fd < 0) {
+        fprintf(stderr, "boot-switch: open %s: %s\n", path, strerror(errno));
+        free(c->block);
+        return -1;
+    }
+    io->read = nvram_read;
+    io->write = nvram_write;
+    io->ctx = c;
+    return 0;
+}
+
+static void nvram_close(struct nvram_ctx *c)
+{
+    close(c->fd);
+    free(c->block);
+}
+
+static int linux_guard_clear(const char *file_override)
+{
+    struct nvram_ctx c;
+    struct boot_guard_io io;
+    if (nvram_open(file_override, 1, &c, &io) != 0) return -1;
+    int rc = boot_guard_clear(&io);
+    if (rc != 0) fprintf(stderr, "boot-switch: failed to write the boot guard to %s\n", BOOT_GUARD_PART_NAME);
+    nvram_close(&c);
+    return rc;
+}
+
+static int linux_guard_dump(const char *file_override)
+{
+    struct nvram_ctx c;
+    struct boot_guard_io io;
+    struct boot_guard_state st;
+    if (nvram_open(file_override, 0, &c, &io) != 0) return -1;
+    boot_guard_load(&io, &st);
+    nvram_close(&c);
+    printf("guard=launcher:%u boot_bin:%u macos:%u linux:%u slot:%d sequence:%u\n",
+           st.g.launcher, st.g.boot_bin, st.g.macos, st.g.linux_os, st.slot, st.sequence);
+    return 0;
 }
 
 static int trigger_os_reboot(void)
@@ -580,7 +669,7 @@ int main(int argc, char **argv)
     if (strcmp(opts.cmd, "default") == 0) {
         const char *canonical = NULL;
         unsigned target_id = STAGE0_ID_NONE;
-        if (parse_target(opts.target, &canonical, &target_id) != 0 || target_id == STAGE0_ID_MENU) {
+        if (parse_target(opts.target, &canonical, &target_id) != 0 || !stage0_id_is_os(target_id)) {
             fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", opts.target);
             return 1;
         }
@@ -596,12 +685,13 @@ int main(int argc, char **argv)
         const char *canonical = NULL;
         unsigned target_id = STAGE0_ID_NONE;
         if (parse_target(opts.target, &canonical, &target_id) != 0) {
-            fprintf(stderr, "boot-switch: unknown boot target '%s' (expected macos, linux, android or menu)\n", opts.target);
+            fprintf(stderr, "boot-switch: unknown boot target '%s' (expected macos, linux, android, menu or fastboot)\n", opts.target);
             return 2;
         }
 #ifdef __linux__
         if (check_target_installed(target_id, canonical) != 0) return 1;
         if (linux_sdam_op(opts.mailbox_file, 1, target_id) != 0) return 1;
+        (void)linux_guard_clear(opts.nvram_file);
         if (!opts.no_reboot && trigger_os_reboot() != 0) {
             (void)linux_sdam_op(opts.mailbox_file, 2, 0);
             return 1;
@@ -617,12 +707,13 @@ int main(int argc, char **argv)
 
 #ifdef __linux__
     if (strcmp(opts.cmd, "dump") == 0) {
-        return linux_sdam_dump(opts.mailbox_file) == 0 ? 0 : 1;
+        int rc = linux_sdam_dump(opts.mailbox_file);
+        return (linux_guard_dump(opts.nvram_file) == 0 && rc == 0) ? 0 : 1;
     }
     if (strcmp(opts.cmd, "boot-stage") == 0) {
         return linux_sdam_boot_stage(opts.mailbox_file) == 0 ? 0 : 1;
     }
-    return linux_sdam_op(opts.mailbox_file, 0, 0) == 0 ? 0 : 1;
+    return linux_guard_clear(opts.nvram_file) == 0 ? 0 : 1;
 #elif defined(__APPLE__)
     return macos_kext_op("clear-attempts", kCFBooleanTrue) == 0 ? 0 : 1;
 #endif

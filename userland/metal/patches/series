@@ -25,5 +25,7 @@ metal-wake-room-waiter.patch
 unheld-memoryless-colors-left-out.patch
 adreno-830-dont-care-store.patch
 metal-varyings-map-infinities.patch
-mtlb-2-2-optional-extended-header.patch
-macos-qos-test-closure.patch
+metallib-format-2-2.patch
+struct-array-reference.patch
+color-raster-order-groups-take-the-fetch-order.patch
+slot-textures-through-argument-samplers.patch

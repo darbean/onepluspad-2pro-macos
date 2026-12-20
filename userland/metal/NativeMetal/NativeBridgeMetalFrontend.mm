@@ -64,6 +64,7 @@
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
 
+extern "C" uint32_t dyld_get_active_platform(void);   // libdyld (mach-o/dyld_priv.h): a PLATFORM_* of mach-o/loader.h
 static NmbDevice *gDevice;
 static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)
 static id gDeviceObject;
@@ -1151,7 +1152,7 @@ static NSString *compileArguments(MTLCompileOptions *options) {
  NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
  const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
  const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
- [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
+ [arguments addObject:@(nbLanguageStandard(major,minor,dyld_get_active_platform()==PLATFORM_IOS).c_str())];
  const SEL modeSelector=sel_registerName("mathMode"),functionsSelector=sel_registerName("mathFloatingPointFunctions");
  NSString *modeName=nil,*functionsName=nil;
  if([options respondsToSelector:modeSelector] && [options respondsToSelector:functionsSelector]) {
@@ -2681,9 +2682,7 @@ static bool unpackConstantValues(MTLFunctionConstantValues *values,NSArray **ind
  return (id<MTLFunction>)function;
 }
 @end
-// A function's wrapped bitcode in its library's metallib: the function list's entry NAMEd as the function, MDSZ bytes at OFFT's bitcode
-// offset into the bitcode section (header: function list at 24, bitcode section offset and size at 72 and 80; tags a fourcc, a u16
-// length and the bytes, up to ENDT).
+// A function's wrapped bitcode in its library's metallib: the function list's entry NAMEd as the function.
 static NSData *functionBitcode(NBFunction *function) {
  NBLibrary *library=function.library;
  const char *wanted=(function.sourceName?:function.name).UTF8String;

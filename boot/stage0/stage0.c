@@ -333,7 +333,6 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 {
 	struct stage0_in in;
 	struct stage0_out out;
-	struct stage0_guard guard;
 	struct s0_sdam_ctx sdam_ctx;
 	struct stage0_sdam_io sdam_io;
 	int sdam = -1;
@@ -346,7 +345,6 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	in.boot_mode = STAGE0_MODE_NORMAL;
 	in.request_target = STAGE0_ID_NONE;
 	in.keys = 0u;
-	stage0_guard_zero(&guard);
 
 	sdam_ctx.m = m;
 	sdam_ctx.apid = -1;
@@ -370,10 +368,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 			sdam_ctx.apid = sdam;
 			if (sdam >= 0 && m->sdam_stage_offset)
 				(void)stage0_sdam_stage_write(&sdam_io, m->sdam_stage_offset, STAGE0_BOOT_STAGE_STAGE0);
-			if (sdam >= 0 && m->sdam_offset) {
+			if (sdam >= 0 && m->sdam_offset)
 				(void)stage0_sdam_request_read(&sdam_io, &in.request_target);
-				(void)stage0_sdam_guard_read(&sdam_io, &guard);
-			}
 			in.keys = read_keys(m, pon, gpio);
 		}
 	}
@@ -387,7 +383,7 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 		cache_clean_inval(m->splash_base, m->splash_size);
 		if (m->mailbox_base) {
 			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
-			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags, &guard);
+			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags);
 			cache_clean_inval(m->mailbox_base + STAGE0_HANDOFF_OFFSET, STAGE0_RECORD_BYTES);
 		}
 		return 1;

@@ -136,7 +136,7 @@ class PrebuiltTests(unittest.TestCase):
     def test_pack_verify_and_hydrate_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _, inputs, dist = self._pack_fresh(root)
+            src_out, inputs, dist = self._pack_fresh(root)
             manifest = self.prebuilt['verify_clean_prebuilt'](dist)
             self.assertEqual(manifest['version'], (REPO / 'VERSION').read_text().strip())
 
@@ -144,6 +144,14 @@ class PrebuiltTests(unittest.TestCase):
             hydrated = root / 'hydrated-out'
             host_tools = self.prebuilt['hydrate'](str(dist), inputs, hydrated, self.build)
             self.assertEqual(host_tools, (hydrated / 'prebuilt-host-tools').resolve())
+
+            # The installation environment is a release asset of its own, listed with the archives' digests.
+            boot = tarfile.open(fileobj=__import__('io').BytesIO(subprocess.run(
+                ['zstd', '-dc', dist / self.prebuilt['ARCHIVE_NAMES']['boot']], check=True, capture_output=True).stdout))
+            self.assertNotIn('ram-installer/installer.img', boot.getnames())
+            sums = (dist / self.prebuilt['SUMS_NAME']).read_text()
+            self.assertIn(f"{hashlib.sha256((dist / 'installer.img').read_bytes()).hexdigest()}  installer.img\n", sums)
+            self.assertEqual((hydrated / 'ram-installer/installer.img').read_bytes(), (src_out / 'ram-installer/installer.img').read_bytes())
 
             # Verify release utilities are present while DEV_BINARIES were stripped!
             utilities = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
@@ -211,7 +219,8 @@ class PrebuiltTests(unittest.TestCase):
         manifest['archives'][role]['sha256'] = self.prebuilt['sha256_file'](zst_path)
         (dist / self.prebuilt['MANIFEST_NAME']).write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
         sums = [f'{self.prebuilt["sha256_file"](dist / n)}  {n}\n'
-                for n in sorted([self.prebuilt['MANIFEST_NAME'], *self.prebuilt['ARCHIVE_NAMES'].values()])]
+                for n in sorted([self.prebuilt['MANIFEST_NAME'], *self.prebuilt['ARCHIVE_NAMES'].values(),
+                                     self.prebuilt['INSTALLER_NAME']])]
         (dist / self.prebuilt['SUMS_NAME']).write_text(''.join(sums))
 
     def test_compliance_gate_rejects_every_forbidden_class(self):
@@ -261,7 +270,8 @@ class PrebuiltTests(unittest.TestCase):
             manifest['components']['kernel'] = '0' * 64
             manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
             sums = [f'{self.prebuilt["sha256_file"](dist / n)}  {n}\n'
-                    for n in sorted([self.prebuilt['MANIFEST_NAME'], *self.prebuilt['ARCHIVE_NAMES'].values()])]
+                    for n in sorted([self.prebuilt['MANIFEST_NAME'], *self.prebuilt['ARCHIVE_NAMES'].values(),
+                                     self.prebuilt['INSTALLER_NAME']])]
             (dist / self.prebuilt['SUMS_NAME']).write_text(''.join(sums))
             with self.assertRaisesRegex(ValueError, 'does not match this repository checkout'):
                 self.prebuilt['hydrate'](str(dist), inputs, root / 'out', self.build)

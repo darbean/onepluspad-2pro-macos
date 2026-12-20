@@ -10,6 +10,7 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [firmware.lock.toml](firmware.lock.toml)
 - [image-tools.lock.toml](image-tools.lock.toml)
 - [installer.lock.toml](installer.lock.toml)
+- [installer-ui.lock.toml](installer-ui.lock.toml)
 - [kernel-build.lock.toml](kernel-build.lock.toml)
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
@@ -23,4 +24,6 @@ The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU 
 
 stock-license-status.lock.toml lists every bundled stock member, including the panel brightness XML, with its redistribution status. Unknown permission is not a license grant.
 
-When changing the Linux kernel pinned in `[linux_boot]` of kernel-build.lock.toml, replace `boot/installer/socinfo.ko` with the module from the same release's kernel package and update `[socinfo]` in installer.lock.toml.
+`[linux_boot]` in kernel-build.lock.toml pins the OnePlus Ubuntu release's setup image and the commit of its kernel source: the installation environment uses the image's kernel, device tree and firmware, and builds `socinfo` and `apfs.ko` from the source at `source` and `commit`; change both together.
+
+installer.lock.toml pins the Ubuntu arm64 packages of the installation environment, and in `[[kernel_tool]]` the released kernel's own toolchain (cross GCC, binutils, pahole, Rust, bindgen) its kernel modules are built with; installer-ui.lock.toml pins the touch interface's LVGL, cJSON, Noto Sans CJK SC font and the Ubuntu arm64 packages of its static link.

@@ -6,8 +6,8 @@
 //
 // The bundle comes from the SEC handoff when the boot image embeds one, or
 // else from the entry's volume: EFI/DARWIN/BOOT.BIN by default, falling back
-// to EFI/DARWIN/BOOT.PREV.BIN when BOOT.BIN failed twice in a row (tracked in
-// the retained-memory mailbox) or cannot be read/validated. The firmware's
+// to EFI/DARWIN/BOOT.PREV.BIN when BOOT.BIN failed twice in a row (the boot
+// guard counters in macos_nvram) or cannot be read/validated. The firmware's
 // UFS driver stops the controller at ExitBootServices.
 #include <PiDxe.h>
 #include <Library/BaseLib.h>
@@ -19,6 +19,8 @@
 #include <Library/MemoryMapLib.h>
 #include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/BlockIo.h>
+#include <Protocol/PartitionInfo.h>
 #include <Protocol/UniXNULoader.h>
 
 #include "BootArgs.h"
@@ -36,6 +38,7 @@ STATIC UINT64 mExpectedWindowSize;
 #include "../BootManager/ErhaiBootBoard.h"
 #include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
 #include "../BootManager/ErhaiSdam.h"
+#include "../BootManager/ErhaiGuardStore.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 extern UINT32 ErhaiGetInstalledOs(VOID);
@@ -149,9 +152,11 @@ DarwinLoaderBoot(
     if (haveSdam) {
         (VOID)stage0_sdam_stage_write(&sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_DARWINBOOT);
     }
-    if (!embedded && haveSdam) {
-        struct stage0_guard guard;
-        (VOID)stage0_sdam_guard_read(&sdam, &guard);
+    struct boot_guard_io guardIo;
+    BOOLEAN haveGuard = !EFI_ERROR(ErhaiGuardInit(&guardIo));
+    if (!embedded && haveGuard) {
+        struct boot_guard guard;
+        boot_guard_read(&guardIo, &guard);
         usedPrev = boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV;
         if (usedPrev) {
             checkpoint(box, "DarwinBoot BOOT.BIN failed twice; loading BOOT.PREV.BIN\n");
@@ -411,11 +416,11 @@ TryBundle:
         allocated = NULL;
     }
 
-    if (haveSdam) {
+    if (haveGuard) {
         if (embedded) {
-            (VOID)stage0_sdam_guard_clear_launcher(&sdam);
+            (VOID)boot_guard_clear_launcher(&guardIo);
         } else {
-            (VOID)boot_darwin_record_attempt(&sdam, usedPrev ? 1 : 0);
+            (VOID)boot_darwin_record_attempt(&guardIo, usedPrev ? 1 : 0);
         }
     }
 

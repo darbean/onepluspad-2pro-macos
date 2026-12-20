@@ -79,6 +79,8 @@ pon_log_ppids = [0x074, 0x075]
 
 [display.panel]
 model = "CSOT XN242"
+# XN242 QDCM 24924_StandardP3 (SDR, sRGB transfer, 6500 K). Nominal CIE xy from CSS Color 4 §10.4.
+chromaticity = { red = [0.680, 0.320], green = [0.265, 0.690], blue = [0.150, 0.060], white = [0.3127, 0.3290] }
 # Linux panel-novatek-nt36536.c, csot_xn242_desc.
 size_mm = [274, 193]
 # Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.
@@ -494,7 +496,7 @@ hall_active_low = true
 # Off until the open reading is confirmed on the device; then on by default.
 lid_enabled = true
 kbd_gpio = 96
-# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x57 boot mailbox ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count (0x6e's high half the reset cause, [reset]), 0x72..0x75 USB host trace ([usb.host]).
+# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x51 one-shot request ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count (0x6e's high half the reset cause, [reset]), 0x72..0x75 USB host trace ([usb.host]).
 sdam_poll_offset = 0x68
 
 [video]
@@ -607,14 +609,13 @@ render_reserve_mib = 1536
 idle_mode = 2
 idle_ddr_level = 8
 
-# OPD2413 512 GB stock geometry; prepare-dualboot.py at the installer source pin.
-# Existing userdata is deliberately not moved to a new alignment.
+# 512 GB stock geometry; prepare-dualboot.py at the installer source pin. Where super ends, and userdata starts, is the
+# model's ([[variants]]). Existing userdata is deliberately not moved to a new alignment.
 [installer]
 disk = "/dev/sda"
 sector_bytes = 4096
 disk_sectors = 124196864
 last_usable_lba = 124196858
-userdata_first_lba = 3617586
 alignment_bytes = 8388608
 android_gib = 16
 linux_root_gib = 60
@@ -624,9 +625,6 @@ macos_nvram_mib = 8
 # The macos partition holds the whole system disk (Apple's system and the Data volume in one container) and is at
 # least this large: the system with its cryptexes takes about 30 GiB.
 macos_gib = 64
-project_id = "24926"
-# Domestic OPD2413 (24926) and global OPD2415 / OnePlus Pad 3 (24976) share the same hardware platform.
-project_ids = ["24926", "24976"]
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 
@@ -665,6 +663,8 @@ last = 16903
 name = "frp"
 type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
 
+# An A/B pair may carry its two type GUIDs in either order: fastboot --set-active swaps them (seen on OPD2413 and
+# OPD2415).
 [[installer.protected]]
 number = 6
 first = 16904
@@ -724,17 +724,50 @@ type = "19BD2752-DBDE-477E-AB4E-4E5F8246FFC1"
 [[installer.protected]]
 number = 14
 first = 369388
-last = 3617585
 name = "super"
 type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
+
+# The models of this board. The installer tells them apart by the GPT their stock firmware made: where super ends
+# (userdata starts on the next sector). The project ID follows the Android build that was flashed, not the hardware (an
+# OPD2413 running the global OxygenOS reports 24976), so it is only checked against the model's list. Other entries are
+# the board parameters in which a model differs from the first one; a Wi-Fi file keeps the name and size it replaces.
+[[variants]]
+name = "opd2413"
+product = "OnePlus Pad 2 Pro"
+project_ids = ["24926", "24976"]
+super_last_lba = 3617585
+
+# Community port, not verified by the maintainer: super from the tablet's GPT (github.com/cescqh-cloud/pad4pro-macos
+# DEVICE_AUDIT.md 3.2). Every other board parameter and the stock firmware the build carries match the OPD2413 (its
+# HARDWARE_DIFF.md 1 and 2).
+[[variants]]
+name = "opd2409"
+product = "OPPO Pad 4 Pro"
+project_ids = ["24924"]
+super_last_lba = 3643623
+
+# Community port, not verified by the maintainer: super from OPD2415_EDL.zip IMAGES/rawprogram0.xml, confirmed on the
+# tablet (github.com/nadelacruz-00/oneplus-pad3-macos PORT-OPD2415.md); the Wi-Fi board data of the OPD2415
+# 16.0.1.302(EX01) odm.img.
+[[variants]]
+name = "opd2415"
+product = "OnePlus Pad 3"
+project_ids = ["24976", "24926"]
+super_last_lba = 3228633
+
+[[variants.wifi_firmware]]
+name = "bdwlan.elf"
+path = "opd2415/bdwlan.elf"
+size = 125264
+sha256 = "8d7fd146170a4307b1b1c1aaac8acbf2316e740567e6e276ae8a88a470a6f79d"
 
 [boot.stage0]
 # First 4 KiB page of the 7 MiB cvp carveout (0x9cb00000, Linux sm8750-erhai.dts),
 # mapped uncached in UEFI PIL_Reserved: +0x40 same-boot Stage 0 -> UEFI handoff only.
 mailbox_base = 0x9cb00000
-# PMIC SDAM2 (pmk8550 nvram@7100, SID 0, PPID 0x071): cross-reset one-shot request (+0..+1)
-# and boot-guard attempt counters (+2..+7), 8 bytes total inside Linux nvmem range 0x40..0x7f.
-# Placed at 0x50..0x57 (all-zero on hardware); avoids 0x40..0x44 (header), 0x48 (restart_reason),
+# PMIC SDAM2 (pmk8550 nvram@7100, SID 0, PPID 0x071): the cross-reset one-shot request, 2 bytes at 0x50..0x51 inside
+# Linux nvmem range 0x40..0x7f; losing it only boots the default entry. The boot guard counters are in macos_nvram: the
+# stock firmware clears bit 0 of 0x55 at every boot. Avoids 0x40..0x44 (header), 0x48 (restart_reason),
 # 0x49/0x4e (non-zero), 0x58 (wr_thermal_flag), 0x5a..0x5f & 0x67 (rewritten across boots),
 # 0x68..0x6f (sleep telemetry), 0x72..0x75 (USB host trace), 0x76..0x7b (alarm_log), 0x7c (non-zero) and 0x7d (cleared at every boot).
 sdam_ppid = 0x071

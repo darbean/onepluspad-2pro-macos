@@ -776,13 +776,18 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "ufs-root-publication"
-paths = ["drivers/soc/ufs/"]
+paths = ["drivers/soc/ufs/", "boot/guard/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/root_publication.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "ufs-sleep-clocks"
 paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/sleep_clocks.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "ufs-smmu-takeover"
+paths = ["drivers/soc/ufs/", "drivers/common/smmu/SmmuAsid.h", "drivers/common/smmu/SmmuIdentity.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs -Idrivers/common/smmu drivers/soc/ufs/tests/smmu_takeover.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-acm-rx"
@@ -828,6 +833,11 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"
 "$OUT/t_clocks"
 '''
+
+[[test]]
+name = "usb-host-xhci-abi"
+paths = ["drivers/soc/usb/host/tooling/k27/xhci-abi.py", "drivers/soc/usb/host/data/usb-xhci/"]
+run = "python3 drivers/soc/usb/host/tooling/k27/xhci-abi.py self-test"
 
 [[test]]
 name = "usb-host-lifecycle"
@@ -956,6 +966,11 @@ paths = ["tests/image/test_seed_settings.py", "image/"]
 run = "python3 tests/image/test_seed_settings.py"
 
 [[test]]
+name = "tablet-assembly"
+paths = ["tests/image/test_tablet_assembly.py", "image/apfs_vm.py", "image/system_disk.py", "image/build_volumes.py", "image/trust_gate.py", "tools/build-support/tablet.py", "tools/build-support/prebuilt.py", "tools/build"]
+run = "python3 tests/image/test_tablet_assembly.py"
+
+[[test]]
 name = "image-project-links"
 paths = ["tests/image/test_project_links.py", "image/project-links.sh"]
 run = "python3 tests/image/test_project_links.py"
@@ -977,7 +992,7 @@ run = "python3 tests/installer/test_install.py"
 
 [[test]]
 name = "installer-transport"
-paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/server"]
+paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/init", "boot/installer/server"]
 run = "python3 tests/installer/test_transport.py"
 
 [[test]]
@@ -1048,7 +1063,7 @@ run = "python3 boot/menu/test_config.py"
 
 [[test]]
 name = "boot-manager"
-paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "tools/gen-picker-assets.py"]
+paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "boot/guard/", "tools/gen-picker-assets.py"]
 run = '''
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
 "$OUT/t"
@@ -1067,12 +1082,12 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "boot-mailbox-inventory"
-paths = ["drivers/common/boot-mailbox/", "boot/stage0/handoff.h"]
+paths = ["drivers/common/boot-mailbox/", "boot/stage0/handoff.h", "boot/guard/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/boot-mailbox/tests/inventory.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "boot-switch"
-paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/erhai/board.toml", "tests/boot/"]
+paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boot/guard/", "boards/erhai/board.toml", "tests/boot/"]
 run = "python3 tests/boot/test_boot_switch.py"
 
 [[test]]
@@ -1085,9 +1100,23 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "linux-fdt-bootargs"
+paths = ["firmware/boot-manager/LinuxFdtTransplant.h", "firmware/boot-manager/tests/test_fdt_bootargs.c"]
+run = '''
+[ -f "$(cc -print-file-name=libfdt.so)" ] || ln -sf "$(cc -print-file-name=libfdt.so.1)" "$OUT/libfdt.so"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iboot/darwin -Ifirmware/diagnostic -Ifirmware/boot-manager firmware/boot-manager/tests/test_fdt_bootargs.c -L"$OUT" -lfdt -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "linux-uefi-staging"
 paths = ["tools/boot-switch/linux/", "boot/menu/config.py", "tests/linux_uefi/test_linux_uefi.py", "tests/linux_uefi/fixtures/"]
 run = "python3 tests/linux_uefi/test_linux_uefi.py"
+
+[[test]]
+name = "boot-guard"
+paths = ["boot/guard/", "tests/boot/test_boot_guard.c"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/boot/test_boot_guard.c -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "stage0"
@@ -1833,6 +1862,16 @@ paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/reset.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "ufs-auto-hibern8"
+paths = ["drivers/soc/ufs/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/auto_hibern8.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "ufs-coherent-dma"
+paths = ["drivers/soc/ufs/", "drivers/common/smmu/SmmuAsid.h"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs -Idrivers/common/smmu drivers/soc/ufs/tests/coherent_dma.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "video-irq"
 paths = ["drivers/soc/video/VideoIrq.h", "drivers/soc/video/tests/irq_host.cpp"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/video/tests/irq_host.cpp -o $OUT/t && $OUT/t"
@@ -2186,6 +2225,87 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "kernel-el0-timebase-fasttrap"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch",
+  "tests/kernel/test_el0_timebase_fasttrap.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/arm64_timebase_fasttrap_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+! grep -qE '^\+.*\bmrs\b.*CNTVCTSS_EL0' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch" || exit 1
+grep -q 'CNTVCT_EL0' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'CPU_BASE_TIMEBASE' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'kdbg_trace_emit_ptr' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'kdbg_typefilter' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+grep -q 'arm64_timebase_from_counter_with_base' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch"
+python3 - "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch" "$OUT/fasttrap_check.S" <<'PY'
+import sys
+from pathlib import Path
+
+patch = Path(sys.argv[1]).read_text().splitlines()
+in_locore, hunks, cur = False, [], []
+for line in patch:
+    if line.startswith('diff --git '):
+        if in_locore and cur:
+            hunks.append(cur)
+        in_locore = line.endswith(' b/osfmk/arm64/locore.s')
+        cur = []
+    elif in_locore and line.startswith('@@ '):
+        if cur:
+            hunks.append(cur)
+        cur = []
+    elif in_locore and line[:1] in (' ', '+') and not line.startswith('+++'):
+        cur.append(line[1:])
+if in_locore and cur:
+    hunks.append(cur)
+
+assert len(hunks) == 3, f'expected 3 locore.s hunks, got {len(hunks)}'
+entry_start = next(i for i, l in enumerate(hunks[1]) if l.startswith('el0_synchronous_vector_64_long:'))
+entry_end = next(i for i in range(len(hunks[1]) - 1, entry_start, -1) if hunks[1][i].strip() == '#endif')
+entry_lines = hunks[1][entry_start:entry_end + 1]
+ool_start = next(i for i, l in enumerate(hunks[2]) if l.startswith('#if defined(ARM64_BOARD_CONFIG_BCM2837)'))
+ool_end = next(i for i in range(len(hunks[2]) - 1, ool_start, -1) if hunks[2][i].strip() == '#endif')
+ool_lines = hunks[2][ool_start:ool_end + 1]
+
+asm = '\n'.join([
+    '#include "arm64_timebase_fasttrap_policy.h"',
+    '#define EXT(x) _##x',
+    '#define ACT_CPUDATAP 0x100',
+    '#define CPU_PENDING_AST 0x40',
+    '#define CPU_BASE_TIMEBASE 0x80',
+    '#define __ARM_KERNEL_PROTECT__ 0',
+    '#define CONFIG_SPTM 0',
+    '#define HAS_MTE 0',
+    '#define HAS_ARM_FEAT_SME 0',
+    '#define SOP_DEBUG 0',
+    '#define HAS_APPLE_GENERIC_TIMER 0',
+    '#define HAS_CONTINUOUS_HWCLOCK 0',
+    '.macro ERET_NO_STRAIGHT_LINE_SPECULATION',
+    '  eret',
+    '  sb',
+    '.endmacro',
+    '.text',
+    '.align 2',
+    *entry_lines,
+    '  nop',
+    *ool_lines,
+]) + '\n'
+Path(sys.argv[2]).write_text(asm)
+PY
+if command -v clang >/dev/null 2>&1; then
+  clang -target arm64-apple-darwin -march=armv8.5a+crypto -DARM64_BOARD_CONFIG_BCM2837=1 -DDEVELOPMENT=1 \
+    -I"$OUT/xnu/osfmk/arm64" -x assembler-with-cpp -c "$OUT/fasttrap_check.S" -o "$OUT/fasttrap_dev.o"
+  clang -target arm64-apple-darwin -march=armv8.5a+crypto -DARM64_BOARD_CONFIG_BCM2837=1 -DDEVELOPMENT=0 -DDEBUG=0 \
+    -I"$OUT/xnu/osfmk/arm64" -x assembler-with-cpp -c "$OUT/fasttrap_check.S" -o "$OUT/fasttrap_rel.o"
+fi
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_el0_timebase_fasttrap.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-submit-frontend"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''
@@ -2395,7 +2515,6 @@ MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings
 [[test]]
 name = "metal-unheld-colors"
 paths = [
-  "userland/metal/patches/macos-qos-test-closure.patch",
   "userland/metal/patches/unheld-memoryless-colors-left-out.patch",
   "userland/metal/patches/series",
   "pins/metal2vulkan.lock.toml",
@@ -2417,6 +2536,38 @@ RUSTC_WRAPPER= RUSTFLAGS="--cfg m2v_cpu_icd" CARGO_TARGET_DIR="$OUT/target" \
   cargo "+$toolchain" test -q -p metal2vulkan-runtime --lib -- tests::unheld_colors | tee "$OUT/log"
 # A filter that matches no test passes.
 grep -q '^test result: ok\. [1-9]' "$OUT/log" || exit 1
+'''
+
+# metal2vulkan's tests of a format 2.2 metallib, a buffer bound as a reference to an array of structs, a raster order group on a color
+# read, and a texture slot sampled through an argument buffer's sampler, on the patched pin.
+[[test]]
+name = "metal-library-compat"
+paths = [
+  "userland/metal/patches/metallib-format-2-2.patch",
+  "userland/metal/patches/struct-array-reference.patch",
+  "userland/metal/patches/color-raster-order-groups-take-the-fetch-order.patch",
+  "userland/metal/patches/slot-textures-through-argument-samplers.patch",
+  "userland/metal/patches/series",
+  "pins/metal2vulkan.lock.toml",
+]
+needs = ["METAL2VULKAN_SOURCE"]
+run = '''
+pin() { python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); print(d[sys.argv[2]][sys.argv[3]])' "$@"; }
+toolchain=$(pin pins/metal2vulkan.lock.toml rust toolchain)
+rustup -q toolchain install --profile minimal "$toolchain"
+rustup -q component add llvm-tools --toolchain "$toolchain"
+PATH="$(rustup run "$toolchain" rustc --print target-libdir)/../bin:$PATH"
+git init -q "$OUT/metal2vulkan"
+git -C "$METAL2VULKAN_SOURCE" archive "$(pin pins/metal2vulkan.lock.toml source commit)" | tar -x -C "$OUT/metal2vulkan"
+for p in $(grep -v '^#' userland/metal/patches/series); do git -C "$OUT/metal2vulkan" apply "$PWD/userland/metal/patches/$p"; done
+cd "$OUT/metal2vulkan"
+RUSTC_WRAPPER= CARGO_TARGET_DIR="$OUT/target" cargo "+$toolchain" test -q -p metal2vulkan-air -p metal2vulkan --lib -- \
+  format_2_2 a_reference_to_an_array_of_structs engine_struct_array_reference \
+  a_group_on_a_color_input_takes_the_fetch_s_order \
+  a_slot_texture_samples_through_an_argument_buffer_sampler \
+  the_binder_writes_the_slot_and_the_argument_samplers | tee "$OUT/log"
+# Both crates ran tests: a filter that matches none passes.
+[ "$(grep -c '^test result: ok\. [1-9]' "$OUT/log")" -eq 2 ] || exit 1
 '''
 
 [[test]]
@@ -2479,6 +2630,7 @@ paths = [
   "tools/erhai-memory.py",
   "firmware/erhai/uefi-erhai.patch",
   "boards/erhai/erhai.dts",
+  "boards/erhai/board.toml",
   "tests/boot/test_dynamic_memory.c",
   "tests/boot/test_dynamic_memory.py",
   "tests/boot/memory_oracle.py",
@@ -2501,4 +2653,28 @@ paths = [
 ]
 run = "python3 -m unittest tests/build/test_prebuilt.py"
 
+[[test]]
+name = "installer-ui-protocol"
+paths = ["boot/installer/ui/", "pins/installer-ui.lock.toml"]
+run = 'boot/installer/ui/test-protocol "$OUT" "${XDG_CACHE_HOME:-$HOME/.cache}/onepluspad-2pro-macos/installer-ui"'
+timeout = 900
 
+[[test]]
+name = "installer-erhai-net"
+paths = ["boot/installer/erhai-net", "tests/installer/test_erhai_net.py"]
+run = "python3 tests/installer/test_erhai_net.py"
+
+[[test]]
+name = "installer-tablet"
+paths = ["tests/installer/test_tablet.py", "tests/installer/test_install.py", "tools/installer/", "tools/boot-hook.py", "boot/menu/", "boards/erhai/board.toml"]
+run = "python3 tests/installer/test_tablet.py"
+
+[[test]]
+name = "adt-cpu-topology"
+paths = [
+  "boot/adt/unixnu/devicetree.py",
+  "boot/adt/dts/sm8750.dtsi",
+  "boards/erhai/erhai.dts",
+  "tests/adt/test_cpu_topology.py",
+]
+run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"

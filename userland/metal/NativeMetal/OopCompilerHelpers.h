@@ -110,7 +110,9 @@ static inline bool nbParseCompilerReply(const uint8_t *reply, size_t length, uin
     return true;
 }
 
-// Extract a function's wrapped bitcode slice from an MTLB metallib (list offset at 24, bitcode section offset/size at 72/80).
+// Extract a function's wrapped bitcode slice from an MTLB metallib (list offset at 24, bitcode section offset/size at 72/80):
+// MDSZ bytes at OFFT's bitcode offset. An entry of format 2.2 has no MDSZ; its module runs to the next module's start, or to the
+// bitcode section's end for the last (the modules lie one after another, and MDSZ, where written, is that distance).
 static inline bool nbExtractMetallibBitcode(const uint8_t *file, size_t length, const char *wanted,
                                             const uint8_t **bytesOut, size_t *lengthOut)
 {
@@ -124,6 +126,9 @@ static inline bool nbExtractMetallibBitcode(const uint8_t *file, size_t length, 
         return false;
     uint32_t count = 0;
     memcpy(&count, file + listAt, 4);
+    std::vector<uint64_t> starts;
+    bool found = false, sized = false, placed = false;
+    uint64_t bytes = 0, offset = 0;
     for (size_t i = 0, at = static_cast<size_t>(listAt) + 4; i < count; ++i) {
         if (at > length - 4) return false;
         uint32_t size = 0;
@@ -131,8 +136,8 @@ static inline bool nbExtractMetallibBitcode(const uint8_t *file, size_t length, 
         if (size < 8 || size > length - at) return false;
         const size_t end = at + size;
         std::string name;
-        uint64_t bytes = 0, offset = 0;
-        bool sized = false, placed = false;
+        uint64_t entryBytes = 0, entryOffset = 0;
+        bool entrySized = false, entryPlaced = false;
         for (size_t t = at + 4; t + 4 <= end && memcmp(file + t, "ENDT", 4) != 0;) {
             if (t + 6 > end) return false;
             uint16_t n = 0;
@@ -141,19 +146,45 @@ static inline bool nbExtractMetallibBitcode(const uint8_t *file, size_t length, 
             if (n > end - (t + 6)) return false;
             if (memcmp(file + t, "NAME", 4) == 0)
                 name.assign(reinterpret_cast<const char *>(v), strnlen(reinterpret_cast<const char *>(v), n));
-            else if (memcmp(file + t, "MDSZ", 4) == 0 && n >= 8) { memcpy(&bytes, v, 8); sized = true; }
-            else if (memcmp(file + t, "OFFT", 4) == 0 && n >= 24) { memcpy(&offset, v + 16, 8); placed = true; }
+            else if (memcmp(file + t, "MDSZ", 4) == 0 && n >= 8) { memcpy(&entryBytes, v, 8); entrySized = true; }
+            else if (memcmp(file + t, "OFFT", 4) == 0 && n >= 24) { memcpy(&entryOffset, v + 16, 8); entryPlaced = true; }
             t += 6 + n;
         }
-        if (name == wanted) {
-            if (!sized || !placed || !bytes || offset > bitcodeSize || bytes > bitcodeSize - offset) return false;
-            *bytesOut = file + static_cast<size_t>(bitcodeAt) + static_cast<size_t>(offset);
-            *lengthOut = static_cast<size_t>(bytes);
-            return true;
+        if (entryPlaced)
+            starts.push_back(entryOffset);
+        if (!found && name == wanted) {
+            found = true;
+            sized = entrySized;
+            placed = entryPlaced;
+            bytes = entryBytes;
+            offset = entryOffset;
         }
         at = end;
     }
-    return false;
+    if (!found || !placed || offset > bitcodeSize)
+        return false;
+    if (!sized) {
+        uint64_t next = bitcodeSize;
+        for (uint64_t start : starts)
+            if (start > offset && start < next)
+                next = start;
+        bytes = next - offset;
+    }
+    if (!bytes || bytes > bitcodeSize - offset)
+        return false;
+    *bytesOut = file + static_cast<size_t>(bitcodeAt) + static_cast<size_t>(offset);
+    *lengthOut = static_cast<size_t>(bytes);
+    return true;
+}
+
+// The front end's -std for MTLCompileOptions.languageVersion, as Metal.framework writes it (macOS 27.3 26C62, the
+// MTLCompileOptions arguments): one standard from 3.0; before it the platform's own, ios-metal in an iOS process
+// (dyld_get_active_platform() == PLATFORM_IOS) and macos-metal otherwise. The headers declare a version's functions per platform
+// (metal_config: SIMD-group reductions from macos-metal2.1 but ios-metal2.3).
+static inline std::string nbLanguageStandard(unsigned major, unsigned minor, bool iosProcess)
+{
+    const char *family = major > 2 ? "metal" : iosProcess ? "ios-metal" : "macos-metal";
+    return "-std=" + std::string(family) + std::to_string(major) + "." + std::to_string(minor);
 }
 
 // MTLCompiler 32024 parseFunctionConstants (0x223382EA8: cmp x2, #0x11; b.hs abort) caps each value at 16 bytes.

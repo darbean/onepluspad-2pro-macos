@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Input identity of the system the disk holds: what decides its System and Preboot volumes besides the Mach-O code the
-inventory covers. A boot bundle fits only the system it was built with: the install bundle carries the identity the desktop
-build recorded beside disk.img, and an update requires the installed one. Only contents and recipe count: not the Data
-volume's contents (the account, the recipe's files: an installed Data volume is the user's), and not the host the build ran
-on (the program that writes files into a volume, apfs_vm.volume_job, or another host's)."""
+"""Input identity of the system disk: what decides its System and Preboot volumes and its layout besides the Mach-O code the
+inventory covers. The desktop build rebuilds disk.img when it changes and records it beside disk.img. It is the build's key,
+not the installed system's identity: an update reads that from the installed disk itself (system_disk.SystemUpdate). Only
+contents and recipe count: not the Data volume's contents (the account, the recipe's files: an installed Data volume is the
+user's), and not the host the build ran on (the program that writes files into a volume, apfs_vm.volume_job, or another
+host's)."""
 import ast
 import hashlib
 import json
@@ -29,8 +30,9 @@ def identity(cryptex_in_system):
     files += ['image/' + patch for patch in tools['apfsprogs'].get('patches', [])]
     # Of build_volumes.py only what the system volumes take (the volume UUIDs and the archive options): the rest of that file
     # fills the Data volume and builds the project image, and a change there must not make an upgrade demand a new system.
+    # Source text, not ast.unparse: unparse output differs between Python releases, and the key must not.
     source = (REPO / 'image/build_volumes.py').read_text()
-    layout = {node.targets[0].id: ast.unparse(node.value) for node in ast.parse(source).body
+    layout = {node.targets[0].id: ast.get_source_segment(source, node.value) for node in ast.parse(source).body
               if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
               and node.targets[0].id in ('UUID', 'VOLUME', 'ARCHIVE_OPTIONS')}
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())

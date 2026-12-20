@@ -110,8 +110,10 @@ def main():
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
                  "DarwinBundle.h", "ErhaiMemoryFdt.h", "ErhaiMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
-    shutil.copyfile(firmware / "Platforms/OnePlus/erhaiPkg/Library/MemoryMapLib/ErhaiBoardReserved.h",
-                    driver / "ErhaiBoardReserved.h")
+    memory_rules = runpy.run_path(str(repo / "tools/erhai-memory.py"))
+    reservations = memory_rules["render_board_reserved_header"](board_cfg)
+    for directory in (board / "Library/MemoryMapLib", driver):
+        (directory / "ErhaiBoardReserved.h").write_text(reservations)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")
 
     bm_src = repo / "firmware/boot-manager"
@@ -120,7 +122,7 @@ def main():
     board_header = render_boot_board_header(board_cfg)
     (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
     for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h",
-                 "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
+                 "ErhaiGuardStore.h", "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", bm_dir / "Handoff.h")
@@ -137,6 +139,8 @@ def main():
         raise ValueError("Expected staged package/UniXNUPkg/Library/UniXNULib (pass --unixnu to fw-prepare-diagnostic.py)")
     (unixnu_lib / "ErhaiBootBoard.h").write_text(board_header)
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
+    shutil.copyfile(repo / "boot/guard/boot_guard.h", unixnu_lib / "boot_guard.h")
+    shutil.copyfile(bm_src / "ErhaiGuardStore.h", unixnu_lib / "ErhaiGuardStore.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
     shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")

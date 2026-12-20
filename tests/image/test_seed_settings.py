@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Data seed: macOS defaults kept (wallpaper, screen saver, lock delay); the language."""
+"""Data seed: macOS defaults kept (screen saver, lock delay) or changed (still wallpaper); the language."""
 from pathlib import Path
 import plistlib
 import sys
@@ -54,11 +54,40 @@ class NativeDefaults(unittest.TestCase):
                 self.assertIs(overrides['com.apple.mobileactivationd'], True)
                 self.assertEqual(seed.launchd_overrides(updated), updated)
 
-    def test_wallpaper_screen_saver_and_lock_delay_stay_macos_defaults(self):
+    def test_still_wallpaper_for_the_account_and_later_ones(self):
+        # The animated default keeps an extension of about 164 MB, 100 MB of it GPU memory, resident.
         for auto in (True, False):
             entries = seeded(auto_login=auto)
-            self.assertFalse([p for p in entries if 'com.apple.wallpaper' in p or p.startswith('private/var/db/Wallpapers')])
+            for path, owner in ((f'{HOME}/{seed.WALLPAPER_INDEX}', [0o600, 501, 20]),
+                                (f'{seed.TEMPLATE}/Non_localized/{seed.WALLPAPER_INDEX}', [0o644, 0, 0])):
+                index, *mode = entries[path]
+                self.assertEqual(mode, owner)
+                choice, = index['AllSpacesAndDisplays']['Desktop']['Content']['Choices']
+                self.assertEqual(choice['Provider'], 'com.apple.wallpaper.choice.image')
+                self.assertEqual(choice['Files'], [{'relative': seed.WALLPAPER}])
+                self.assertEqual(plistlib.loads(choice['Configuration']),
+                                 {'type': 'imageFile', 'url': {'relative': seed.WALLPAPER}})
+                self.assertNotIn('Idle', index['AllSpacesAndDisplays'])
             self.assertFalse([p for p in entries if p.endswith('com.apple.screensaver.plist')])
+
+    def test_display_options_are_the_accessibility_switches(self):
+        path = HOME + '/Library/Preferences/com.apple.universalaccess.plist'
+        self.assertNotIn(path, seeded())
+        access, *owner = seeded(reduce_transparency=True, reduce_motion=True)[path]
+        self.assertEqual(owner, [0o644, 501, 20])
+        self.assertEqual(access, {'reduceTransparency': True, 'reduceMotion': True})
+        with self.assertRaises(ValueError):
+            list(seed.files({'reduce_motion': True}, {}))
+
+    def test_account_agents_are_disabled_in_its_overrides(self):
+        self.assertIn('com.apple.ModelCatalogAgent', seed.USER_DISABLED)
+        # Spotlight's interface is Siri AI (com.apple.campo) on this macOS: the account's session must load it.
+        self.assertNotIn('com.apple.campo', seed.USER_DISABLED)
+        self.assertFalse([job for job in seed.DESKTOP_DISABLED + seed.USER_DISABLED if '/' in job or '#' in job])
+        overrides, *owner = seeded()[f'{seed.DISABLED_DIR}/disabled.501.plist']
+        self.assertEqual(owner, [0o644, 0, 0])
+        self.assertEqual(overrides, dict.fromkeys(seed.USER_DISABLED, True))
+        self.assertFalse(set(seed.USER_DISABLED) & set(plistlib.loads(seed.launchd_overrides(None))))
 
     def test_apsd_and_cryptexd_stay_enabled(self):
         self.assertFalse(hasattr(seed, 'OFFLINE_SERVICES'))

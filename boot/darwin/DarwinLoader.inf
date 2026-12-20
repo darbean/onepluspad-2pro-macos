@@ -41,6 +41,8 @@
   gSiliciumEntryArgHobGuid
 
 [Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiPartitionInfoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
   gUniXNULoaderProtocolGuid
 

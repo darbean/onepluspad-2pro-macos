@@ -115,11 +115,13 @@ def root_matches(inventory, root_image, *, binding=None):
                 and digest == (binding['root_sha256'] if binding else stable_digest(root_image)[1]))
 
 
-def disk_volumes(path):
+def disk_volumes(path, layout=None):
     """(label, vol=, window) of each volume of the system disk the inventory covers: Apple's System volume as OS, Preboot (the
-    cryptexes) and Data, all in the main container (disk.json beside the disk)."""
-    layout = json.loads((Path(path).parent / 'disk.json').read_text())['main']
-    if Path(path).stat().st_size < layout['offset'] + layout['size']:
+    cryptexes) and Data, all in the main container (LAYOUT, by default disk.json beside the disk)."""
+    layout = (layout or json.loads((Path(path).parent / 'disk.json').read_text()))['main']
+    with Path(path).open('rb') as disk:
+        size = os.lseek(disk.fileno(), 0, os.SEEK_END)
+    if size < layout['offset'] + layout['size']:
         raise ValueError('Expected the system disk that disk.json describes')
     roles = {v['role']: v['index'] for v in layout['volumes']}
     return [(label, roles[VOLUME_ROLES[label]], (layout['offset'], layout['size'])) for label in ('OS', 'Preboot', 'Data')]
@@ -167,19 +169,20 @@ def write_inventory(path, record):
             staged.unlink(missing_ok=True)
 
 
-def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None):
+def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None, tools=None, layout=None):
     if sys.platform == 'darwin' and scanner is not None:
         raise ValueError('--scanner is only supported by the Linux APFS guest')
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     if sys.platform == 'darwin':
         with tempfile.TemporaryDirectory(dir=work, prefix='.scan-') as folder:
-            return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, Path(folder))
-    return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work)
+            return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, Path(folder), tools, layout)
+    return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work, tools, layout)
 
 
-def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch):
-    """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned)."""
+def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools=None, layout=None):
+    """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned). TOOLS
+    runs the scan (apfs_vm: a guest by default); LAYOUT is the disk's (disk.json beside the disk by default)."""
     packed = [('Project', project_image)] if project_image else []
     root = None
     if sys.platform == 'darwin':
@@ -212,7 +215,7 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
         targets.extend((p, name) for p, (name, _) in zip(unpacked, packed, strict=True))
         labels = [target[1] for target in targets]
     else:
-        volumes = [] if root_inventory else disk_volumes(root_image)
+        volumes = [] if root_inventory else disk_volumes(root_image, layout)
         labels = [name for name, _, _ in volumes] + [name for name, _ in packed]
     outputs = [scratch / (name + '.inventory') for name in labels]
     if sys.platform == 'darwin':
@@ -237,10 +240,11 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
         original = apfs_vm._binaries
         apfs_vm._binaries = lambda tools=None: {**original(tools), str(scanner): Path(scanner)}
         try:
-            tools = apfs_vm.Tools(work)
-            guest = tools.work / ('guest-' + tools.release)
-            if guest.is_dir():
-                tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
+            if tools is None:
+                tools = apfs_vm.Tools(work)
+                guest = tools.work / ('guest-' + tools.release)
+                if guest.is_dir():
+                    tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
             apfs_vm.job(tools, 'macho-inventory', script, disks, work / 'inventory.log',
                         timeout=1800, ranges={i: window for i, (_, _, window) in enumerate(volumes)})
         finally:

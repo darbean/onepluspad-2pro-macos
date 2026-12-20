@@ -3,7 +3,7 @@
 
 [English](BUILD.en.md)
 
-本页写给开发者，讲构建的要求和输入、各个构建目标和它们的产物。只是想装到平板上的，按[安装、升级与恢复](INSTALL.md)做就够了；构建出错时的信息也在那里查。各部件为什么这样设计，见[架构](ARCHITECTURE.md)。
+本页写给开发者，讲电脑路线（在电脑上构建安装包、经 USB 从电脑安装、升级和恢复）、构建的要求和输入、各个构建目标和它们的产物。只是想装到平板上的，按[安装、升级与恢复](INSTALL.md)在平板上安装就够了。各部件为什么这样设计，见[架构](ARCHITECTURE.md)。
 
 `tools/build` 在 x86_64 Linux 上运行，也支持在 Apple Silicon Mac 上以预构建模式独立构建，见 [在 Apple Silicon Mac 上构建](BUILD-MACOS.md)。在源码目录里执行。`--inputs` 和 `--output` 都要在源码目录之外：构建产物里有 Apple 和原厂的文件，不能进仓库。
 
@@ -13,17 +13,131 @@
 | --- | --- | --- |
 | 本地编译 | 不编译。启动固件、内核、驱动目标文件、用户态组件和 APFS 工具取自 Release 的预构建包 | 全部组件在本地编译 |
 | 仍在本地做 | 从 Apple 下载系统文件，链接内核集合，组装系统盘，扫描生成信任缓存，打包启动载荷和安装包 | 同左 |
-| 需要 | 见[构建用的电脑](INSTALL.md#构建用的电脑) | 另需 Docker、Xcode SDK、KDK 和编译工具，见[源码构建](#源码构建) |
+| 需要 | 见[构建用的电脑](#构建用的电脑) | 另需 Docker、Xcode SDK、KDK 和编译工具，见[源码构建](#源码构建) |
 | 输出目录空间 | 35 GiB | 75 GiB，另加 Docker 所在文件系统 8 GiB |
 
 只有 `bundle` 目标接受 `--prebuilt` 和 `--from-source`；其他目标都从源码构建。
 
-## 构建安装包
+## 电脑路线的准备
+
+电脑路线和平板上的安装器用同一份流程代码：电脑上的 `tools/build` 组装安装包，`tools/install` 经 USB 串口驱动平板上临时启动的 `installer.img`，写入的分区和平板安装相同。它还能做平板安装做不到的事：自定账户和分区大小、换 macOS 版本并保留数据、从源码构建的版本。
+
+### 构建用的电脑
+
+| 项目 | 要求 |
+| --- | --- |
+| 系统 | x86_64 Linux。`/dev/kvm` 存在，当前用户能读写（在 `kvm` 组里） |
+| Python | 3.12 或更新 |
+| 程序 | Ubuntu 24.04 上运行 `sudo apt install git tar cpio dpkg zstd file busybox-static qemu-system-x86 mtools python3-cryptography liblzfse1`。构建开始前的检查会列出缺少的每一项 |
+| 空间 | `--output` 所在的文件系统有 35 GiB 可用空间，并支持稀疏文件（ext4、XFS、Btrfs 都可以）。在同一个输出目录里再次构建需要约 25 GiB |
+| 网络 | 首次构建从 Apple 的服务器下载约 13 GiB 的系统文件，从本仓的 GitHub Release 下载预构建包 |
+
+预构建模式不需要 Docker、Xcode、KDK，也不需要 Apple 账号。
+
+### 安装用的电脑
+
+| 项目 | 要求 |
+| --- | --- |
+| 系统 | Linux 或 macOS。可以和构建用的电脑是同一台 |
+| Python | 3.11 或更新 |
+| 程序 | `fastboot`（Android platform-tools；Ubuntu 上运行 `sudo apt install fastboot adb`） |
+| 文件 | 与构建时相同版本的源码，以及构建出的安装包目录 |
+| 连接 | 一根 USB-C 数据线 |
+
+Linux 电脑先装一次 udev 规则（在源码目录里运行）。它让当前用户能打开安装环境的 USB 串口，并让 ModemManager 不去碰这个串口。没装或是旧版时，安装器在启动平板之前就会停下并给出这两条命令。macOS 电脑不需要这一步。
 
 ```sh
-tools/build bundle --prebuilt auto --layout linux-macos \
-  --inputs /path/to/inputs --output /path/to/build
+sudo install -m 644 tools/installer/70-onepluspad-2pro-macos-installer.rules /etc/udev/rules.d/
+sudo udevadm control --reload
 ```
+
+### 取得源码
+
+```sh
+mkdir -p ~/erhai-macos
+cd ~/erhai-macos
+git clone --branch main https://github.com/yzddmr6/onepluspad-2pro-macos.git
+cd onepluspad-2pro-macos
+cat VERSION
+```
+
+`main` 分支只在发布时更新，内容就是最新的 [Release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases)，`cat VERSION` 显示的版本号应与 Release 页面最上面的版本相同。`dev` 是开发中的代码，和 Release 的预构建包对不上，不能用来安装。下载 Release 附带的源码压缩包解压后使用也可以。
+
+后面所有命令都在源码目录里运行。本页的例子把下载缓存、构建输出和安装备份都放在 `~/erhai-macos` 下、源码目录之外：
+
+| 目录 | 用途 |
+| --- | --- |
+| `~/erhai-macos/onepluspad-2pro-macos` | 源码 |
+| `~/erhai-macos/inputs` | `--inputs`：下载缓存和构建产物缓存，以后的构建继续用 |
+| `~/erhai-macos/build` | `--output`：构建输出，安装包在其中的 `bundle-<布局>` |
+| `~/erhai-macos/install-1` | `--work`：第一次安装的备份，长期保留；以后每次安装换一个新目录 |
+
+## 构建安装包
+
+先选布局（`--layout`）。安装器默认把 Android 的 `userdata` 缩到 16 GiB；含 Linux 的布局把剩下的空间在 Linux 和 macOS 之间对半分。
+
+| `--layout` | 装的系统 | 512 GB 机型 | 256 GB 机型 |
+| --- | --- | --- | --- |
+| `macos` | 只有 macOS（`userdata` 留 16 GiB 占位） | macOS 约 443 GiB | macOS 约 201 GiB |
+| `android-macos` | 原厂 Android 和 macOS | Android 16 GiB，macOS 约 443 GiB | Android 16 GiB，macOS 约 201 GiB |
+| `linux-macos` | Ubuntu 和 macOS | Linux 系统 60 GiB、数据约 162 GiB，macOS 约 221 GiB | Linux 系统 60 GiB、数据约 41 GiB，macOS 约 100 GiB |
+| `android-linux-macos` | 原厂 Android、Ubuntu 和 macOS | Android 16 GiB，Linux 同上一行，macOS 约 221 GiB | Android 16 GiB，Linux 同上一行，macOS 约 100 GiB |
+
+macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `macos_nvram`。含 Linux 的布局只建好空的 Linux 分区，Ubuntu 要另外准备，见[装入 Ubuntu](#含-linux-的布局装入-ubuntu)。
+
+**语言与地区**：装好的系统默认简体中文、中国时区，Wi‑Fi 按中国（CN）的规定工作，这些都在构建时决定。在别的国家使用，或要换掉默认账户，构建前写一个 recipe，用 `--recipe` 传入，格式见[构建说明](#自定义账户与文件)。
+
+先加 `--dry-run` 只做检查、列出将执行的步骤：
+
+```sh
+tools/build bundle --prebuilt auto --layout macos \
+  --inputs ~/erhai-macos/inputs --output ~/erhai-macos/build --dry-run
+```
+
+检查通过后去掉 `--dry-run` 构建：
+
+```sh
+tools/build bundle --prebuilt auto --layout macos \
+  --inputs ~/erhai-macos/inputs --output ~/erhai-macos/build
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `--prebuilt auto` | 从与 `VERSION` 同号的 Release 下载预构建包。不加这个参数就是完整源码构建，检查会报缺少 SDK、KDK 和 Docker |
+| `--layout` | 上表四种之一。安装时要用同一个布局 |
+| `--model` | 平板型号：`opd2413`（默认，一加平板 2 Pro）、`opd2409`（OPPO Pad 4 Pro）、`opd2415`（OnePlus Pad 3）。各型号原厂分区表里 `super` 的大小不同，macOS 分区的大小也就不同，OnePlus Pad 3 还用自己的 Wi‑Fi 板级数据，所以安装包只适用于构建时的型号 |
+| `--disk-gib 256` | **256 GB 机型必须加。** 不加时按 512 GB 构建，安装器会拒绝这个安装包 |
+| `--android-gib N`、`--linux-gib N` | 可选，自定 Android `userdata`（至少 16）和 Linux 总大小（至少 68，其中系统固定 60）的 GiB 数。用了的话，安装时要传同样的值 |
+| `--inputs` | 可以是新建的空目录。下载的预构建包放在其中的 `prebuilt/v<版本>/`，构建产物缓存放在 `products/` |
+| `--output` | 必须在源码目录之外。最好和 `--inputs` 在同一个文件系统上，否则系统盘的缓存会再复制一份到 `--inputs` |
+| `--recipe` | 可选，设定账户、语言和区域（区域决定 Wi‑Fi 国家码），见上面的“语言与地区” |
+
+构建的第一步检查主机程序、KVM、磁盘空间和输入，有问题时一次列出，什么都不构建：
+
+```text
+Preflight found 2 problem(s); nothing was built:
+  - host: liblzfse not found (... Debian/Ubuntu package liblzfse1)
+  - disk: /home has 20 GiB free; this build needs about 35 GiB
+```
+
+按[出错信息](#构建时)处理后重新运行。之后每一步打印一行 `==>`，成功时最后几行是：
+
+```text
+==> Preflight: host tools, KVM, disk space and inputs are in place (prebuilt release mode: no Xcode, KDK or Docker)
+==> Hydrated prebuilt artifacts (…) from …
+==> XNU kernel (reused)
+==> RAM installer
+==> Desktop with the system disk sized for the macos layout; up-to-date products are reused
+==> Stage 0 boot selector
+==> Install bundle
+Bundle: /home/you/erhai-macos/build/bundle-macos
+Preview the installation (read-only), then add --erase-android to install:
+  python3 tools/install --serial SERIAL --bundle /home/you/erhai-macos/build/bundle-macos --layout macos --work /path/to/private-install
+```
+
+`Desktop` 一步最长：下载 Apple 的系统文件（打印进度）、解密，再在一个临时的 Linux 虚拟机里组装系统盘。出错时终端最后是 Python 的错误信息，往上找最后一行 `==>` 就知道是哪一步。用同一个输出目录重新运行同一条命令，已完成的产物会复用，没下载完的文件接着下载。
+
+安装包在 `~/erhai-macos/build/bundle-<布局>`，约 22 GiB。里面有 Apple 的文件和这次构建的账户数据，只在自己的电脑上用，不要上传或分发。
 
 `bundle` 依次运行：检查 → 取得预构建包（只在预构建模式）→ XNU 内核 → RAM 安装环境 → 桌面（内核集合、图形、系统盘、`BOOT.BIN`）→ Stage 0 → 打包。每一步打印一行 `==>`，最后打印 `Bundle: <路径>` 和一条预览安装的命令。安装包输出在 `--output` 下的 `bundle-<布局>`。
 
@@ -49,11 +163,12 @@ tools/build bundle --prebuilt auto --layout linux-macos \
 
 系统盘的大小由布局和目标平板的分区算出，所以构建时要知道平板的容量：
 
+- `--model`：`opd2413`（默认，OnePlus Pad 2 Pro）、`opd2409`（OPPO Pad 4 Pro）或 `opd2415`（OnePlus Pad 3）。型号决定 macOS 分区的大小和型号专用的原厂文件，安装器从平板的分区表认出型号，和安装包不符时拒绝；
 - `--disk-gib 256` 或 `512`（默认 512）选标准容量；容量不标准时用 `--disk-sectors` 给出平板 GPT 的总扇区数（4096 字节一扇区），它优先于 `--disk-gib`；
 - `--android-gib`：Android `userdata` 的大小，至少 16，默认 16；
 - `--linux-gib`：Linux 两个分区的总大小，至少 68，其中 `linux_rootfs` 固定 60；默认把 `userdata` 之后的空间在 Linux 和 macOS 之间对半分（相差不超过 8 MiB）。
 
-安装器从平板读取实际容量，不接受 `--disk-gib` 和 `--disk-sectors`；用了 `--android-gib`、`--linux-gib` 的，安装时要传同样的值。各布局的分区大小见[构建安装包](INSTALL.md#构建安装包)。
+安装器从平板读取实际容量，不接受 `--disk-gib` 和 `--disk-sectors`；用了 `--android-gib`、`--linux-gib` 的，安装时要传同样的值。各布局的分区大小见[构建安装包](#构建安装包)。
 
 `macos` 分区里放的是系统盘的“存储”：一个头块、一张每页一位的位图，再是各页（格式见[架构](ARCHITECTURE.md#系统盘)）。设系统盘 `N = ceil(系统盘字节数 / 4096)` 页，`macos` 分区至少要 `4096 × (1 + ceil(N / 32768) + N)` 字节；构建按分区大小取能放下的最大系统盘，向下取整到 MiB。512 GB 时，`macos` 和 `android-macos` 的系统盘是 453578 MiB，`linux-macos` 和 `android-linux-macos` 是 226273 MiB。不连平板也可以查：
 
@@ -81,6 +196,7 @@ skip_setup = true
 | `user`、`password` | 本地管理员账户的短名（小写字母开头，只含小写字母、数字和下划线）和密码，UID 501 |
 | `auto_login` | 开机自动登录这个账户 |
 | `accessibility_keyboard` | 打开辅助功能键盘，取下键盘盖时可以在屏幕上打字 |
+| `reduce_transparency`、`reduce_motion` | 打开账户的“降低透明度”和“减弱动态效果”（辅助功能 > 显示）；默认和 macOS 一样不开 |
 | `skip_setup` | 跳过设置助理；有 `user` 时默认为是 |
 | `language`、`locale` | 系统语言和区域，默认 `zh-Hans` 和 `zh_CN`；`language = "en"` 时区域默认 `en_US`，其他语言要同时写 `locale` |
 | `time_zone` | 时区，例如 `Europe/Berlin`；区域是 `CN` 时默认 `Asia/Shanghai`，否则不设 |
@@ -126,28 +242,31 @@ recipe 和构建输出里有密码等账户数据，留在自己的电脑上。
 - 一个 URL：从这个地址下载同样的文件；
 - 一个本地目录：直接使用其中的文件。
 
-预构建包由六个文件组成，都是 Release 的附件：
+预构建包由七个文件组成，都是 Release 的附件：
 
 | 文件 | 内容 |
 | --- | --- |
-| `erhai-prebuilt-boot.tar.zst` | Stage 0、板级 UEFI、UniXNU 启动菜单、`Ext4Dxe.efi`、RAM 安装环境和启动镜像要用的设备树 |
+| `erhai-prebuilt-boot.tar.zst` | Stage 0、板级 UEFI、UniXNU 启动菜单、`Ext4Dxe.efi` 和启动镜像要用的设备树 |
 | `erhai-prebuilt-userland.tar.zst` | 图形驱动、命令行工具、Wi‑Fi 服务和自动旋转等用户态组件（不含原厂固件） |
 | `erhai-prebuilt-kernel.tar.zst` | 自编的 XNU 内核和本项目各驱动未链接的目标文件 |
 | `erhai-prebuilt-host-tools.tar.zst` | 静态链接的 APFS 工具和 APFS 内核模块，供组装系统盘的辅助虚拟机使用 |
 | `prebuilt-manifest.json` | 版本、构建容器和每个组件的版本标识 |
-| `PREBUILT-SHA256SUMS` | 上面五个文件的 SHA-256 |
+| `installer.img` | 安装环境，单独的附件：平板上安装时用 `fastboot boot` 启动它，电脑路线也用它启动平板。它内嵌上面四个归档和清单的 SHA-256 清单 |
+| `PREBUILT-SHA256SUMS` | 上面六个文件的 SHA-256 |
 
-GitHub 访问慢时，可以手动下载这六个文件放进一个目录，用 `--prebuilt /path/to/dir`。`auto` 和 URL 下载的文件缓存在 `--inputs` 下的 `prebuilt/v<版本>/`，再次构建不重新下载。
+GitHub 访问慢时，可以手动下载这七个文件放进一个目录，用 `--prebuilt /path/to/dir`。`auto` 和 URL 下载的文件缓存在 `--inputs` 下的 `prebuilt/v<版本>/`，再次构建不重新下载。
 
 使用前的核对：
 
-1. `PREBUILT-SHA256SUMS` 必须正好列出另外五个文件，每个文件的 SHA-256 都要一致；
+1. `PREBUILT-SHA256SUMS` 必须正好列出另外六个文件，每个文件的 SHA-256 都要一致；
 2. 合规检查：归档里不能有 Apple 的文件、链接后的内核集合、`BOOT.BIN`、系统盘、原厂固件、开发调试程序或设备校准文件，内核里不能有 Apple 编译器运行库的痕迹；
 3. `prebuilt-manifest.json` 的版本必须等于本地的 `VERSION`，构建容器和每个组件的版本标识必须等于从本地源码算出的值。任何一项不同就报 `Prebuilt release does not match this repository checkout` 并停止。
 
 这些核对能发现文件损坏、下错版本和源码被改过，但不能证明文件是谁做的：校验和与归档来自同一个 Release，没有单独的签名。信任预构建包，就是信任这个仓库的 Release。不想信任时用源码构建。
 
-Apple 的文件始终在本地处理：系统文件由构建从 Apple 的服务器下载并核对锁文件里的 SHA-256；内核集合的链接、系统盘的组装、信任缓存的生成和安装包的打包都在本地完成。
+平板上的安装器不重算版本标识：它按 `installer.img` 里内嵌的清单（安装环境里的 `/opt/erhai/prebuilt.sha256`）核对下载的四个归档，所以一个安装镜像只认它那一版的预构建包。
+
+Apple 的文件始终在用户自己的设备上处理：系统文件从 Apple 的服务器下载并核对锁文件里的 SHA-256；内核集合的链接、系统盘的组装、信任缓存的生成在平板上（或电脑路线的电脑上）完成。
 
 维护者在完成源码构建的输出目录上生成预构建包：
 
@@ -155,13 +274,448 @@ Apple 的文件始终在本地处理：系统文件由构建从 Apple 的服务�
 tools/build prebuilt --inputs /path/to/inputs --output /path/to/build --dist /path/to/dist
 ```
 
-它补齐缺少的产物，写出上面六个文件，最后运行同一个合规检查。
+它补齐缺少的产物，先写出四个归档、清单和 `PREBUILT-SHA256SUMS`，再用 `tools/installer-build --prebuilt-sums` 把这份清单编进 `installer.img`，把 `installer.img` 追加进 `PREBUILT-SHA256SUMS`，最后运行同一个合规检查。单独构建安装环境时也可以传这个参数：
+
+```sh
+python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer \
+  --prebuilt-sums /path/to/dist/PREBUILT-SHA256SUMS
+```
+
+不传 `--prebuilt-sums` 时安装环境里没有这份清单，只能由电脑路线驱动，不能在平板上安装。
+
+### 在平板上试装未发布的版本
+
+发布用的 `installer.img` 从 GitHub Release 的 `v<VERSION>/` 取本版的附件（它自己和四个预构建归档）。要在平板上试装还没发布的版本，编一个测试用的安装镜像，让它从主机取这些附件：
+
+1. 在源码构建的输出目录上生成预构建包（见上一节）：
+
+   ```sh
+   tools/build prebuilt --inputs /path/to/inputs --output /path/to/build --dist /path/to/serve/v$(cat VERSION)
+   ```
+
+2. 用同一份源码编测试镜像，`--release-base` 给平板能访问到的地址（不含 `v<VERSION>`），并用它替换输出目录里的 `installer.img`：
+
+   ```sh
+   python3 tools/installer-build --inputs /path/to/inputs --output /path/to/test-installer \
+     --prebuilt-sums /path/to/serve/v$(cat VERSION)/PREBUILT-SHA256SUMS --release-base http://192.168.1.10:8000
+   cp /path/to/test-installer/installer.img /path/to/serve/v$(cat VERSION)/installer.img
+   ```
+
+3. 在主机上用任意 HTTP 服务提供 `/path/to/serve`，例如 `python3 -m http.server 8000 --directory /path/to/serve`，平板连的 Wi‑Fi 要能访问到它；
+4. `fastboot boot` 这个测试镜像，按[在平板上安装](INSTALL.md#在平板上安装)操作。
+
+安装环境从 `<URL>/v<VERSION>/` 下载预构建归档（按内嵌的清单核对）和写到 ESP 上的安装环境（`installer.img`，核对它就是正在运行的这一个）。Apple 的文件照常从 Apple 下载。发布用的镜像不加 `--release-base`。
+
+## 从电脑安装
+
+平板停在 bootloader fastboot，连上电脑。
+
+### 先预览
+
+```sh
+python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --layout macos --work ~/erhai-macos/install-1
+```
+
+预览不写盘。安装器用 `fastboot boot` 临时启动一个只读的 RAM 安装环境，经 USB 串口核对型号、项目号、序列号和分区表，检查启动固件能否从这台平板的设备树算出内存表，然后打印：
+
+- `Model: …`，认出的型号和项目号；
+- 现在的分区表；
+- `Proposed layout (all Android, Linux and macOS user data will be lost):` 和安装后的分区表；
+- 一串 `PLAN` 行，是执行时会做的每一步；
+- `Read-only plan. Add --erase-android to execute this destructive installation.`；
+- `Returned to fastboot without issuing storage write commands.`，平板回到 fastboot。
+
+`--work` 用一个新的空目录，放在源码目录之外；执行时安装器把备份存在这里。
+
+**原厂 Android 启动分区从哪来**：安装器要保存一份原厂 Android 的 `boot_a`、`init_boot_a`、`vendor_boot_a`，恢复 Android 和含 Android 的布局都要用。预览里应有下面一种 `PLAN` 行：
+
+| `PLAN` 行 | 来源 |
+| --- | --- |
+| `retain current stock triplet` | 平板是原厂分区表，直接用现在的三个分区 |
+| `installer-device android-archive` | 平板已装 Ubuntu（有 `linux_rootfs`），取 Ubuntu 切换器存的原厂分区 |
+| `copy original host Android triplet` | 用 `--android-backup` 指定的文件 |
+
+平板上已经装过本项目时，一律加 `--android-backup`，指向上次安装时 `--work` 里的 `backup/android/`，例如 `--android-backup ~/erhai-macos/install-1/backup/android`。没有 Linux 的布局不加就会被拒；含 Linux 的布局不加时会去 Linux 分区里找 Ubuntu 切换器存的原厂分区，找不到要到执行时的备份一步才失败。这些文件必须是这台平板原厂的完整分区镜像，改过的 boot 不能当原厂备份。
+
+上次安装的 `--work` 已经丢失时，可以从与平板上 Android 同一版本的完整更新包里提取 `boot.img`、`init_boot.img`、`vendor_boot.img`，改名为 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img` 放进一个目录，作为 `--android-backup`；安装器会核对每个文件的大小和分区相同。
+
+### 再执行
+
+确认预览无误后加 `--erase-android` 执行。**这会清空 Android、Linux 和 macOS 的用户数据。**
+
+```sh
+python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --layout macos --work ~/erhai-macos/install-1 --erase-android
+```
+
+如果预览时加了 `--android-backup`、`--android-gib` 或 `--linux-gib`，执行时也要加上。需要装好后第一次开机直接进某个系统时，可以加 `--next-boot macos|linux|android`（只能是这个布局里有的系统），只生效一次，不改菜单默认项。
+
+### 安装过程中会发生什么
+
+1. **校验安装包**：先对安装包里的文件算 SHA-256，这一步没有输出。
+2. **核对平板**：读 fastboot 变量，启动 RAM 安装环境，核对平板，读取传感器校准。
+3. **备份**：把分区表和 A 槽的三个启动分区下载到 `--work/backup/`，原厂 Android 启动分区放进 `backup/android/`。
+4. **保护 `boot_a`**：把 RAM 安装环境写进 `boot_a` 并读回核对。从这里开始，任何复位都只会进入只读的 RAM 安装环境，不会在改过的分区上启动旧系统。
+5. **改分区表并写盘**：擦除 `userdata` 和 `metadata`，写入 `macos_esp`、`macos_nvram` 和 `macos`；系统盘最后单独写头块。写 `macos` 的 `fastboot flash` 在结束前没有输出，单条命令最长 30 分钟。
+6. **写本机文件**：把这台平板的身份和传感器校准包写进 ESP。
+7. **试启动**：用 `fastboot boot` 临时启动新的启动镜像。平板进入 macOS 一次，最长 180 秒后自动复位回到 RAM 安装环境；电脑最多等 300 秒，这期间没有输出。
+8. **写入 `boot_a`**：确认默认系统能正常启动后才写入 `boot_a`，整分区读回核对，然后打印 `Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.`，平板重启进入默认系统。
+
+这期间平板会自己重启几次。不要拔线、不要按键、不要中断命令；如果中断了，见[安装中途停下](#安装中途停下)。
+
+终端输出每行开头的含义：
+
+| 开头 | 含义 |
+| --- | --- |
+| `PLAN` | 预览中列出的、执行时会做的操作 |
+| `SERIAL` | 在平板的 RAM 安装环境里执行的命令 |
+| `HOST` | 在电脑上执行的 `fastboot` 命令，下一行是它的输出 |
+| `WARNING` | 不影响继续的问题 |
+| `NEXT` | 接下来需要你做的事 |
+
+出错时最后是 Python 的错误信息，有用的是最后一行，例如 `ValueError: …`，按[出错信息](#电脑路线的出错信息)查。
+
+### 会写哪些分区
+
+| 分区 | 全新安装时 |
+| --- | --- |
+| `userdata`、`metadata` | 擦除。`userdata` 缩到 16 GiB 或 `--android-gib` 指定的大小 |
+| `userdata` 之后的空间 | 重新划分：含 Linux 时建 `linux_rootfs`（60 GiB）和 `linux_data`；然后是 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）和 `macos` |
+| `boot_a` | 先放 RAM 安装环境，试启动通过后写入最终的启动镜像，整分区读回核对 |
+| `init_boot_a`、`vendor_boot_a` | 不写。含 Android 的布局要求它们是原厂内容，否则拒绝安装 |
+| 原厂引导程序和固件（xbl、abl、tz、hyp、aop、devcfg、uefi）、Android 系统分区、B 槽、vbmeta、persist 和校准分区、dtbo、recovery、misc | 不写 |
+
+### 装好以后
+
+- **开机**：`macos` 布局直接进 macOS；多系统布局显示启动菜单，5 秒后进 macOS。
+- **账户**：自动登录 `erhai`，密码 `yzddmr6`，是管理员。请在“终端”里运行 `passwd` 改掉密码。
+- **核对版本**：在“终端”里运行 `sw_vers`，`ProductVersion` 应为 `27.3`，`BuildVersion` 应为 `26C62`；运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version`，显示本项目的版本号和 12 位提交号。
+- **传感器**：安装时打印过 `WARNING No sensor pack was built` 的，自动亮度和自动旋转是关的。用同一个安装包运行一次[升级](#用-update-升级)会补上，警告里给出了这条命令。
+- **备份**：保留整个 `--work` 目录和这个安装包。恢复 Android、续跑安装都要用它们。
+- **含 Linux 的布局**：Linux 分区是空的，按[装入 Ubuntu](#含-linux-的布局装入-ubuntu)处理。
+
+### 含 Linux 的布局：装入 Ubuntu
+
+安装器建好 `linux_rootfs`（60 GiB）和 `linux_data` 两个空分区，本项目不提供 Ubuntu 镜像；原来的 Ubuntu 和数据不会保留。安装结束时，安装器打印装入 Ubuntu 的 `NEXT` 步骤：
+
+1. 准备这台平板的 Ubuntu 根文件系统镜像和数据分区镜像，来自[一加平板 2 Pro 的 Ubuntu 项目](https://github.com/yzddmr6/onepluspad-2pro-mainline)。根文件系统里要有那个项目的切换器为 Ubuntu 存的启动文件（`/var/lib/erhai/switch/ubuntu/`）。
+2. 在电脑上挂载根文件系统镜像，把本仓的启动切换组件装进去，它会生成启动菜单启动 Ubuntu 要用的 `/boot/erhai/`。`boot-switch` 要在平板上运行，所以用 arm64 交叉编译器编（Ubuntu 包 `gcc-aarch64-linux-gnu`）：
+
+   ```sh
+   sudo env DESTDIR=/mnt/rootfs CC=aarch64-linux-gnu-gcc tools/boot-switch/linux/install
+   ```
+
+3. 卸载镜像，平板在 fastboot 时按打印的命令擦除并刷入两个分区，例如：
+
+   ```sh
+   fastboot -s SERIAL erase linux_rootfs
+   fastboot -s SERIAL -S 256M flash linux_rootfs /path/to/linux_rootfs.img
+   fastboot -s SERIAL erase linux_data
+   fastboot -s SERIAL -S 256M flash linux_data /path/to/linux_data.img
+   ```
+
+整个过程不写 `boot_a`。
+
+## 从电脑升级
+
+每次升级都先做这三步：
+
+1. 保留旧的安装包。在同一个输出目录里构建会替换同名的 `bundle-<布局>`，而回退和续跑都要用旧的：
+
+   ```sh
+   mv ~/erhai-macos/build/bundle-macos ~/erhai-macos/bundle-macos-old
+   ```
+
+2. 更新源码：
+
+   ```sh
+   git fetch origin main
+   git checkout --detach origin/main
+   cat VERSION
+   ```
+
+3. 按[构建安装包](#构建安装包)构建新版本，布局、容量参数和 recipe 与已装的一致。
+
+然后按新版本的更新记录选择[用 update 升级](#用-update-升级)或[只重装 macOS](#只重装-macos)。
+
+### 用 update 升级
+
+`update` 保留你的文件和设置：它从不写存放它们的 Data 卷，也不改分区表、不动 Android 和 Linux。它换启动组件：ESP 上的 `BOOT.BIN`、`VERSION`、`UniXNU.efi`（含 Linux 时还有 `Ext4Dxe.efi`），必要时还有 `boot_a`。新版本带来另一个 macOS（或另一种组装方式）时，它还换掉 `macos` 分区上的系统：与 Data 卷同在一个 APFS 容器里的 System 卷和 Preboot 卷。它读已装的系统盘来判断：布局不同的系统盘（大小不同、卷不同）会被拒绝，什么都不写，这时要[只重装 macOS](#只重装-macos)。
+
+换系统要用带系统盘的安装包 `bundle-<布局>`，容器里要有新系统那么大的空闲空间（约 20 GiB），主机上要有安装包里 `disk.sparse` 那么大的空间。`tools/build bundle` 加 `--update-only` 输出的 `update-<布局>` 不含系统盘，只能更新同一个系统的启动组件。平板进 fastboot，先预览：
+
+```sh
+python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --work ~/erhai-macos/update
+```
+
+预览打印 `Installed VERSION: …`、`Candidate VERSION: …`、`Project image: … -> …`、一行 `System: …`（换系统时是 `System: 旧 -> 新: the System and Preboot volumes are replaced …` 和要写多少，不换时写明不写 macos 分区），以及 `boot_a: unchanged` 或 `boot_a: re-hook required`，最后是 `Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are untouched.`。再执行：
+
+```sh
+python3 tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --work ~/erhai-macos/update --execute
+```
+
+| 内容 | 升级时 |
+| --- | --- |
+| System 卷和 Preboot 卷 | 系统变了时换掉：新系统先写进空闲空间并读回核对，最后一步才切换过去；在这一步之前中断，旧系统还在，照常启动 |
+| ESP 上的 `BOOT.BIN`、`UniXNU.efi` | 旧的先改名为 `BOOT.PREV.BIN`、`UniXNU.prev.efi`，再写入新的；换了系统时改为删掉 `BOOT.PREV.BIN`（它配的是旧系统） |
+| ESP 上的 `VERSION`、`Ext4Dxe.efi` | 换成新的 |
+| `boot_a` | 与新安装包相同时不动；不同时先试启动新的启动镜像，确认能进系统后再写入并整分区读回核对，失败时恢复原来的 `boot_a` 和 ESP 文件 |
+| 菜单配置 `EFI/UniXNU/unixnu.toml`、本机身份、传感器校准包 | 保留；没有传感器校准包时补上 |
+| Data 卷（你的文件和设置）、NVRAM、Android、Linux、分区表 | `update` 不动。新系统第一次启动时，Data 卷跟上系统自带的 Data 模板：系统完整性保护留给 Apple 安装程序的路径（如 `/Library/Apple`）换成模板里的，其他地方只补 Data 卷还没有的条目，已有的一律不改 |
+
+被替换的 ESP 文件先备份到 `--work/update-backup/<时间>/`，同一个 `--work` 可以反复用于升级。完成时打印例如 `ESP boot components updated. boot_a and the Data volume were not written.`，平板重启进入新版本。如果在换完系统、写 ESP 之前中断，再运行一次同样的命令：它发现新系统已就位，接着写完 ESP。
+
+`--reinstall-system` 即使系统与安装包相同也换掉 System 卷和 Preboot 卷，保留 Data 卷，用于修复。
+
+项目自己的组件（图形驱动、Wi‑Fi 和蓝牙服务、相机应用、命令行工具、外设固件）都在 `BOOT.BIN` 里，所以 `update` 会一起更新它们，见[架构](ARCHITECTURE.md#项目映像)。
+
+**含 Linux 的布局**：启动守卫的计数从 0.14.0 起存在 `macos_nvram` 分区，Ubuntu 里的 `boot-switch` 要跟着更新，否则 Ubuntu 连续开两次后会停在启动菜单。升级后在平板的 Ubuntu 里取得同一版本的源码，执行 `sudo apt install gcc python3`，再在源码目录执行 `sudo tools/boot-switch/linux/install`。
+
+**回退**：新版本连续启动失败时，启动固件自动改用上一个版本 `BOOT.PREV.BIN`（这次升级换了系统时没有它）。要回到 macOS 版本相同的旧版本，用它的安装包再运行一次 `update`，保留 Data 卷。不支持换回更老的 macOS 版本：新系统用过的 Data 卷可能与旧系统不兼容，要全新安装。
+
+### 只重装 macOS
+
+`update` 不能用时，可以只重装 macOS：保留 Android 和 Linux 连同数据，macOS 上的文件和设置清空。在安装命令上加 `--keep-android-linux`，`--layout` 与已装的一致，先预览：
+
+```sh
+python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-android-linux-macos \
+  --layout android-linux-macos --work ~/erhai-macos/install-2 --keep-android-linux \
+  --android-backup ~/erhai-macos/install-1/backup/android
+```
+
+预览应显示 `Proposed layout (Android and Linux are kept; macOS user data will be lost):`、`PLAN GPT unchanged`，并且没有 `erase userdata`、`erase metadata`。确认后加 `--execute` 执行（不用 `--erase-android`）：
+
+```sh
+python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-android-linux-macos \
+  --layout android-linux-macos --work ~/erhai-macos/install-2 --keep-android-linux \
+  --android-backup ~/erhai-macos/install-1/backup/android --execute
+```
+
+| 内容 | 只重装 macOS 时 |
+| --- | --- |
+| 分区表 | 不改 |
+| Android 和 Linux 的数据（`userdata`、`metadata`、`linux_*`） | 保留 |
+| macOS 的系统盘、ESP、NVRAM | 和全新安装一样重写，**macOS 上的文件和设置都会清空** |
+| 本机身份和菜单配置 `EFI/UniXNU/unixnu.toml` | 先从 ESP 读出，重写 ESP 后写回 |
+| `boot_a` | 已是新安装包的启动镜像时不动，否则和 `update` 一样先试启动再写入 |
+
+条件：
+
+- 平板已装 macOS，并且按安装包算出的各分区和平板上的完全一致。当初用过 `--android-gib` 或 `--linux-gib` 的，构建和安装都传同样的值；
+- `--layout` 里有没有 Android 要和已装的一致，这条命令不增删系统；
+- 加 `--android-backup`，见[先预览](#先预览)；
+- `--work` 用一个新目录。
+
+中途停下时，用同一个安装包和同一个 `--work` 运行 `resume`，同样用 `--execute`，见[安装中途停下](#安装中途停下)。
+
+## 从电脑恢复
+
+几乎所有恢复都要用安装时存在电脑上的备份。先看平板停在哪，再按对应的一节做。
+
+### 备份放在哪
+
+| `--work` 里的位置 | 内容 | 用途 |
+| --- | --- | --- |
+| `backup/gpt.bin`、`backup/table.txt`、`backup/backup.json` | 安装前的分区表和它的记录 | 恢复 Android 时还原分区表 |
+| `backup/current/` | 安装前 A 槽的 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img` | 分区表还没改时回到原来的系统 |
+| `backup/android/` | 原厂 Android 的这三个启动分区 | 恢复 Android；以后在没有 Linux 的布局上重装时作 `--android-backup` |
+| `install-state.json` | 安装做到了哪一步 | 安装中断后 `resume` |
+| `identity/IDENTITY.BIN` | 安装时为这台平板生成的身份 | 记录 |
+| `update-backup/<时间>/` | 每次升级前的 ESP 文件，以及换过的 `boot_a.img` | 升级后出问题时回退 |
+
+请保留每次安装和升级的整个 `--work` 目录，以及对应的安装包（恢复时要用其中的 `installer.img`）。这些备份只有分区表和启动分区，不含你的文件。B 槽不是回退方案。
+
+### 平板开不了机
+
+新版本连续启动失败时，启动固件先改用上一版的 `BOOT.PREV.BIN`；仍然失败时停在启动菜单，提示 `failed twice in a row; automatic boot paused`。这时可以在菜单里选别的系统或 `Fastboot`；进不了菜单时长按电源键强制重启，[进入 fastboot](INSTALL.md#进入-fastboot)，然后：
+
+- 先看平板现在的状态（只读，不写盘）：
+
+  ```sh
+  python3 tools/install inspect --serial SERIAL --installer-image ~/erhai-macos/build/bundle-macos/installer.img
+  ```
+
+  它启动 RAM 安装环境，打印当前分区表，检查内存表，然后回到 fastboot。
+- 刚升级完出的问题：用旧安装包再运行一次 `update`（只限系统盘相同的版本之间）。
+- 回到原厂 Android：见[恢复 Android](#从电脑恢复-android)，会清空数据。
+- 重新安装：按[安装](#从电脑安装)重来，用新的 `--work`，会清空数据。
+
+### 安装中途停下
+
+安装器出错就停下，不重试写盘。看最后的输出判断进行到了哪一步；不确定时先运行上一节的 `inspect`。
+
+| 进行到哪一步 | 平板停在哪 | 怎么回来 |
+| --- | --- | --- |
+| 预览，或执行时还没开始写 | RAM 安装环境；900 秒内电脑没有新命令就自动回到 fastboot | 什么都没改。等它回到 fastboot 后，`fastboot -s SERIAL reboot` 回到原来的系统 |
+| `boot_a` 已换成 RAM 安装环境，分区表还没改 | 每次重启都进 RAM 安装环境，之后回到 fastboot | 刷回备份的 `boot_a`（命令见下） |
+| 分区表已改好，擦除或刷写没做完 | 同上 | 用同一个安装包和 `--work` 运行 `resume`（命令见下） |
+| 试启动没有通过 | 同上，`boot_a` 仍是 RAM 安装环境 | 运行一次 `resume`；再失败就[恢复 Android](#从电脑恢复-android)并提 Issue |
+| 分区表没写完整 | 同上 | `resume` 会拒绝。不要再写任何分区，保留整个 `--work`，提 Issue 并附上安装器的完整输出 |
+
+分区表还没改时，刷回备份的 `boot_a`：
+
+```sh
+fastboot -s SERIAL flash boot_a ~/erhai-macos/install-1/backup/current/boot_a.img
+fastboot -s SERIAL reboot
+```
+
+分区表已改好时，用同一个安装包和同一个 `--work` 续跑。先不加 `--erase-android` 预览，确认后加上执行；只重装 macOS 的安装用 `--execute`。安装器出错时打印的 `resume` 命令可以直接用。
+
+```sh
+python3 tools/install resume --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --work ~/erhai-macos/install-1
+```
+
+```sh
+python3 tools/install resume --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
+  --work ~/erhai-macos/install-1 --erase-android
+```
+
+`resume` 要求平板上的分区表与保存的计划完全相同，只做还没记录完成的步骤。它只用于还没投入使用的新安装，不能用来续跑已经日常使用的系统。
+
+**不要自己擦除 `boot_a`**：这台平板的 ABL 在 `boot_a` 没有 AVB 尾部时拒绝 `fastboot boot`（`Load Error`），安装就没法继续。
+### 从电脑恢复 Android
+
+把平板恢复成安装前的分区表和原厂 Android。**会擦除 `userdata` 和 `metadata`。** 平板在 fastboot 时，先预览恢复计划：
+
+```sh
+python3 tools/install restore-android --serial SERIAL \
+  --installer-image ~/erhai-macos/build/bundle-macos/installer.img \
+  --backup ~/erhai-macos/install-1/backup
+```
+
+确认后加 `--erase-android` 执行：
+
+```sh
+python3 tools/install restore-android --serial SERIAL \
+  --installer-image ~/erhai-macos/build/bundle-macos/installer.img \
+  --backup ~/erhai-macos/install-1/backup --erase-android
+```
+
+`--backup` 用第一次安装时的 `--work/backup`，它记录的是本项目改动之前的分区表。安装器核对备份属于这台平板和这块磁盘，还原分区表，擦除 `userdata` 和 `metadata`，刷回原厂的三个启动分区，然后启动 Android，打印 `Original Android boot and saved GPT restored. Complete Android setup again.`。已擦掉的 Android 文件和之前的 Linux、macOS 都找不回来。Bootloader 保持解锁。
+
+## 电脑路线的出错信息
+
+下表按工具打印的信息开头查找。安装器出错时终端最后是 Python 的错误信息，看最后一行；构建检查的问题以 `  - ` 开头逐条列出。没有列出的信息，保留完整输出提 Issue，见[怎么取日志](FAQ.md#怎么取日志)。
+
+安装器启动 RAM 安装环境之后出错时（预览也一样），平板留在 RAM 安装环境，900 秒内没有新命令就自动回到 fastboot。在那之前再运行安装器会停在 `HOST fastboot … getvar current-slot`，120 秒后报 `TimeoutExpired`；可以等它回到 fastboot，或长按电源键强制重启后再[进入 fastboot](INSTALL.md#进入-fastboot)。
+
+### 构建时
+
+| 信息 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `host: x86_64 Linux is required` | 不是 x86_64 Linux | 换一台 x86_64 Linux 电脑 |
+| `host: Python 3.12 or newer is required` | Python 太旧 | 装 Python 3.12，用它运行：`python3.12 tools/build bundle …` |
+| `host: … not found (…; Debian/Ubuntu package …)` | 缺少程序 | 装括号里写的包 |
+| `host: tar is not GNU tar`、`host: a statically linked busybox is needed` | 缺 GNU tar 或静态 busybox | 装 `tar`、`busybox-static` |
+| `host: liblzfse not found` | 缺 liblzfse | 装 `liblzfse1` |
+| `host: Python package cryptography not found` | 缺 Python cryptography | 装 `python3-cryptography` |
+| `host: /dev/kvm is missing or not readable and writable by this user` | KVM 不可用 | 在 BIOS 里打开虚拟化（Intel VT-x 或 AMD-V），运行 `sudo usermod -aG kvm $USER`，重新登录 |
+| `input: … missing from …`、`host: docker not found`、`the Docker daemon is not usable` | 这是源码构建才要的 SDK、KDK 和 Docker | 多半是漏了 `--prebuilt auto`；确实要源码构建见[源码构建](#源码构建) |
+| `host: the C compiler finds no C library headers`、`host: libelf.so.1 not found` | 源码构建缺少编译工具 | 装 `libc6-dev`、`libelf1t64`，或改用 `--prebuilt auto` |
+| `disk: … has N GiB free; this build needs about M GiB` | 输出目录空间不够 | 腾出空间，或把 `--output` 换到空间足够的盘 |
+| `project: pins/kernel-build.lock.toml [container] image must end in …` | 源码被改过，和锁文件不一致 | 用未修改的发布版源码 |
+| `Build outside the source repository to keep Apple and stock files local` | `--output` 在源码目录里 | 换到源码目录之外 |
+| `argument --disk-gib: invalid choice` | 只支持 256 和 512 | 非标准容量用 `--disk-sectors`，见[容量与分区](#容量与分区) |
+| `Prebuilt release does not match this repository checkout` | 源码不是 Release 对应的版本 | 按[取得源码](#取得源码)用 `main` 分支；改过源码就用完整源码构建 |
+| `Failed to download …`、`SHA-256 mismatch downloading …`、`… is missing …` | 预构建包下载失败或不完整 | 检查网络和代理后重新运行；也可以手动下载，见[构建说明](#预构建包) |
+| `Prebuilt directory not found` | `--prebuilt` 给的本地目录不存在 | 改正路径 |
+| `Prebuilt compliance gate failed` | 预构建包的内容不符合要求 | 不要使用这份文件，提 Issue |
+| `…: the download keeps failing (…); run again to resume`、`…: incomplete download; run again to resume` | 从 Apple 下载中断 | 重新运行同一条命令，会接着下载 |
+| `…: not enough free space in … for N MiB` | 下载或解密的空间不够 | 腾出空间后重新运行 |
+| `…: no local header at …: the IPSW no longer has the pinned layout` | Apple 服务器上的文件变了 | 提 Issue；可以按[构建说明](#输入)把文件放进 `--inputs` |
+| `set language and locale`、`desktop options require a user`、`invalid local account name`、`supply a nonempty account password` | `--recipe` 的 `[settings]` 写得不对 | 按[构建说明](#自定义账户与文件)改 |
+
+### 安装器启动平板之前
+
+| 信息 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `argument action: invalid choice`、`unrecognized arguments` | 命令里有安装器不认识的参数 | 容量参数 `--disk-gib`、`--disk-sectors` 只在构建时用，安装器从平板读实际容量 |
+| `--execute applies to update and install --keep-android-linux; …`、`update erases nothing and executes with --execute`、`--keep-android-linux applies to install, …` | 执行参数用错了 | 全新安装、`resume`、`restore-android` 用 `--erase-android`；`update` 和只重装 macOS 用 `--execute` |
+| `--android-gib and --linux-gib apply to install`、`--linux-gib requires a Linux layout` | 容量参数用错了地方 | 只在安装（不含 `update`）时给，`--linux-gib` 只用于含 Linux 的布局 |
+| `--next-boot … is not in layout …` | 这个布局里没有该系统 | 换一个布局里有的系统 |
+| `Only active slot A is supported` | 活动槽是 B | 按[平板](INSTALL.md#平板)里的办法回到 A 槽 |
+| `Use bootloader fastboot, not fastbootd` | 平板在 fastbootd | `fastboot -s SERIAL reboot bootloader` |
+| `Unlock the tablet before installation` | Bootloader 没解锁 | 先解锁 |
+| `TimeoutExpired`（停在 `HOST fastboot … getvar`） | 平板不在 fastboot，或序列号写错 | 核对 `fastboot devices` |
+| `… digest differs`、`… file size differs`、`Missing …` | 安装包损坏或不完整 | 重新构建，或重新复制安装包目录 |
+| `Unknown bundle format`、`Expected installer bundle format 2` | 安装包和源码不是同一个版本 | 用同一份源码重新构建 |
+| `An update bundle requires update without --installer-image` | 用 `--update-only` 的安装包做了安装 | 构建不带 `--update-only` 的完整安装包 |
+| `This user cannot open the installer USB serial port`、`ModemManager is running …` | 没装 udev 规则，或是旧版 | 按提示装[udev 规则](#安装用的电脑)后重试 |
+
+### 安装器核对平板和安装包时
+
+| 信息 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `Installer USB serial did not appear` | 120 秒内没有出现安装环境的 USB 串口 | 换数据线或 USB 口，确认 udev 规则已装；仍不行用 `--port` 指定（Linux `/dev/ttyACM0`，macOS `/dev/cu.usbmodem…`） |
+| `Multiple serial devices; select one with --port` | 电脑上有多个可能的串口 | 用 `--port` 指定 |
+| `Wrong tablet model`、`Wrong board project ID`、`Serial port belongs to a different tablet` | 不是受支持的机型，或 `--serial` 不是这台平板 | 核对型号和 `fastboot devices` 的序列号 |
+| `The GPT matches no supported model: super ends at sector N …` | 分区表里 `super` 的结束位置不是任何受支持型号的原厂值，认不出型号 | 什么都没写。带完整输出提 Issue |
+| `Project ID … is not one of the …'s` | 分区表认出的型号和项目号对不上 | 什么都没写。带完整输出提 Issue |
+| `This bundle is for the …; build one for this tablet with --model …` | 安装包是为别的型号构建的 | 按提示加 `--model` 重新构建 |
+| `The boot firmware cannot build a memory map from this tablet's device tree` | 启动固件无法处理这台平板的设备树 | 什么都没写。提 Issue |
+| `Only supported UFS disk geometries …`、`Protected partition N differs …`、`Unrecognized partition layout`、`Unrecognized Android allocation` 等分区表检查 | 分区表被别的工具改过，安装器不认识 | 停止操作，不要自己改分区表，带完整输出提 Issue |
+| `Bundle was built for a different layout` | `--layout` 和构建时不同 | 用构建时的布局 |
+| `This bundle is for a N-byte macos partition; the plan gives M` | 安装包是按别的容量或分区大小构建的 | 按这台平板重新构建：256 GB 加 `--disk-gib 256`，用过 `--android-gib`、`--linux-gib` 的传同样的值 |
+| `android-gib must be at least 16 GiB`、`linux-gib must be at least 68 GiB`、`The macos partition needs at least 64 GiB`、`No room for …`、`The system disk store needs …` | 分区大小不合规 | 调整 `--android-gib`、`--linux-gib`，并用同样的值重新构建 |
+| `boot_a holds the Android kernel, and layout … would drop it`、`boot_a has no Android kernel, and layout … would add it` | 只重装 macOS 时布局和已装的不一致 | 用已装的布局；要增删 Android 就全新安装 |
+| `The ESP has no EFI/DARWIN/IDENTITY.BIN`、`The ESP holds an unreadable …` | 上一次只重装 macOS 在写回身份前停下了 | 用那次的安装包和 `--work` 运行 `resume … --execute` |
+| `Keeping Android and Linux needs partition N …` | 按这个安装包，只重装 macOS 会移动分区 | 传当初安装的 `--android-gib`、`--linux-gib`，并用同样的值重新构建；不要改成全新安装，除非你接受清空全部数据 |
+
+### 写盘过程中
+
+| 信息 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `Backup already exists; choose a new --work directory and retain the old backup` | 这个 `--work` 用过了 | 换一个新目录，旧目录留着 |
+| `Reinstallation needs the original --android-backup triplet` | 平板上没有原厂 Android 启动分区可取 | 加 `--android-backup`，指向上次安装的 `--work/backup/android`，见[先预览](#先预览) |
+| `Supply a full original boot_a.img in --android-backup`（或 `init_boot_a`、`vendor_boot_a`） | `--android-backup` 目录里缺文件，或大小和分区不符 | 用完整分区大小的原厂镜像 |
+| `boot_a holds the RAM installer that an earlier installation put there before it stopped` | 上次安装中途停下，`boot_a` 不是原厂的 | 按提示用上次的 `--android-backup`，或先刷回上次的 `backup/current/boot_a.img` |
+| `Current boot is Linux; supply --android-backup`、`Current boot already carries Stage 0; supply --android-backup` | `boot_a` 不是原厂 Android | 加 `--android-backup` |
+| `RuntimeError`，紧跟在 `SERIAL installer-device android-archive` 之后 | Linux 分区里没有 Ubuntu 切换器存的原厂 Android 启动分区 | 换一个新的 `--work`，加 `--android-backup` |
+| `Live init_boot_a, vendor_boot_a differ from stock Android` | 含 Android 的布局要求这两个分区是原厂的 | 先恢复原厂 Android |
+| `… transfer mismatch`、`… readback mismatch`、`Incomplete … backup` | USB 传输核对失败 | 换数据线或 USB 口。分区表没改时重新运行（换新的 `--work`），改了就 `resume` |
+| `Fastboot has stale geometry for …` | fastboot 还在用旧的分区大小 | `fastboot -s SERIAL reboot bootloader` 后运行 `resume` |
+| `Trial boot did not return to the RAM installer within 300 s` | 试启动后没有回到安装环境，`boot_a` 没写 | 长按电源键强制重启，进 fastboot，运行错误信息里给出的 `resume` 命令 |
+| `Temporary boot of hooked boot_a did not clear the boot guard counters; boot_a was not written` | 试启动没有进到桌面，`boot_a` 没写 | 运行一次 `resume`；再失败就恢复 Android 并提 Issue |
+| `boot_a readback differed from the written image` | 写入 `boot_a` 后读回不一致，安装环境已放回 `boot_a` | 按 `NEXT` 行运行 `resume` |
+| `GPT verification failed`、`Written GPT differs from plan`、`Active slot changed` | 分区表或活动槽和预期不符 | 停止操作，保留 `--work`，带完整输出提 Issue |
+| `Resume requires the original tablet and bundle`、`Live GPT differs from saved plan` | `resume` 用错了安装包、`--work` 或平板 | 用原来的安装包和 `--work` |
+| `This installation erases userdata and metadata; resume it with --erase-android` | 全新安装的续跑用错了参数 | 用 `--erase-android` |
+| `subprocess.CalledProcessError: … fastboot …` | 一条 fastboot 命令失败，原因在它上面的输出里 | 检查数据线和 USB 口，然后 `resume` |
+| `WARNING No sensor pack was built` | 没读到传感器校准，安装继续 | 装好后用同一个安装包运行一次 `update` |
+
+### 升级时
+
+| 信息 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `the installed system disk is laid out otherwise than this one …: install anew`、`the installed system disk has … pages …: install anew` | 新版本的系统盘布局与已装的不同 | [只重装 macOS](#只重装-macos)或全新安装 |
+| `The installed system is not this bundle's and an update bundle carries none` | 新版本带来另一个系统，而 `update-<布局>` 不含系统盘 | 改用安装包 `bundle-<布局>` |
+| `not enough free space in the container` | Data 卷剩下的空闲空间不够放新系统 | 在 macOS 里腾出空间，或只重装 macOS |
+| `macos partition size differs from bundle` | 安装包的容量参数与已装的不同 | 用安装时的 `--disk-gib`、`--android-gib`、`--linux-gib` 重新构建 |
+| `Linux presence differs from bundle layout` | 布局与已装的不同 | 用已装的布局重新构建 |
+| `Missing typed macOS partitions` | 平板上没有可识别的本项目安装 | 全新安装 |
+| `boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle` | 已装的是很早的版本 | 全新安装 |
+| `Temporary boot of updated boot_a did not clear the boot guard counters; original boot_a and ESP updates were rolled back` | 新的启动镜像没能进到桌面，已全部还原 | 什么都没变。提 Issue |
+| `Trial boot of updated boot_a did not return to the RAM installer within 300 s` | 试启动没有回来 | 强制重启进 fastboot，按错误信息刷回备份的 `boot_a`，或重新运行 `update` |
+| `Updated boot_a readback mismatch; restored original boot_a and ESP files` | 写入后读回不一致，已还原 | 检查数据线后重新运行 `update` |
+
+### 恢复时
+
+| 信息 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `Backup belongs to a different tablet or disk` | 备份不是这台平板的 | 换成这台平板的备份 |
+| `GPT backup differs from saved record`、`Original Android triplet backup differs` | 备份文件被改动或损坏 | 用完好的备份 |
+| `Protected partitions differ from backup` | 原厂分区和备份时不同 | 停止操作，提 Issue |
+| `Restored GPT is invalid`、`Restored GPT differs` | 还原的分区表没有通过检查 | 停止操作，保留备份，提 Issue |
 
 ## 源码构建
 
 ### 主机要求
 
-在[构建用的电脑](INSTALL.md#构建用的电脑)的要求之外，还需要：
+在[构建用的电脑](#构建用的电脑)的要求之外，还需要：
 
 - Docker，当前用户能使用（在 `docker` 组里）。编译器都在构建容器 `erhai-macos-build` 里运行。它是普通的非特权容器，CPU 限额按主机可用核数设置；设置 `ERHAI_PULL_IMAGE=1` 时从 GHCR 拉取锁定的镜像，否则用 `tools/build-support/Dockerfile` 在本地构建；
 - 编译工具：Ubuntu 24.04 上运行 `sudo apt install git patch tar cpio dpkg zstd file make gcc libc6-dev gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io`；
@@ -181,7 +735,7 @@ tools/build prebuilt --inputs /path/to/inputs --output /path/to/build --dist /pa
 | `MacOSX26.1.sdk/` | 源码构建需要。Xcode 26.1 的 macOS SDK，供内核扩展和桌面程序使用。用 `tools/apple-sdk` 取出；从 Mac 复制时复制 SDK 目录的内容并保留其中的符号链接 |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | 源码构建需要。Apple Developer Downloads 的同版 KDK（需要登录），`.dmg` 原样放在这里；构建直接读取它并核对 SHA-256 |
 | `apple/<构建号>/<文件名>` | 可选，从锁文件指定的 IPSW 提取的成员。内核集合用 `26C62/kernelcache.release.mac17j`。Apple 的下载地址失效时，在这里放 26C62 的三个系统镜像（明文名见锁文件）、静态信任缓存和 System、App 信任缓存 |
-| `ubuntu-pad2pro-v1.0.1-setup-boot.img` | 可选，锁定的一加 Ubuntu 发布版 setup boot 镜像。RAM 安装环境用其中的 Linux 内核和设备树，启动镜像用其中的设备树；都核对 SHA-256 |
+| `ubuntu-pad2pro-v1.0.2-setup-boot.img` | 可选，锁定的一加 Ubuntu 发布版 setup boot 镜像。安装环境用其中的 Linux 内核、设备树和固件，启动镜像用其中的设备树；都核对 SHA-256 |
 
 SDK 只按锁文件里 `settings_sha256` 核对 `SDKSettings.json`，不核对整个 SDK。
 
@@ -331,7 +885,7 @@ RAM 安装环境：
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer
 ```
 
-输出 `installer.img`、`initramfs.cpio.gz`、`initramfs.list`、`root/init` 和 `build.json`。它用锁定的一加 Ubuntu 发布版的 Linux 内核和设备树，加上锁定的 BusyBox 和发行版 `sgdisk`（见 `pins/installer.lock.toml`）；`boot/installer/socinfo.ko` 是同一发布的内核模块，换内核时一起换。`--session-seconds` 调整空闲退出的时间（默认 900 秒）。
+输出 `installer.img`、`build.json`、`initramfs.list`，以及 ESP 上“安装与更新”要用的 `esp/`（`Image`、`initramfs.img`、`erhai.dtb`、`cmdline`）。它用锁定的一加 Ubuntu 发布版（`pins/kernel-build.lock.toml` 的 `[linux_boot]`）setup 镜像里的 Linux 内核、设备树和固件；`socinfo` 和 `apfs.ko` 在构建容器里按同一提交的内核源码、用内核自己的工具链（`pins/installer.lock.toml` 的 `[[kernel_tool]]`）编译，配置与内核自带的配置不一致时构建停止；`apfs.ko` 另打 `boot/installer/patches/` 的兼容补丁。用户态是 `pins/installer.lock.toml` 锁定的 Ubuntu arm64 包（BusyBox、分区和文件系统工具、Wi‑Fi、Python 3.12），加上触控界面（`boot/installer/ui/`，输入见 `pins/installer-ui.lock.toml`）、静态链接的 APFS 工具和安装器要用的本仓源码。需要 Docker。`--session-seconds` 调整空闲退出的时间（默认 900 秒），`--prebuilt-sums` 和 `--release-base` 见[预构建包](#预构建包)和[在平板上试装未发布的版本](#在平板上试装未发布的版本)。
 
 安装包：
 
@@ -352,7 +906,7 @@ python3 tools/installer-pack \
 - `BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml`（含 Linux 时还有 `Ext4Dxe.efi`）、`installer.img`；
 - `install.json`：格式版本 2，记录每个文件的大小和 SHA-256。
 
-`VERSION` 记录版本、系统盘大小、系统的程序标识（`root_code_sha256`）和输入标识（`root_inputs_sha256`），`update` 据此判断能不能升级。
+`VERSION` 记录版本、系统盘大小和系统的程序标识（`root_code_sha256`）。`update` 拿它和已装的系统盘本身与安装包比较，判断要不要换系统。
 
 ### 通过 USB NCM 向平板传文件
 

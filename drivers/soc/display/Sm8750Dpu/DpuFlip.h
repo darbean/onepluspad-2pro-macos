@@ -454,9 +454,15 @@ class Flipper {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
       if (scaleReady && scaleChanged) {
-        if (isScaled(t))
-          scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
-        else
+        if (isScaled(t)) {
+          const unsigned row = scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight,
+                                              t.sourceX, t.sourceY);
+          // Read back what the scaler holds, so a log shows whether the table and filter landed.
+          if (i == 0 && row < scale::kSepLuts)
+            hw.note("QSEED %ux%u: table %u, op mode %08x, LUT ctrl %08x, LUT words 0/16/32 %08x %08x %08x", t.sourceWidth,
+                    t.sourceHeight, row, hw.rd(b + 0xa04), hw.rd(b + scale::kLutCtrl), hw.rd(b + 0xb00),
+                    hw.rd(b + 0xb40), hw.rd(b + 0xb80));
+        } else
           scale::restore(hw, b, scaling[i]);
       }
       hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));

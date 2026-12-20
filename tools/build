@@ -257,7 +257,7 @@ def ensure_collection_env(output, inputs):
 def storage_version():
     # Storage and common drivers share headers and kext compiler inputs.
     state = hashlib.sha256(audio_tools()['compiler_inputs']('storage'))
-    files = [REPO / 'boot/stage0/handoff.h']
+    files = [REPO / 'boot/stage0/handoff.h', REPO / 'boot/guard/boot_guard.h']
     for folder in ('drivers/common', 'drivers/soc/ufs'):
         files += [f for f in sources(REPO / folder)
                   if f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py')]
@@ -964,6 +964,7 @@ def firmware_version(esp, board_config=None):
     board_cfg = tomllib.loads(board_config.read_text())
     layout = _layout_names()
     fw_board = {
+        'adsp_image': [board_cfg['adsp']['image_base'], board_cfg['adsp']['image_size']],
         'spmi': board_cfg['adt']['chosen']['erhai-torch']['u64'],
         'input': board_cfg['input'],
         'boot': board_cfg.get('boot', {}),
@@ -975,7 +976,8 @@ def firmware_version(esp, board_config=None):
     files = ['pins/firmware.lock.toml', 'firmware/vendor/erhai/SecParti.cfg', 'boards/erhai/erhai.dts',
              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
-             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/erhai-memory.py']
+             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'boot/guard/boot_guard.h',
+             'tools/erhai-memory.py']
     files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware/erhai', recursive=False)
               if p.suffix in ('.c', '.h', '.inc', '.inf', '.patch')]
     files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
@@ -986,7 +988,8 @@ def firmware_version(esp, board_config=None):
     files += ['firmware/boot-manager/generated/PickerAssets.h']
     files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
     if esp:
-        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h']
+        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h',
+                  'drivers/common/smmu/SmmuAsid.h']
         files += [p.relative_to(REPO).as_posix() for p in sources(REPO / 'firmware/ufs-loader', recursive=False)
                   if p.suffix in ('.c', '.cpp', '.h', '.inf')]
     for name in files:
@@ -1174,62 +1177,10 @@ def boot_parts(output, inputs):
     return parts
 
 
-def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
-              project=None, boot_args=()):
-    directory = output / 'boot-inputs'
-    directory.mkdir(exist_ok=True)
-    abl_dtb = directory / 'erhai-abl.dtb'
-    if not (abl_dtb.is_file() and digest(abl_dtb) == PIN['linux_boot']['dtb_sha256']):
-        abl_dtb.write_bytes(linux_release(inputs, directory)['dtb'])
+def boot_arguments(output, data, development=False, reset_after=300, boot_args=()):
+    """The kernel's boot arguments: of the desktop on the system disk (DATA), or of a RAM boot without one."""
     firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
-    suffix = '-persistent' if persistent else ''
-    variant = '-esp' if esp else ''
-    filename = f'boot{variant}{suffix}.img'
-    command = [REPO / 'tools/boot-build-kc.py', '--kc', output / f'kernelcollection{suffix}.bin',
-               '--fd', output / f'erhai{variant}.fd', '--dtb', abl_dtb, '--abl-splash-region']
-    if esp:
-        shim, board_dtb = boot_parts(output, inputs)
-        command += ['--shim', shim, '--board-dtb', board_dtb]
-    # Files outside the build directory, mounted where they are when a container assembles the image.
-    sources = []
     if data:
-        for name, path in [('data-seed', data), ('trust-cache', trust)]:
-            if not path or not path.is_file():
-                sys.exit(f'Missing local {name}: {path}')
-        root_image = root_image or output / 'desktop/volumes/disk.img'
-        sys.path.insert(0, str(REPO / 'image'))
-        import trust_gate
-        inventory_dir = output / 'desktop/volumes'
-        previous = inventory_dir / 'inventory.json'
-        inventory = json.loads(previous.read_text()) if previous.is_file() else None
-        if project and not project.is_file():
-            sys.exit(f'Missing local project image: {project}')
-        if (not inventory or not trust_gate.root_matches(inventory, root_image)
-                or inventory['seed_sha256'] != digest(data)
-                or inventory.get('project_sha256') != (digest(project) if project else None)):
-            inventory_dir = output / 'boot-trust-inventory'
-            inventory_dir.mkdir(exist_ok=True)
-            tools = output / 'desktop/volumes/tools'
-            if tools.is_dir() and not (inventory_dir / 'tools').exists():
-                (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
-            if not os.environ.get('APFS_PREBUILT_DIR'):
-                container_image(inputs, inventory_dir)
-            scanner = trust_gate.prepare_scanner(inventory_dir)
-            root_inv = output / 'desktop/volumes/root-inventory.json'
-            same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
-            inventory = trust_gate.scan(
-                root_image, data, inventory_dir, scanner,
-                root_inventory=root_inv if same_root else None,
-                project_image=project)
-        # The kernel mounts as root the volume with this UUID; Apple's System volume UUID changes with every macOS build.
-        layout = json.loads((root_image.parent / 'disk.json').read_text())
-        system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
-        command += ['--root-image', root_image.resolve(), '--trust-inventory', inventory_dir.resolve() / 'inventory.json',
-                    '--root-volume-uuid', system['uuid']]
-        sources += [root_image.resolve(), inventory_dir.resolve()]
-        for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
-            command += ['--' + name, path.resolve()]
-            sources.append(path.resolve())
         # Boot the desktop from the system disk on the macos partition. The firmware keeps the panel state.
         # User GPU buffers use wired VM backing, avoiding a lifetime kernel mapping
         # for each desktop texture and render buffer.
@@ -1296,6 +1247,67 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += ' erhai-boot-guard=180 erhai-boot-guard-exec=WindowServer erhai-reset-to=normal'
     if boot_args:
         args = merge_boot_args(args, boot_args)
+    return args
+
+
+def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
+              project=None, boot_args=()):
+    directory = output / 'boot-inputs'
+    directory.mkdir(exist_ok=True)
+    abl_dtb = directory / 'erhai-abl.dtb'
+    if not (abl_dtb.is_file() and digest(abl_dtb) == PIN['linux_boot']['dtb_sha256']):
+        abl_dtb.write_bytes(linux_release(inputs, directory)['dtb'])
+    suffix = '-persistent' if persistent else ''
+    variant = '-esp' if esp else ''
+    filename = f'boot{variant}{suffix}.img'
+    command = [REPO / 'tools/boot-build-kc.py', '--kc', output / f'kernelcollection{suffix}.bin',
+               '--fd', output / f'erhai{variant}.fd', '--dtb', abl_dtb, '--abl-splash-region']
+    if esp:
+        shim, board_dtb = boot_parts(output, inputs)
+        command += ['--shim', shim, '--board-dtb', board_dtb]
+    # Files outside the build directory, mounted where they are when a container assembles the image.
+    sources = []
+    if data:
+        for name, path in [('data-seed', data), ('trust-cache', trust)]:
+            if not path or not path.is_file():
+                sys.exit(f'Missing local {name}: {path}')
+        root_image = root_image or output / 'desktop/volumes/disk.img'
+        sys.path.insert(0, str(REPO / 'image'))
+        import trust_gate
+        inventory_dir = output / 'desktop/volumes'
+        previous = inventory_dir / 'inventory.json'
+        inventory = json.loads(previous.read_text()) if previous.is_file() else None
+        if project and not project.is_file():
+            sys.exit(f'Missing local project image: {project}')
+        if (not inventory or not trust_gate.root_matches(inventory, root_image)
+                or inventory['seed_sha256'] != digest(data)
+                or inventory.get('project_sha256') != (digest(project) if project else None)):
+            inventory_dir = output / 'boot-trust-inventory'
+            inventory_dir.mkdir(exist_ok=True)
+            tools = output / 'desktop/volumes/tools'
+            if tools.is_dir() and not (inventory_dir / 'tools').exists():
+                (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
+            if not os.environ.get('APFS_PREBUILT_DIR'):
+                container_image(inputs, inventory_dir)
+            scanner = trust_gate.prepare_scanner(inventory_dir)
+            root_inv = output / 'desktop/volumes/root-inventory.json'
+            same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
+            inventory = trust_gate.scan(
+                root_image, data, inventory_dir, scanner,
+                root_inventory=root_inv if same_root else None,
+                project_image=project)
+        # The kernel mounts as root the volume with this UUID; Apple's System volume UUID changes with every macOS build.
+        layout = json.loads((root_image.parent / 'disk.json').read_text())
+        system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
+        command += ['--root-image', root_image.resolve(), '--trust-inventory', inventory_dir.resolve() / 'inventory.json',
+                    '--root-volume-uuid', system['uuid']]
+        sources += [root_image.resolve(), inventory_dir.resolve()]
+        for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
+            command += ['--' + name, path.resolve()]
+            sources.append(path.resolve())
+        args = boot_arguments(output, True, development, reset_after, boot_args)
+    else:
+        args = boot_arguments(output, False, development, reset_after, boot_args)
     command += ['--boot-args', args]
     with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
         stage = Path(folder)
@@ -1588,15 +1600,15 @@ def stage0(output, inputs):
     print(target)
 
 
-def disk_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
-    """The size in MiB of the system disk whose store fills the macos partition of an install layout."""
+def disk_capacity(layout, model, disk_sectors=None, android_gib=None, linux_gib=None):
+    """The size in MiB of the system disk whose store fills the macos partition of an install layout on MODEL."""
     return runpy.run_path(str(REPO / 'tools/installer/layout.py'))['disk_capacity_mib'](
-        layout, disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
+        layout, model=model, disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
 
 
 def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, development=False,
-           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False, update_only=False,
-           prebuilt=None):
+           model=None, disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False,
+           update_only=False, prebuilt=None):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1651,7 +1663,8 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
         step('XNU kernel update', python, __file__, 'kernel-update', '--inputs', inputs, '--output', output)
     step('RAM installer', python, REPO / 'tools/installer-build', '--inputs', inputs, '--output', installer)
     sectors = disk_sectors or _layout_names()['DISK_PRESETS'][disk_gib]
-    size_args = (['--disk-sectors', str(sectors)] +
+    model = model or _layout_names()['DEFAULT_MODEL']
+    size_args = (['--model', model, '--disk-sectors', str(sectors)] +
                  (['--android-gib', str(android_gib)] if android_gib is not None else []) +
                  (['--linux-gib', str(linux_gib)] if linux_gib is not None else []))
     step(f'Desktop with the system disk sized for the {layout} layout; up-to-date products are reused',
@@ -1660,7 +1673,7 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
          *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []),
          *(['--cryptex-in-system'] if cryptex_in_system else []))
     disk = volumes / 'disk.img'
-    size = disk_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)
+    size = disk_capacity(layout, model, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)
     if dry_run:
         built = disk.stat().st_size >> 20 if disk.is_file() else None
         print(f'    System disk {size} MiB; the current one is {built} MiB: ' + ('reused' if built == size else 'rebuilt'), flush=True)
@@ -1723,6 +1736,9 @@ def main():
     parser.add_argument('--disk-size-mib', type=int, help='the system disk\'s size in MiB (default: 102400)')
     parser.add_argument('--layout', choices=layouts,
                         help='size the system disk to fill the macos partition of this install layout (desktop, volumes); bundle for it')
+    parser.add_argument('--model', choices=layout_mod['VARIANTS'], default=layout_mod['DEFAULT_MODEL'],
+                        help='the tablet model (desktop, volumes, wifi, bundle; default: %(default)s): '
+                             'the partition sizes and board files that differ between models')
     parser.add_argument('--disk-gib', type=int, choices=presets, default=512,
                         help='target UFS SKU in GB for layout Data sizing (256 or 512, default: 512)')
     parser.add_argument('--disk-sectors', type=int,
@@ -1796,7 +1812,7 @@ def main():
     if args.target != 'bundle' and (args.esp_files or args.dry_run):
         parser.error('--esp-files and --dry-run require bundle')
     sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
-    data_size = (disk_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
+    data_size = (disk_capacity(args.layout, args.model, disk_sectors=sectors, android_gib=args.android_gib,
                                linux_gib=args.linux_gib) if args.layout else args.disk_size_mib or 102400)
     output = args.output.resolve()
     if output.is_relative_to(REPO):
@@ -1822,7 +1838,7 @@ def _dispatch(args, output, inputs, mode, data_size):
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, args.recipe and args.recipe.resolve(),
                args.esp_files and args.esp_files.resolve(), args.dry_run, args.development, update_only=args.update_only,
-               disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
+               model=args.model, disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
                android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system,
                prebuilt=args.prebuilt)
         return
@@ -1845,7 +1861,7 @@ def _dispatch(args, output, inputs, mode, data_size):
         output.mkdir(parents=True, exist_ok=True)
     if args.target in ('wifi', 'desktop'):
         wifi = wifi_tools()
-        wifi['artifacts'](output, inputs, globals())
+        wifi['artifacts'](output, inputs, globals(), model=args.model)
         if args.target == 'wifi':
             current = args.trust_cache or output / 'desktop/volumes/graphics.trustcache'
             merged = output / 'wifi/wifi.trustcache'

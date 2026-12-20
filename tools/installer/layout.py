@@ -10,7 +10,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CFG = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['installer']
+BOARD = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
+CFG = BOARD['installer']
+VARIANTS = {v['name']: v for v in BOARD['variants']}
+DEFAULT_MODEL = BOARD['variants'][0]['name']
 SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
 GIB = 1024 ** 3
@@ -40,6 +43,41 @@ def need(condition, message):
 
 def align(n):
     return (n + ALIGN - 1) // ALIGN * ALIGN
+
+
+def protected(model):
+    """The fourteen partitions before userdata on MODEL; userdata starts on the sector after the last."""
+    super_last = VARIANTS[model]['super_last_lba']
+    return [dict(p, last=super_last) if p['name'] == 'super' else p for p in CFG['protected']]
+
+
+def _prefix_differs(parts, fixed):
+    """The number of the first of PARTS that differs from FIXED, None when none does. The two partitions of an A/B pair
+    may carry their type GUIDs in either order."""
+    want = [(f['number'], f['first'], f['last'], f['name'], f['type']) for f in fixed]
+    have = [(p.number, p.first, p.last, p.name, p.kind) for p in parts[:len(want)]]
+    for i in range(len(want) - 1):
+        a, b = want[i], want[i + 1]
+        if a[3].endswith('_a') and b[3] == a[3][:-2] + '_b' and [h[4] for h in have[i:i + 2]] == [b[4], a[4]]:
+            want[i], want[i + 1] = (*a[:4], b[4]), (*b[:4], a[4])
+    return next((w[0] for w, h in zip(want, have) if w != h), None)
+
+
+def identify(table):
+    """The model whose stock GPT TABLE carries before userdata."""
+    need(len(table.parts) >= 15, 'Missing userdata')
+    for name in VARIANTS:
+        if _prefix_differs(table.parts, protected(name)) is None:
+            return VARIANTS[name]
+    first = _prefix_differs(table.parts, protected(DEFAULT_MODEL))
+    super_ = table.parts[13]
+    fixed = CFG['protected'][13]
+    need(first == 14 and (super_.number, super_.first, super_.name, super_.kind) ==
+         (fixed['number'], fixed['first'], fixed['name'], fixed['type']),
+         f'Protected partition {first} differs from the supported layout')
+    known = ', '.join(f'{v["product"]} {v["super_last_lba"]}' for v in VARIANTS.values())
+    raise ValueError(f'The GPT matches no supported model: super ends at sector {super_.last} ({known}); '
+                     'nothing was written')
 
 
 @dataclass(frozen=True)
@@ -106,13 +144,9 @@ def validate(table):
          'Only supported UFS disk geometries (>= 256 GB) are accepted')
     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
     need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
-    for part, fixed in zip(table.parts, CFG['protected']):
-        need((part.number, part.first, part.last, part.name, part.kind) ==
-             (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
-             f'Protected partition {part.number} differs from the supported layout')
-    need(len(table.parts) >= 15, 'Missing userdata')
+    model = identify(table)
     data = table.part('userdata')
-    need(data.number == 15 and data.first == CFG['userdata_first_lba'] and data.kind == ANDROID,
+    need(data.number == 15 and data.first == model['super_last_lba'] + 1 and data.kind == ANDROID,
          'userdata identity or start differs')
     for a, b in zip(table.parts, table.parts[1:]):
         need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
@@ -157,7 +191,7 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     android_gib = CFG['android_gib'] if android_gib is None else android_gib
     need(isinstance(android_gib, int) and android_gib >= CFG['android_gib'],
          f'android-gib must be at least {CFG["android_gib"]} GiB')
-    user_last = CFG['userdata_first_lba'] + android_gib * GIB // SECTOR - 1
+    user_last = table.part('userdata').first + android_gib * GIB // SECTOR - 1
     need(user_last < table.last, 'Android allocation exceeds disk')
     user = replace(table.part('userdata'), last=user_last)
     cursor = align(user.last + 1)
@@ -230,13 +264,13 @@ def show(table):
         print(f'{p.number:6}  {p.first:13}  {p.last:13}  {p.size:14}  {p.name}')
 
 
-def macos_bytes(layout, *, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
-    """The size of the macos partition an install layout gives a disk of DISK_SECTORS, in bytes."""
+def macos_bytes(layout, *, model=DEFAULT_MODEL, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
+    """The size of the macos partition an install layout gives MODEL with a disk of DISK_SECTORS, in bytes."""
+    need(model in VARIANTS, f'Unknown model {model}; known: {", ".join(VARIANTS)}')
     sectors = CFG['disk_sectors'] if disk_sectors is None else disk_sectors
     last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
-    parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '')
-             for p in CFG['protected']]
-    parts.append(Partition(15, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
+    parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '') for p in protected(model)]
+    parts.append(Partition(15, parts[-1].last + 1, last, 'userdata', ANDROID, ''))
     table = Table(sectors, last, '', parts)
     return plan(table, layout, 0, android_gib=android_gib, linux_gib=linux_gib).part(MACOS_NAME).size
 

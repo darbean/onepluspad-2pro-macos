@@ -29,17 +29,19 @@ build = "26C62"
 member = "kernelcache.release.mac17j"
 sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
 
-# The released Ubuntu setup boot image (Android v2). Its Linux Image and DTB start the RAM installer; the
-# DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a
-# version stay published.
+# The released Ubuntu setup boot image (Android v2). Its Linux Image, DTB and firmware start the installer
+# environment, whose modules are built from `source` at `commit` with the configuration the Image carries; the
+# DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a version
+# stay published.
 [linux_boot]
-url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/v1.0.1/ubuntu-pad2pro-v1.0.1-setup-boot.img"
-filename = "ubuntu-pad2pro-v1.0.1-setup-boot.img"
-sha256 = "29b352b9636c1639c1e50fc68741275dc10e55702edc8fba9bd015a637831da2"
-tag = "erhai-v1.0.1"
-commit = "923afcd8b90b809a1a2925408b03434fe92df3ce"
-image_sha256 = "6044fefcbe30b82764577ddc4b3eeb3de7cee39f10e33309bea1028f361a1c82"
-dtb_sha256 = "a6e9c82929b42d892caec72b63750edfc4c0dafd433126422ae8c83dafe8ed19"
+url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/v1.0.2/ubuntu-pad2pro-v1.0.2-setup-boot.img"
+filename = "ubuntu-pad2pro-v1.0.2-setup-boot.img"
+sha256 = "15ddb7e3c7615cafed99f76894657b677ddb45bd6de913894af14be742d2725d"
+tag = "erhai-v1.0.2"
+source = "https://github.com/yzddmr6/linux-sm8750.git"
+commit = "e87020348141086978e542fcd9661fbf4359e82a"
+image_sha256 = "ff04c30d0612921b7e588c7cfcd9ab80f10223b52780b5b43ff06ea19ae018f8"
+dtb_sha256 = "589c53702c3e15bef08a018f46ac177aa5f84331dab1a917c2d285a52f7c4668"
 
 # Offsets from the linked kernel collection base.
 [mac17j_segments]

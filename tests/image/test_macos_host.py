@@ -179,20 +179,19 @@ class MacOSHostSupportTest(unittest.TestCase):
             tools.subprocess = mock.Mock(run=native, DEVNULL=subprocess.DEVNULL)
             ids = build_volumes.UUID
             for sensitive in (True, False):
-                objects = tools.empty_volume('Data', sensitive, ids['Data'])
-                self.assertEqual(set(objects), {'apsb', 'omap', 'omap-tree', 'extentref', 'snap-meta', 'fs-tree'})
-                sb = objects['apsb']
+                volume = tools.empty_volume(str(Path(folder) / f'Data-{int(sensitive)}.img'), 'Data', sensitive, ids['Data'])
+                sb = volume.apsb
+                self.assertEqual(volume.name, 'Data')
                 self.assertEqual(sb[tools.APSB_UUID:tools.APSB_UUID + 16], uuid.UUID(ids['Data']).bytes)
-                self.assertEqual(sb[tools.APSB_NAME:tools.APSB_NAME + 5], b'Data\0')
                 self.assertEqual(tools.u64(sb, tools.APSB_INCOMPAT) & 1, not sensitive)
-                # APFS Reference: btree_node_phys_t, kvloc_t and j_inode_val_t.owner/group.
-                tree = objects['fs-tree']
-                count, toc, size = struct.unpack_from('<IHH', tree, 36)
+                # APFS Reference: j_inode_val_t.owner/group of the root directory, 0:0.
                 owners = []
-                for i in range(count):
-                    key, _, value, _ = struct.unpack_from('<4H', tree, 56 + toc + 8 * i)
-                    if tools.u64(tree, 56 + toc + size + key) == (3 << 60) | 2:
-                        owners.append(struct.unpack_from('<II', tree, len(tree) - 40 - value + 72))
+                for node in volume.fs_nodes:
+                    if node.level:
+                        continue
+                    for key, _, value, _ in node.records:
+                        if tools.u64(node.data, key) == (3 << 60) | 2:
+                            owners.append(struct.unpack_from('<II', node.data, value + 72))
                 self.assertEqual(owners, [(0, 0)])
             path = Path(folder) / 'isc.img'
             with path.open('xb') as stream:
@@ -203,7 +202,8 @@ class MacOSHostSupportTest(unittest.TestCase):
             self.addCleanup(image.map.close)
             container = tools.Container(image)
             self.assertEqual(tools.u64(container.sb, 40) * tools.PAGE, system_disk.ISC_BYTES)
-            self.assertEqual(container.free_slots(), 1)
+            slots = struct.unpack_from('<I', container.sb, tools.NX_MAX_FS)[0]
+            self.assertEqual(sum(1 for i in range(slots) if not tools.u64(container.sb, tools.NX_FS_OID + 8 * i)), 1)
             (_, _, _, sb), = container.volumes()
             self.assertEqual(sb[tools.APSB_UUID:tools.APSB_UUID + 16], uuid.UUID(ids['xART']).bytes)
         self.assertFalse(binary.exists())

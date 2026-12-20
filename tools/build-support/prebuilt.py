@@ -26,6 +26,8 @@ ARCHIVE_NAMES = {
     'kernel': 'erhai-prebuilt-kernel.tar.zst',
     'host_tools': 'erhai-prebuilt-host-tools.tar.zst',
 }
+# The installation environment: a release asset of its own, since it carries the list of the other assets' digests.
+INSTALLER_NAME = 'installer.img'
 DEFAULT_RELEASE_BASE = 'https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download'
 
 # Paths or suffixes that must never appear in any prebuilt release archive.
@@ -342,8 +344,6 @@ def _ensure_source_products(output, inputs, build):
     build['ensure_driver_groups'](output, inputs, build['DRIVER_GROUPS'], versions, persistent=True)
     build['firmware'](output, inputs, esp=True)
     build['stage0'](output, inputs)
-    subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs,
-                    '--output', output / 'ram-installer'], check=True)
     boot_inputs = output / 'boot-inputs'
     boot_inputs.mkdir(exist_ok=True)
     abl_dtb = boot_inputs / 'erhai-abl.dtb'
@@ -357,14 +357,15 @@ def _ensure_source_products(output, inputs, build):
 
 
 def pack(output, inputs, dist, build, *, build_missing=True):
-    """Pack all four prebuilt release archives + manifest + SHA256SUMS into dist, then run the compliance gate."""
+    """Pack all four prebuilt release archives + manifest + SHA256SUMS into dist, then the installation environment with
+    their digests in it (installer.img, listed in SHA256SUMS after them), then run the compliance gate."""
     output, inputs, dist = Path(output).resolve(), Path(inputs).resolve(), Path(dist).resolve()
     if build_missing:
         _ensure_source_products(output, inputs, build)
     dist.mkdir(parents=True, exist_ok=True)
     components = expected_components(build)
 
-    # 1. Boot archive: stage0, UEFI ESP firmware, boot manager, ext4 driver, RAM installer, ABL splash DTB, and the
+    # 1. Boot archive: stage0, UEFI ESP firmware, boot manager, ext4 driver, ABL splash DTB, and the
     # ESP loader and board DTB that assembling the boot image would otherwise compile.
     parts = build['boot_parts'](output, inputs)
     boot_items = [
@@ -372,8 +373,6 @@ def pack(output, inputs, dist, build, *, build_missing=True):
         ('erhai-esp.fd', output / 'erhai-esp.fd', 0o644),
         ('UniXNU.efi', output / 'UniXNU.efi', 0o644),
         ('Ext4Dxe.efi', output / 'Ext4Dxe.efi', 0o644),
-        ('ram-installer/installer.img', output / 'ram-installer/installer.img', 0o644),
-        ('ram-installer/build.json', output / 'ram-installer/build.json', 0o644),
         ('boot-inputs/erhai-abl.dtb', output / 'boot-inputs/erhai-abl.dtb', 0o644),
         *(('boot-inputs/' + part.name, part, 0o644) for part in parts),
     ]
@@ -446,10 +445,13 @@ def pack(output, inputs, dist, build, *, build_missing=True):
     manifest_path = dist / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
 
-    sums_lines = []
-    for name in sorted([MANIFEST_NAME, *ARCHIVE_NAMES.values()]):
-        sums_lines.append(f'{sha256_file(dist / name)}  {name}\n')
-    (dist / SUMS_NAME).write_text(''.join(sums_lines))
+    sums = ''.join(f'{sha256_file(dist / name)}  {name}\n' for name in sorted([MANIFEST_NAME, *ARCHIVE_NAMES.values()]))
+    (dist / SUMS_NAME).write_text(sums)
+    if build_missing:
+        subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs, '--output', output / 'ram-installer',
+                        '--prebuilt-sums', dist / SUMS_NAME], check=True)
+    shutil.copyfile(output / 'ram-installer/installer.img', dist / INSTALLER_NAME)
+    (dist / SUMS_NAME).write_text(sums + f'{sha256_file(dist / INSTALLER_NAME)}  {INSTALLER_NAME}\n')
 
     verify_clean_prebuilt(dist)
     return dist
@@ -541,7 +543,7 @@ def verify_clean_prebuilt(dist):
     if manifest.get('format') != MANIFEST_FORMAT:
         violations.append(f'Unsupported manifest format: {manifest.get("format")!r}')
 
-    # Verify PREBUILT-SHA256SUMS covers manifest + all 4 archives with exact hashes.
+    # Verify PREBUILT-SHA256SUMS covers manifest + all 4 archives + the installation environment with exact hashes.
     sums = {}
     for line in sums_path.read_text().splitlines():
         if not line.strip():
@@ -551,7 +553,7 @@ def verify_clean_prebuilt(dist):
             violations.append(f'Malformed line in {SUMS_NAME}: {line!r}')
             continue
         sums[m.group(2)] = m.group(1)
-    expected_sum_files = {MANIFEST_NAME, *ARCHIVE_NAMES.values()}
+    expected_sum_files = {MANIFEST_NAME, *ARCHIVE_NAMES.values(), INSTALLER_NAME}
     if set(sums) != expected_sum_files:
         violations.append(f'{SUMS_NAME} file set mismatch: got {sorted(sums)}, expected {sorted(expected_sum_files)}')
     for name, want in sums.items():
@@ -608,8 +610,7 @@ def verify_clean_prebuilt(dist):
 
                 if role == 'boot':
                     kc = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
-                    required = {'stage0.bin', 'erhai-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi',
-                                'ram-installer/installer.img', 'ram-installer/build.json', 'boot-inputs/erhai-abl.dtb',
+                    required = {'stage0.bin', 'erhai-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi', 'boot-inputs/erhai-abl.dtb',
                                 'boot-inputs/' + kc['ESP_SHIM'], 'boot-inputs/' + kc['BOARD_DTB']}
                     missing = sorted(required - set(members))
                     if missing:
@@ -740,7 +741,7 @@ def resolve_source(source, inputs):
     if MANIFEST_NAME not in sums:
         raise ValueError(f'{base}/{SUMS_NAME} is missing {MANIFEST_NAME}')
     _download_file(f'{base}/{MANIFEST_NAME}', cache_dir / MANIFEST_NAME, expected_sha256=sums[MANIFEST_NAME])
-    for filename in ARCHIVE_NAMES.values():
+    for filename in (*ARCHIVE_NAMES.values(), INSTALLER_NAME):
         if filename not in sums:
             raise ValueError(f'{base}/{SUMS_NAME} is missing {filename}')
         _download_file(f'{base}/{filename}', cache_dir / filename, expected_sha256=sums[filename])
@@ -789,15 +790,9 @@ def _write_install_tar(root, entries, dest_tar):
     tmp.replace(dest_tar)
 
 
-def hydrate(source, inputs, output, build):
-    """Download (if needed), verify, and unpack prebuilt archives into output with valid build stamps."""
-    output, inputs = Path(output).resolve(), Path(inputs).resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    dist = resolve_source(source, inputs)
-    manifest = verify_clean_prebuilt(dist)
-    _check_manifest_compatibility(manifest, build)
-
-    comp = manifest['components']
+def unpack(dist, output):
+    """Unpack the verified archives in DIST into OUTPUT, with the stock Wi-Fi firmware and the install tars beside them."""
+    output = Path(output)
     for rel in ('graphics', 'utilities/install', 'wifi/install', 'rotate/install',
                 'native-kexts', 'persistent-kexts', 'prebuilt-host-tools'):
         shutil.rmtree(output / rel, ignore_errors=True)
@@ -813,14 +808,7 @@ def hydrate(source, inputs, output, build):
     # Merge pinned stock WCN7860 Wi-Fi firmware locally from the git clone (never carried in release tarballs).
     wifi_mod = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
     wifi_root = output / 'wifi/install'
-    fw_dir = wifi_root / 'Library/Firmware/WCN7860'
-    fw_dir.mkdir(parents=True, exist_ok=True)
-    for f in wifi_mod['board']()['firmware']:
-        src = REPO / 'firmware/vendor/erhai/WCN7860' / f['name']
-        data = src.read_bytes()
-        if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
-            raise ValueError(f'Bundled Wi-Fi firmware differs from board manifest: {src}')
-        (fw_dir / f['name']).write_bytes(data)
+    wifi_mod['place_firmware'](wifi_root)
 
     # Rebuild local install.tar archives for wifi, utilities, and rotate.
     utilities_mod = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
@@ -832,6 +820,20 @@ def hydrate(source, inputs, output, build):
     _write_install_tar(output / 'rotate/install',
                        rotate_mod['install_entries'](output / 'rotate/install'),
                        output / 'rotate/install.tar')
+
+
+def hydrate(source, inputs, output, build):
+    """Download (if needed), verify, and unpack prebuilt archives into output with valid build stamps."""
+    output, inputs = Path(output).resolve(), Path(inputs).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    dist = resolve_source(source, inputs)
+    manifest = verify_clean_prebuilt(dist)
+    _check_manifest_compatibility(manifest, build)
+
+    comp = manifest['components']
+    unpack(dist, output)
+    (output / 'ram-installer').mkdir(exist_ok=True)
+    shutil.copyfile(dist / INSTALLER_NAME, output / 'ram-installer/installer.img')
 
     # Write build stamps matching the verified manifest components.
     kdir = output / 'builder/out/k27'

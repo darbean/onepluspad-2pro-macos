@@ -3,7 +3,7 @@
 
 [中文](AGENT-INSTALL.md)
 
-This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413) for its user. It gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](INSTALL.en.md#messages) instead of guessing.
+This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413) for its user. It gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
 
 ## Practices
 
@@ -11,7 +11,7 @@ This page is for an AI assistant that builds, installs, upgrades or recovers mac
 - **Log long commands, run them in the background and wait for the end**: run builds and installations with `python3 -u` (unbuffered output), add `2>&1 | tee <log file>`, start them in the background and wait with one blocking wait until they finish. Do not interrupt them: an interrupted installation leaves the tablet in a state that needs `resume`.
 - **Preview first, then execute**: run an installation, a macOS-only reinstallation, `update`, `resume` and `restore-android` once without the execute option, show the user the key lines of the preview, and add `--erase-android` or `--execute` only after the user clearly agrees.
 - **Check the tablet with `fastboot getvar`**: `fastboot devices` does not tell the bootloader from fastbootd.
-- **Use only the documented commands**: only `tools/install` changes partitions. Do not change the partition table or write `boot_a` or `macos` yourself with `sgdisk`, `fastboot erase` or `fastboot flash`. The one exception is the command in [Installation stopped midway](INSTALL.en.md#installation-stopped-midway) that flashes back `backup/current/boot_a.img`; have the user confirm before running it. Never delete anything in a `--work` directory.
+- **Use only the documented commands**: only `tools/install` changes partitions. Do not change the partition table or write `boot_a` or `macos` yourself with `sgdisk`, `fastboot erase` or `fastboot flash`. The one exception is the command in [Installation stopped midway](BUILD.en.md#installation-stopped-midway) that flashes back `backup/current/boot_a.img`; have the user confirm before running it. Never delete anything in a `--work` directory.
 - **Do not**:
   - run `fastboot erase boot_a`: this tablet's ABL refuses `fastboot boot` when `boot_a` has no AVB footer, which blocks installation and recovery;
   - run the installer in fastbootd;
@@ -38,17 +38,17 @@ Before touching the tablet, ask the user each of these and wait for the answers:
    - `update`: upgrade between versions with the same system disk, keeps everything;
    - reinstall macOS only: keeps Android and Linux, erases macOS;
    - recovery: inspect the state, resume an interrupted installation, restore stock Android.
-2. **Storage**: 256 GB or 512 GB. On 256 GB the build needs `--disk-gib 256`.
+2. **Model and storage**: OnePlus Pad 2 Pro (OPD2413), OPPO Pad 4 Pro (OPD2409) or OnePlus Pad 3 (OPD2415), 256 GB or 512 GB. For the OPD2409 and OPD2415 the build needs `--model opd2409` or `--model opd2415`; on 256 GB it needs `--disk-gib 256`.
 3. **Memory**: 12 GB or 16 GB works; 8 GB is not supported.
-4. **Layout**: one of four, see the table in [Building the bundle](INSTALL.en.md#building-the-bundle). `update` and a macOS-only reinstallation must use the installed layout.
+4. **Layout**: one of four, see the table in [Building the bundle](BUILD.en.md#building-the-bundle). `update` and a macOS-only reinstallation must use the installed layout.
 5. **Partition sizes**: for a fresh installation, whether to keep the defaults; for `update` and a macOS-only reinstallation, whether the installation used `--android-gib` or `--linux-gib`, and the values.
-6. **Installed version, layout and backups**: whether this project is installed, which version and which layout, and where the `--work` directory of that installation is. The user can see the version by running `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` in Terminal on the tablet; the layout follows from the systems the boot menu lists (with the `macos` layout the menu appears only when a volume key is held at power-on). With a version below 0.13.0 installed, only a fresh installation or a macOS-only reinstallation works; see [Upgrading to 0.13.0](INSTALL.en.md#upgrading-to-0130-from-012x-or-earlier). If this project was installed before, every execution needs `--android-backup <earlier --work>/backup/android`; if that directory is lost, see [Preview first](INSTALL.en.md#preview-first).
+6. **Installed version, layout and backups**: whether this project is installed, which version and which layout, and where the `--work` directory of that installation is. The user can see the version by running `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` in Terminal on the tablet; the layout follows from the systems the boot menu lists (with the `macos` layout the menu appears only when a volume key is held at power-on). `update` reads the installed system disk and says in its preview whether it can upgrade it, keeping the files on macOS; see [Upgrading with update](BUILD.en.md#upgrading-with-update). If this project was installed before, every execution needs `--android-backup <earlier --work>/backup/android`; if that directory is lost, see [Preview first](BUILD.en.md#preview-first).
 7. **Region**: the installed system defaults to Simplified Chinese, and Wi‑Fi follows China's (CN) rules. If the user is not in China or does not want the default account, write a recipe before building as the [build guide](BUILD.en.md#custom-account-and-files) describes, and add `--recipe` in step 2.
 8. **Consent to erase**: before a fresh installation or restoring Android, tell the user exactly which data will be erased and add `--erase-android` only after a clear yes; before a macOS-only reinstallation, tell the user the files on macOS will be erased and add `--execute` only after a clear yes.
 
 ## Step 1: check the computer and the tablet
 
-Get the source and check its version as in [Getting the source](INSTALL.en.md#getting-the-source). `cat VERSION` must match the latest version on the Releases page. Run every later command in the source directory.
+Get the source and check its version as in [Getting the source](BUILD.en.md#getting-the-source). `cat VERSION` must match the latest version on the Releases page. Run every later command in the source directory.
 
 Check the computer:
 
@@ -59,7 +59,7 @@ id -nG
 fastboot --version
 ```
 
-The build needs Python 3.12 or newer and `/dev/kvm` with the current user in the `kvm` group; installation needs Python 3.11 or newer and `fastboot`. The build's first step checks the remaining programs. A Linux computer needs the udev rule; see [Install computer](INSTALL.en.md#install-computer). Leave commands that need `sudo` (installing packages, joining the `kvm` group, installing the udev rule) to the user.
+The build needs Python 3.12 or newer and `/dev/kvm` with the current user in the `kvm` group; installation needs Python 3.11 or newer and `fastboot`. The build's first step checks the remaining programs. A Linux computer needs the udev rule; see [Install computer](BUILD.en.md#install-computer). Leave commands that need `sudo` (installing packages, joining the `kvm` group, installing the udev rule) to the user.
 
 The build can take a long time, and the tablet need not wait in fastboot meanwhile: these checks can be done just before step 3. Have the user charge the tablet fully, [enter fastboot](INSTALL.en.md#entering-fastboot) and connect it, then:
 
@@ -80,14 +80,14 @@ fastboot -s SERIAL getvar unlocked 2>&1
 
 ## Step 2: build the bundle
 
-Choose the options from the answers in step 0; they are explained in [Building the bundle](INSTALL.en.md#building-the-bundle). The examples use the `macos` layout; for another layout, change `--layout` and `bundle-macos` in the later commands together. If this project was installed on the tablet before, rename the old bundle first to keep it; see [Upgrade](INSTALL.en.md#upgrade). Check first:
+Choose the options from the answers in step 0; they are explained in [Building the bundle](BUILD.en.md#building-the-bundle). The examples use the `macos` layout; for another layout, change `--layout` and `bundle-macos` in the later commands together. If this project was installed on the tablet before, rename the old bundle first to keep it; see [Upgrade](BUILD.en.md#upgrading-from-a-computer). Check first:
 
 ```sh
 python3 -u tools/build bundle --prebuilt auto --layout macos \
   --inputs ~/erhai-macos/inputs --output ~/erhai-macos/build --dry-run
 ```
 
-If it reports `Preflight found N problem(s)`, handle each line with the table in [While building](INSTALL.en.md#while-building). When the check passes, build in the background:
+If it reports `Preflight found N problem(s)`, handle each line with the table in [While building](BUILD.en.md#while-building). When the check passes, build in the background:
 
 ```sh
 python3 -u tools/build bundle --prebuilt auto --layout macos \
@@ -112,7 +112,7 @@ python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-mac
 A good preview has these lines: `Proposed layout (all Android, Linux and macOS user data will be lost):` with the partition table after it, `Read-only plan. Add --erase-android to execute this destructive installation.` and `Returned to fastboot without issuing storage write commands.`. Also check:
 
 - the sizes of `userdata`, `linux_*` and `macos` in the table match the user's choice;
-- one line names the source of the stock Android boot partitions: `retain current stock triplet` (a stock tablet), `installer-device android-archive` (a tablet with only the Ubuntu project's dual boot) or `copy original host Android triplet` (`--android-backup` given). If this project was installed before, it must be the last one; see [Preview first](INSTALL.en.md#preview-first);
+- one line names the source of the stock Android boot partitions: `retain current stock triplet` (a stock tablet), `installer-device android-archive` (a tablet with only the Ubuntu project's dual boot) or `copy original host Android triplet` (`--android-backup` given). If this project was installed before, it must be the last one; see [Preview first](BUILD.en.md#preview-first);
 - `--work` is a new, unused directory.
 
 Show these to the user, and with consent to erase, execute:
@@ -122,7 +122,7 @@ python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-mac
   --layout macos --work ~/erhai-macos/install-1 --erase-android 2>&1 | tee ~/erhai-macos/install-1.log
 ```
 
-Success is `Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.`. The course of an installation is in [What happens during installation](INSTALL.en.md#what-happens-during-installation). Layouts with Linux also need Ubuntu added as the `NEXT` lines say; see [Adding Ubuntu](INSTALL.en.md#layouts-with-linux-adding-ubuntu).
+Success is `Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.`. The course of an installation is in [What happens during installation](BUILD.en.md#what-happens-during-installation). Layouts with Linux also need Ubuntu added as the `NEXT` lines say; see [Adding Ubuntu](BUILD.en.md#layouts-with-linux-adding-ubuntu).
 
 ### update
 
@@ -131,14 +131,14 @@ python3 -u tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bun
   --work ~/erhai-macos/update 2>&1 | tee ~/erhai-macos/update-preview.log
 ```
 
-The preview prints `Installed VERSION` and `Candidate VERSION` and ends with `Read-only update plan. Add --execute …`. A refusal ending in `install anew` means no upgrade is possible: go back to step 0 and choose a macOS-only reinstallation or a fresh installation (as for 0.12.x or earlier to 0.13.0). When the upgrade is possible, execute:
+The preview prints `Installed VERSION` and `Candidate VERSION` and ends with `Read-only update plan. Add --execute …`. A refusal ending in `install anew` means no upgrade is possible: go back to step 0 and choose a macOS-only reinstallation or a fresh installation. When the upgrade is possible, execute:
 
 ```sh
 python3 -u tools/install update --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos \
   --work ~/erhai-macos/update --execute 2>&1 | tee ~/erhai-macos/update.log
 ```
 
-Success is a summary line ending in `Root and Data were not written.`, such as `ESP boot components updated. boot_a, Root and Data were not written.`. Details are in [Upgrading with update](INSTALL.en.md#upgrading-with-update).
+Success is a summary line ending in `Root and Data were not written.`, such as `ESP boot components updated. boot_a, Root and Data were not written.`. Details are in [Upgrading with update](BUILD.en.md#upgrading-with-update).
 
 ### Reinstalling macOS only
 
@@ -148,7 +148,7 @@ python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-and
   --android-backup ~/erhai-macos/install-1/backup/android 2>&1 | tee ~/erhai-macos/install-2-preview.log
 ```
 
-The preview must have `Proposed layout (Android and Linux are kept; macOS user data will be lost):`, `PLAN GPT unchanged` and `PLAN copy original host Android triplet …`, and no `erase userdata` or `erase metadata`. A refusal `Keeping Android and Linux needs partition …` means the size options are wrong: handle it as in [Messages](INSTALL.en.md#while-checking-the-tablet-and-the-bundle), and do not switch to a fresh installation. With the user's consent, execute:
+The preview must have `Proposed layout (Android and Linux are kept; macOS user data will be lost):`, `PLAN GPT unchanged` and `PLAN copy original host Android triplet …`, and no `erase userdata` or `erase metadata`. A refusal `Keeping Android and Linux needs partition …` means the size options are wrong: handle it as in [Messages](BUILD.en.md#while-checking-the-tablet-and-the-bundle), and do not switch to a fresh installation. With the user's consent, execute:
 
 ```sh
 python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-android-linux-macos \
@@ -156,16 +156,16 @@ python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-and
   --android-backup ~/erhai-macos/install-1/backup/android 2>&1 | tee ~/erhai-macos/install-2.log
 ```
 
-Success is a summary line starting with `Installation written`. Details are in [Reinstalling macOS only](INSTALL.en.md#reinstalling-macos-only).
+Success is a summary line starting with `Installation written`. Details are in [Reinstalling macOS only](BUILD.en.md#reinstalling-macos-only).
 
 ### Recovery
 
 | Situation | What to do |
 | --- | --- |
-| The tablet's state is unknown | Read-only `inspect`; see [The tablet does not boot](INSTALL.en.md#the-tablet-does-not-boot) |
-| An installation stopped midway | Match the last output against the table in [Installation stopped midway](INSTALL.en.md#installation-stopped-midway); the `resume` command the installer prints can be used as is, previewed first without the execute option |
-| The system does not start after an upgrade | The boot firmware falls back to the previous version by itself; otherwise see [The tablet does not boot](INSTALL.en.md#the-tablet-does-not-boot) |
-| The user wants stock Android back | `restore-android`: preview first, add `--erase-android` after consent to erase; see [Restoring Android](INSTALL.en.md#restoring-android) |
+| The tablet's state is unknown | Read-only `inspect`; see [The tablet does not boot](BUILD.en.md#the-tablet-does-not-boot) |
+| An installation stopped midway | Match the last output against the table in [Installation stopped midway](BUILD.en.md#installation-stopped-midway); the `resume` command the installer prints can be used as is, previewed first without the execute option |
+| The system does not start after an upgrade | The boot firmware falls back to the previous version by itself; otherwise see [The tablet does not boot](BUILD.en.md#the-tablet-does-not-boot) |
+| The user wants stock Android back | `restore-android`: preview first, add `--erase-android` after consent to erase; see [Restoring Android](BUILD.en.md#restoring-android-from-a-computer) |
 
 ## Step 4: after installation
 
@@ -175,4 +175,4 @@ The installer restarts the tablet at the end. On a Linux computer, a USB network
 ip -o link | grep -i 02:50:49:41:4e:03
 ```
 
-Then have the user run `sw_vers` in Terminal on the tablet to confirm `27.3` and `26C62`, and `passwd` to change the default password. Remind the user to keep the whole `--work` directory and the bundle. The rest is in [After installation](INSTALL.en.md#after-installation).
+Then have the user run `sw_vers` in Terminal on the tablet to confirm `27.3` and `26C62`, and `passwd` to change the default password. Remind the user to keep the whole `--work` directory and the bundle. The rest is in [After installation](BUILD.en.md#after-installation).

@@ -18,6 +18,7 @@ SUPPORT = Path(__file__).resolve().parent
 REPO = SUPPORT.parents[1]
 KC_DIR = SUPPORT / 'kc'
 KEEP = REPO / 'kernel/config/desktop-kc-keep.txt'
+XHCI_ABI = REPO / 'drivers/soc/usb/host/tooling/k27/xhci-abi.py'
 # The driver build runs in a container that mounts the build directory here and records its object paths under it.
 CONTAINER_BUILD = Path('/build')
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay',
@@ -416,8 +417,10 @@ def main():
     local = lambda path: build / Path(path).relative_to(CONTAINER_BUILD)  # noqa: E731
     with tempfile.TemporaryDirectory(dir=build) as temp:
         staging = Path(temp)
+        routed = staging / 'desktop_collection.ir0.bin'
+        subprocess.run([sys.executable, XHCI_ABI, 'route-ir0', base, routed], check=True)
         normalized = staging / 'desktop_collection.normalized.bin'
-        subprocess.run([sys.executable, SUPPORT / 'normalize-bluetooth-codeless.py', base, normalized], check=True)
+        subprocess.run([sys.executable, SUPPORT / 'normalize-bluetooth-codeless.py', routed, normalized], check=True)
         # The USB profile gates these two IOResources personalities itself.
         index = MODULES.index('Sm8750Bluetooth')
         bluetooth = json.loads(specs[index].read_text())

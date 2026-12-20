@@ -27,7 +27,9 @@
 //   suspend()  sc8547a_suspend for both chips.
 // A session is SUPERVOOC or PPS (PumpWant::kind at the open). Jiffies and nanoseconds are milliseconds. All hardware
 // access goes through Hardware; nothing here locks, sleeps or allocates. Module parameters are their Linux defaults
-// except the PPS request ceiling and the PPS VBUS limits (kPpsCeilingMv, kPpsVbusOvp, kPpsVbusSoftMv).
+// except the PPS request ceiling and the PPS VBUS limits (kPpsCeilingMv, kPpsVbusOvp, kPpsVbusSoftMv), and the
+// 80 W limits (kCodeCeiling, kBatteryAbortMa, kPpsIbatMaxMa): the project 24976 overlay of the stock dtbo (OPD2413
+// C.34, OPD2415 16.0.1.302) runs the same cell, pumps and gauge as 24924/24926 at 80 W instead of 67 W.
 #pragma once
 #include <stdint.h>
 #include "ChargeEnvelope.h"
@@ -262,11 +264,13 @@ private:
     static constexpr uint64_t kWatchdogMs = 1000;      // REG09 0x13
     static constexpr uint32_t kGaugeMaxAgeMs = 1000;   // not in Linux, which reads the gauge on every tick
     static constexpr int kStepDebounce = 4, kReservoMax = 4;
-    static constexpr int kCellOvpMv = 4600, kCpOvpCeilingMv = 4800, kIbusAbortMa = 8000, kBatteryAbortMa = 13600;
+    static constexpr int kCellOvpMv = 4600, kCpOvpCeilingMv = 4800, kIbusAbortMa = 8000;
+    static constexpr int kBatteryAbortMa = 16000;      // 24976 sc8547a@6F oplus_spec,voocphy_ibat_over_current
     static constexpr int kRestartMarginMv = 110, kRestartMarginCeilMv = 700, kCellMinValidMv = 2500;
     static constexpr int kSlaveEngageMa = 1400, kSlaveDisengageMa = 1100, kLegLimitMa = 4500;
     static constexpr int kUcpArmMa = 600, kLowIbusMa = 300;
-    static constexpr unsigned kCodeCeiling = 61;       // SC8547_AUTO_CODE_CEILING: 24924, 11 V at 6.1 A for 67 W
+    static constexpr unsigned kCodeCeiling = 73;       // 24976 sc8547a@6F oplus_spec,voocphy_current_default
+    static constexpr unsigned kCode67W = 61;           // the same property of 24924: 11 V at 6.1 A
     static constexpr int kVbusLowMv = 100, kVbusHighMv = 200, kNormalVbusMinMv = 2000, kNormalVbatMinMv = 2000;
     static constexpr int kVbattBase = 3404, kVbattDiv = 10, kVbattMax = 4654;
     static constexpr unsigned kChangeCurPolls = 5, kRequestMarginMa = 400, kOverRequestSamples = 10;
@@ -307,7 +311,8 @@ private:
     static constexpr int kPpsStepMv = 40, kPpsStepOverMv = 100, kPpsBandMa = 100;
     // kPpsMinIbusMa: OPLUS_PPS_CP_DISCONNECT_CURR (V3682); under it kPpsLowPolls checks in a row end the session
     // (CURR_ABNORMAL_CNT, V3754, V3820-3828).
-    static constexpr int kPpsIbatMaxMa = 13600, kPpsMinIbusMa = 300;
+    // kPpsIbatMaxMa: 24976 oplus,pps_charge oplus,pps_ibat_over_third, the row of its 55 W PPS (kPpsMaxMa at 11 V).
+    static constexpr int kPpsIbatMaxMa = 11400, kPpsMinIbusMa = 300;
     static constexpr unsigned kPpsLowPolls = 4;
     static constexpr unsigned kPpsLegMa = 4000;        // vendor virtual_cp input_curr_max_ma per pump
     static constexpr int kPpsLegTripMa = 4500;         // the IBUS_OCP of the board
@@ -1184,9 +1189,11 @@ private:
             if (model >= r.first && model <= r.last) return r.watts;
         return 0;
     }
+    // 24976 oplus,vooc oplus,vooc_power_max_w 80 clamps a faster model's rating.
     static unsigned adapterCap(uint8_t model) {
         const unsigned watts = adapterRating(model);
-        return watts >= 67 ? kCodeCeiling : watts * 10u / 11u;
+        if (watts >= 80) return kCodeCeiling;
+        return watts >= 67 ? kCode67W : watts * 10u / 11u;
     }
     // oplus_chg_vooc temperature ranges: hysteresis only on the reverse transition, kept across a re-arm.
     int curveTemperature(int temp, int soc, bool entering) {

@@ -204,9 +204,9 @@ struct Sim {
         for (int i = 0; i < 6; i++) send(svooc(0));
     }
     // From plug-in to the primary switching under a confirmed request; the secondary shares from the next tick.
-    void deliver() {
+    void deliver(uint8_t model = 0x6c, unsigned code = 61) {
         open();
-        handshake();
+        handshake(model);
         flow(250);
         assert(out.status.delivering);
         curve();
@@ -217,7 +217,7 @@ struct Sim {
         pump[0].ibusMa = pump[1].ibusMa = 2000;
         send(svooc(IsVbusOk));
         assert(pump[0].on());
-        assert(msbFirst(send(svooc(AskCurrent))) == 61);
+        assert(msbFirst(send(svooc(AskCurrent))) == code);
         flow(600);
         assert(pump[1].on());
     }
@@ -494,13 +494,14 @@ void protections() {
         assert(sim.out.status.end == PumpStatus::Failed && sim.out.status.blocked &&
                !strcmp(sim.s.lastExit, "connector-hot") && !sim.pump[0].on() && !sim.routed);
     }
-    // L338-342, L2938-2945: pump Vbat >= 4800 mV, bus >= 8 A or battery > 13.6 A on two ticks in a row.
+    // L338-342, L2938-2945: pump Vbat >= 4800 mV, bus >= 8 A or battery > 16 A (the 80 W
+    // voocphy_ibat_over_current) on two ticks in a row.
     for (int which = 0; which < 3; which++) {
         Sim sim;
         sim.deliver();
         if (which == 0) sim.pump[0].vbatMv = 4800;
         if (which == 1) sim.pump[0].ibusMa = sim.pump[1].ibusMa = 4100;
-        if (which == 2) sim.in.gauge.ma = 13700;
+        if (which == 2) sim.in.gauge.ma = 16001;
         sim.flow(250);
         assert(sim.out.status.end == PumpStatus::Running);
         sim.flow(300);
@@ -790,8 +791,8 @@ void ppsEntry() {
     assert(b.buckOffAtOpen && b.requests.size() == 1 && b.requests[0] == std::make_pair(8400u, 1000u));
     assert(st.ppsReady && st.end == PumpStatus::Running && !st.delivering && st.needsBuckOff && st.buckReady);
     assert(b.sim.find(0, 0, 0x11, [](uint16_t v) { return v == 0x80; }) != SIZE_MAX);   // the ADC hold
-    // The model's FCC: the cell row (little_cool_high_soc20); the target the one-pump limit.
-    assert(st.ppsTargetMa == 4000 && st.ppsCellMa == 6100 && b.sim.s.adapterWatts() == 55);
+    // The model's FCC: the cell row (little_cool_high_soc20, 4050/73); the target the one-pump limit.
+    assert(st.ppsTargetMa == 4000 && st.ppsCellMa == 7300 && b.sim.s.adapterWatts() == 55);
     b.run(499);
     assert(!b.sim.pump[0].on());
     b.run(1);
@@ -1205,6 +1206,100 @@ void suspendStatus() {
     printf("  suspend status: PPS stopped cleanly (end=%u, needsBuckOff=%u, seen=%u) and reopens on wake\n",
            unsigned(after.end), unsigned(after.needsBuckOff), after.seen);
 }
+
+// 31. The 80 W limits. The request a model gets on a cell at 3.9 V, 50 %, 25 C: 80 W and faster models the 4050/73
+// row, a 67 W model its 61 as before.
+unsigned entryCode(uint8_t model, int soc = 50, int temp = 250) {
+    Sim sim;
+    sim.in.gauge.soc = soc;
+    sim.in.gauge.temp = temp;
+    sim.open();
+    sim.handshake(model);
+    sim.flow(250);
+    assert(sim.out.status.delivering);
+    sim.curve();
+    sim.buckUA = 2000;
+    sim.stepNow();
+    sim.send(svooc(AskFastchg));
+    sim.pump[0].vbusMv = 2 * sim.pump[0].vbatMv + 150;
+    sim.pump[0].ibusMa = sim.pump[1].ibusMa = 2000;
+    sim.send(svooc(IsVbusOk));
+    return msbFirst(sim.send(svooc(AskCurrent)));
+}
+struct Change { int mv; unsigned code; };
+// A charge from 3.9 V: the pump's Vbat climbs 10 mV a second and both legs carry half the request; each change of
+// the request and the Vbat it came at.
+std::vector<Change> ladder(uint8_t model, unsigned entry) {
+    Sim sim;
+    sim.deliver(model, entry);
+    std::vector<Change> trace{{3900, entry}};
+    for (int mv = 3900; mv <= 4500; mv += 10) {
+        sim.pump[0].vbatMv = mv;
+        sim.pump[0].vbusMv = 2 * mv + 150;
+        sim.flow(1000);
+        const unsigned code = msbFirst(sim.frame(svooc(AskCurrent)));
+        sim.pump[0].ibusMa = sim.pump[1].ibusMa = int(code) * 50;
+        assert(sim.out.status.delivering);
+        if (code != trace.back().code) trace.push_back({mv, code});
+    }
+    return trace;
+}
+bool operator==(const Change &a, const Change &b) { return a.mv == b.mv && a.code == b.code; }
+void eightyWatts() {
+    // 0x6c 67 W, 0x2b 66 W, 0x4b and 0x65 80 W, 0x3b and 0x69 100 W, 0x32 120 W.
+    assert(entryCode(0x6c) == 61 && entryCode(0x2b) == 60);
+    for (uint8_t model : {uint8_t(0x4b), uint8_t(0x65), uint8_t(0x3b), uint8_t(0x69), uint8_t(0x32)})
+        assert(entryCode(model) == 73);
+    // The 67 W ladder of the 24924 curve, unchanged; 80 W and 100 W hold 73 to 4050 mV, then the same ladder.
+    const std::vector<Change> before = {{3900, 61}, {4250, 50}, {4270, 40}, {4290, 39}, {4400, 35}, {4420, 30},
+                                        {4440, 29}};
+    assert(ladder(0x6c, 61) == before);
+    for (uint8_t model : {uint8_t(0x4b), uint8_t(0x3b)}) {
+        std::vector<Change> fast = ladder(model, 73);
+        assert(fast.size() == before.size() + 1 && fast[0].code == 73 && fast[1] == (Change{4070, 61}));
+        fast.erase(fast.begin());
+        fast[0].mv = 3900;
+        assert(fast == before);
+    }
+    // The row is in the little_cool_high column (16-21 C) up to 35 % and the normal_low column (21-35 C) up to 55 %:
+    // one step either side of each boundary.
+    struct Edge { int soc, temp; unsigned eighty, sixtySeven; };
+    for (const Edge &e : {Edge{30, 159, 48, 48}, Edge{30, 160, 73, 61}, Edge{50, 209, 40, 40}, Edge{50, 210, 73, 61},
+                          Edge{50, 349, 73, 61}, Edge{50, 350, 61, 61}, Edge{55, 250, 73, 61}, Edge{56, 250, 30, 30},
+                          Edge{35, 200, 73, 61}, Edge{36, 200, 40, 40}}) {
+        assert(entryCode(0x4b, e.soc, e.temp) == e.eighty);
+        assert(entryCode(0x6c, e.soc, e.temp) == e.sixtySeven);
+    }
+    {   // Warming past 35 C in delivery: the normal_high curve's 61 at once, no new handshake.
+        Sim sim;
+        sim.deliver(0x4b, 73);
+        sim.in.gauge.temp = 351;
+        sim.flow(1000);
+        assert(msbFirst(sim.frame(svooc(AskCurrent))) == 61 && sim.s.rehandshakes == 0);
+    }
+    {   // 7.3 A through both legs and 16 A into the battery for 3 s: no abort.
+        Sim sim;
+        sim.deliver(0x4b, 73);
+        sim.pump[0].ibusMa = sim.pump[1].ibusMa = 3650;
+        sim.in.gauge.ma = 16000;
+        sim.flow(3000);
+        assert(sim.out.status.delivering && sim.out.status.end == PumpStatus::Running);
+        assert(msbFirst(sim.frame(svooc(AskCurrent))) == 73);
+    }
+    {   // PPS (24976 pps_ibat_over_third, 55 W row): over 11.4 A into the battery for 8 s ends the session.
+        for (int ma : {11400, 11401}) {
+            Bench b;
+            b.open(5000);
+            b.run(5000);
+            b.sim.in.gauge.ma = ma;
+            b.run(10000);
+            const bool ended = b.sim.out.status.end != PumpStatus::Running;
+            assert(ended == (ma > 11400));
+            if (ended) assert(!strcmp(b.sim.s.lastExit, "battery-overcurrent"));
+        }
+    }
+    printf("  80 W: 80/100 W models 73 to 4050 mV, then the 67 W ladder; 67 W unchanged\n");
+}
 }  // namespace
 
 int main() {
@@ -1238,5 +1333,6 @@ int main() {
     irqDefers();
     declinedAsk();
     suspendStatus();
-    puts("pump session: 30 scenarios ok");
+    eightyWatts();
+    puts("pump session: 31 scenarios ok");
 }

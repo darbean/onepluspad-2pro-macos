@@ -15,7 +15,7 @@ The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive styl
 
 > **Preview release**: some features are still in development. Installing erases all data on the tablet; back it up first and read the [disclaimer](#disclaimer) at the end.
 
-Currently supports 256 GB and 512 GB OnePlus Pad 2 Pro (OPD2413) models with 12 GB or 16 GB of RAM.
+Currently supports 256 GB and 512 GB OnePlus Pad 2 Pro (OPD2413) models with 12 GB or 16 GB of RAM. The OPPO Pad 4 Pro (OPD2409) and OnePlus Pad 3 (OPD2415) are also supported as community ports, not verified by the maintainer on a device; the installer recognises the model by itself. See the [installation guide](docs/INSTALL.en.md#tablet).
 
 ## Highlights
 
@@ -47,11 +47,11 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Brightness and rotation | Brightness control, native auto-brightness and auto-rotation in all four orientations, with touch following; Lock Rotation in the status menu |
 | ✅ | Touchscreen | Native multi-touch: direct finger operation, scrolling with momentum, pinch zoom and multi-finger gestures; shows the on-screen keyboard automatically when the keyboard cover is detached with no external keyboard connected, hides it when reattached, and works on the lock screen and at the login window |
 | ✅ | Stylus | Writing with pressure and tilt; charges the stylus while it is attached to the tablet |
-| ✅ | Keyboard cover | Keyboard with Mac key positions (Command on both sides of the space bar, Option outside it, the magnifier key as fn), media keys, Caps Lock indicator and trackpad |
+| ✅ | Keyboard cover | Command on both sides of the space bar, Option outside it ([Left Alt+C to copy, Left Alt+V to paste](docs/FAQ.en.md#how-do-i-copy-and-paste-on-the-official-keyboard-cover)), the magnifier key as fn, media keys, Caps Lock indicator and trackpad |
 | ✅ | Trackpad | The keyboard cover's trackpad works as a native trackpad: tap, drag, secondary click, scrolling with momentum, zoom; three or four fingers switch desktops and open Mission Control; adjustable in the Trackpad pane of System Settings |
 | ✅ | Wi‑Fi | Connects to 5 GHz open, WPA2, WPA3 and enterprise (802.1X) networks from the system Wi‑Fi menu |
 | ✅ | Audio | Playback on six speakers; recording on the two built-in microphones, 48 kHz stereo |
-| ✅ | Battery and charging | Battery level, with low-battery warnings and automatic sleep before the battery runs out; the stock 67 W SUPERVOOC charger and USB PD chargers with PPS charge directly through the two charge pumps, other USB PD and QC chargers at 9 V; charging stops when full, with the charge voltage and current following the cell temperature. A computer's USB port supplies too little power, so the battery still drains |
+| ✅ | Battery and charging | Battery level, with low-battery warnings and automatic sleep before the battery runs out; SUPERVOOC chargers (up to 80 W) and USB PD chargers with PPS charge directly through the two charge pumps, other USB PD and QC chargers at 9 V; charging stops when full, with the charge voltage and current following the cell temperature. A computer's USB port supplies too little power, so the battery still drains |
 | ✅ | Low Power Mode | When turned on in System Settings, both CPU clusters run at up to about 2.4 GHz (the prime cluster about 2.25 GHz) and the GPU at up to 342 MHz |
 | 🟡 | Sleep and wake | Deep sleep, with the chip's core power domain off; the display and its link are powered off in sleep; Wi‑Fi reconnects after wake; closing the cover turns the screen off. Only the power key wakes the tablet from sleep; wakes scheduled by the system do not fire yet |
 | ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
@@ -83,52 +83,49 @@ If you work with an AI coding assistant, paste the prompt below (full Chinese co
 
 **Requirements**
 
-- A OnePlus Pad 2 Pro (OPD2413), 256 GB or 512 GB (12 GB or 16 GB of RAM), with an unlocked bootloader
-- An x86_64 Linux host (with KVM, Python 3.12 or later) and 35 GiB of free working space; the first build downloads about 13 GiB of system files from Apple. With the Release's prebuilt archives, no Docker, Xcode or Apple Account is needed; full requirements in [Preparation](docs/INSTALL.en.md#preparation)
-- A USB-C data cable
-- The source of this repository's [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) (`git clone --branch <release tag>`); the `dev` branch is work in progress, not for installing
+- A OnePlus Pad 2 Pro (OPD2413), 256 GB or 512 GB (12 GB or 16 GB of RAM), with an unlocked bootloader; the OPPO Pad 4 Pro (OPD2409) and OnePlus Pad 3 (OPD2415) are community ports, recognised by the installer automatically
+- A computer with Google's [Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`fastboot`), running Windows, macOS or Linux, with no Linux host required; a USB-C data cable
+- Wi‑Fi with internet access: the tablet downloads about 13 GiB of system files from Apple
+- A charger; installation does not start below 30% battery without one. Full requirements in [Preparation](docs/INSTALL.en.md#preparation)
+- The asset `installer.img` of this repository's [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest)
 
-> Installing **erases all data on the tablet** (Android, Linux and macOS). Back it up first. Upgrading to 0.13.0 from 0.12.x or earlier needs [reinstalling macOS only](docs/INSTALL.en.md#reinstalling-macos-only) or a fresh installation; see [Upgrading to 0.13.0](docs/INSTALL.en.md#upgrading-to-0130-from-012x-or-earlier).
+> Installing **erases all data on the tablet** (Android, Linux and macOS). Back it up first. [Updating on the tablet](docs/INSTALL.en.md#upgrade) keeps the files and settings on macOS.
 
-Put the tablet in fastboot mode and connect it to the host with the cable. `DEVICE_SERIAL` is the serial number shown by `fastboot devices`.
+Put the tablet in fastboot mode and connect it to the computer with the cable. `DEVICE_SERIAL` is the serial number shown by `fastboot devices`.
 
-1. **Build the bundle**: `--layout` accepts `macos` (macOS only), `android-macos`, `linux-macos` or `android-linux-macos`; the 256 GB model needs `--disk-gib 256`.
-
-   ```sh
-   tools/build bundle --prebuilt auto --inputs /path/to/inputs --output /path/to/build --layout macos
-   ```
-
-2. **Install**: without `--erase-android` the installer only previews its actions and writes nothing; once they look right, add the flag to execute. Before writing, the installer backs up the partition table and boot partitions to the host.
+1. **Start the installer**: the installation environment runs in memory only; this step writes nothing to the tablet.
 
    ```sh
-   python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-macos \
-     --layout macos --work /path/to/private-install --erase-android
+   fastboot -s DEVICE_SERIAL boot installer.img
    ```
 
-3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on `macos` only, hold a Volume key at power-on to open the menu). See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password, and change it after first login.
+2. **Install on the tablet**: on the touch interface, choose a layout (macOS only, Android + macOS, Ubuntu + macOS or Android + Ubuntu + macOS) and a language and region, join Wi‑Fi, and hold for 2 seconds on the confirmation screen. The tablet downloads, assembles and writes by itself; layouts with Ubuntu only reserve its partitions, and Ubuntu is installed later with the [OnePlus Pad 2 Pro Ubuntu project](https://github.com/yzddmr6/onepluspad-2pro-mainline). Before writing, the installer backs up the partition table and boot partitions to the ESP.
 
-Multi-boot installation, upgrades and restoring Android are covered in [Install, upgrade and recovery](docs/INSTALL.en.md).
+3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on macOS only, hold a Volume key at power-on to open the menu). See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password, and change it after first login. "Install and update" in the boot menu updates, reinstalls macOS and restores Android.
+
+Multi-boot, upgrades and restoring Android are covered in [Install, upgrade and recovery](docs/INSTALL.en.md); building and installing from a computer in [Building](docs/BUILD.en.md).
 
 ## FAQ
 
-- [Which devices are supported](docs/FAQ.en.md#which-devices-are-supported) (OPD2413 256 GB / 512 GB with 12 GB or 16 GB RAM; supports custom Android / Linux partition sizes)
-- [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; host backups restore stock Android via `tools/install restore-android`)
-- [Why do I have to build it myself instead of downloading it](docs/FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it) (contains Apple files and GPL/APSL-linked code, so the install bundle cannot be distributed; the Release provides prebuilt archives without Apple files)
+- [Which devices are supported](docs/FAQ.en.md#which-devices-are-supported) (OPD2413 256 GB / 512 GB with 12 GB or 16 GB RAM, OPD2409 and OPD2415 as community ports; supports custom Android / Linux partition sizes)
+- [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; "Restore Android" in "Install and update" goes back to stock Android)
+- [Why is there no system image to download](docs/FAQ.en.md#why-is-there-no-system-image-to-download) (the tablet downloads Apple's files itself during installation and assembles them on the device; the result contains Apple files and GPL/APSL-linked code and cannot be distributed; the Release provides the installation environment and prebuilt archives without Apple files)
 - [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (App Store and core iCloud services work; Advanced Data Protection requiring Apple's security chip is unsupported)
-- [How to upgrade](docs/INSTALL.en.md#upgrade) (build a new bundle and run `tools/install update` while keeping user files and settings; `boot_a` is losslessly re-hooked automatically when Stage 0 or board UEFI changes; a new macOS version needs reinstalling macOS only)
-- [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact for fastboot, with automatic fallback and resume support)
+- [How to upgrade](docs/INSTALL.en.md#upgrade) (choose "Update" in "Install and update", keeping user files and settings; from 0.13.x or to a new macOS version, use `tools/install update` on a computer)
+- [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact, so fastboot can always start the installer again, with automatic fallback and resume support)
 
 More answers are in the [FAQ](docs/FAQ.en.md). To report a problem, open an [issue](../../issues); to contribute, read [CONTRIBUTING](CONTRIBUTING.en.md); for security issues, see [SECURITY](SECURITY.en.md).
 
 ## How it works
 
 ```text
-Computer (x86_64 Linux)
-│  Inputs: members of Apple's macOS 27.3 (26C62) restore image from Apple's servers;
-│          plus the Release's prebuilt archives in prebuilt mode, or SDKs, KDK and this repository's source
-│
-├─▶ tools/build    assembles the bundle locally (for your own use; not distributable)
-└─▶ tools/install  writes it to the tablet over USB
+Computer (any system, Google platform-tools)
+└─▶ fastboot boot installer.img (run once)
+                       │
+                       ▼
+Installation environment (installer.img, running in the tablet's memory)
+│  Inputs: members of Apple's macOS 27.3 (26C62) restore image from Apple's servers; the Release's prebuilt archives
+└─▶ assembles the system disk in place on the macos partition, writes the ESP, then boot_a last; layouts with Linux only get the Linux partitions
                        │
                        ▼
 OnePlus Pad 2 Pro

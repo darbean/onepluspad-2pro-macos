@@ -10,7 +10,8 @@ import tomllib
 import uuid
 
 LOGIN = 'Library/Preferences/com.apple.loginwindow.plist'
-DISABLED = 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+DISABLED_DIR = 'private/var/db/com.apple.xpc.launchd'
+DISABLED = DISABLED_DIR + '/disabled.plist'
 USERS = 'private/var/db/dslocal/nodes/Default/users'
 STAFF = 'private/var/db/dslocal/nodes/Default/groups/staff.plist'
 ADMIN = 'private/var/db/dslocal/nodes/Default/groups/admin.plist'
@@ -26,8 +27,14 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# System-domain jobs with no hardware or network behind them on this tablet (the image applies the same list at every boot).
-DESKTOP_DISABLED = tuple(Path(__file__).with_name('disabled-jobs').read_text().split())
+# Jobs that do harm when they run on this tablet (the image applies the same list at every boot): system-domain labels,
+# and labels after gui/ for each account's session.
+JOBS = [line.split('#', 1)[0].strip() for line in Path(__file__).with_name('disabled-jobs').read_text().splitlines()]
+DESKTOP_DISABLED = tuple(job for job in JOBS if job and not job.startswith('gui/'))
+USER_DISABLED = tuple(job.removeprefix('gui/') for job in JOBS if job.startswith('gui/'))
+# Mac Blue: a still picture (no light, dark or solar variants), so the image extension shows it without animating.
+WALLPAPER = 'file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic'
+WALLPAPER_INDEX = 'Library/Application Support/com.apple.wallpaper/Store/Index.plist'
 
 
 # With Setup Assistant skipped, the recipe's language goes where the assistant writes it: AppleLanguages and
@@ -42,6 +49,8 @@ INPUT_MODES = {'zh-Hans': ('com.apple.inputmethod.SCIM', 'com.apple.inputmethod.
 # The time zone Setup Assistant would set from the location, by the locale's region (recipe key time_zone overrides):
 # unlocking Date & Time in System Settings needs Apple's credential manager, which this hardware lacks.
 TIME_ZONES = {'CN': 'Asia/Shanghai'}
+# Recipe options for the account's Accessibility > Display switches, by their com.apple.universalaccess keys.
+DISPLAY_OPTIONS = {'reduce_transparency': 'reduceTransparency', 'reduce_motion': 'reduceMotion'}
 SYMLINK = 0o120755
 ABC = {'InputSourceKind': 'Keyboard Layout', 'KeyboardLayout ID': 252, 'KeyboardLayout Name': 'ABC'}
 
@@ -78,13 +87,23 @@ def input_sources(language):
             'AppleCurrentKeyboardLayoutInputSourceID': 'com.apple.keylayout.ABC'}
 
 
-def launchd_overrides(previous):
+def launchd_overrides(previous, jobs=DESKTOP_DISABLED):
     original = plistlib.loads(previous) if previous is not None else {}
     disabled = original.copy()
-    disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
+    disabled.update(dict.fromkeys(jobs, True))
     if disabled == original:
         return previous
     return plistlib.dumps(disabled, fmt=plistlib.FMT_BINARY)
+
+
+def wallpaper_index(now):
+    """WallpaperAgent's store with the still picture on every display and space; the screen saver stays macOS's."""
+    image = {'type': 'imageFile', 'url': {'relative': WALLPAPER}}
+    choice = {'Configuration': plistlib.dumps(image, fmt=plistlib.FMT_BINARY), 'Files': [{'relative': WALLPAPER}],
+              'Provider': 'com.apple.wallpaper.choice.image'}
+    desktop = {'Content': {'Choices': [choice], 'Shuffle': '$null'}, 'LastSet': now, 'LastUse': now}
+    index = {'AllSpacesAndDisplays': {'Desktop': desktop, 'Type': 'individual'}, 'Displays': {}, 'Spaces': {}}
+    return plistlib.dumps(index, fmt=plistlib.FMT_BINARY)
 
 
 def files(settings, originals):
@@ -98,6 +117,9 @@ def files(settings, originals):
     disabled = launchd_overrides(previous)
     if disabled != previous:
         yield DISABLED, disabled, 0o644, 0, 0
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
+    # Accounts made later start from the Data volume's user template (/System/Library/User Template links to it).
+    yield f'{TEMPLATE}/Non_localized/{WALLPAPER_INDEX}', wallpaper_index(now), 0o644, 0, 0
     if skips_setup(settings):
         yield 'private/var/db/.AppleSetupDone', b'', 0o644, 0, 0
         languages, locale, templates = localization(settings)
@@ -117,7 +139,7 @@ def files(settings, originals):
         'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
     name = settings.get('user')
     if not name:
-        if settings.get('auto_login') or settings.get('accessibility_keyboard'):
+        if any(settings.get(key) for key in ('auto_login', 'accessibility_keyboard', *DISPLAY_OPTIONS)):
             raise ValueError('desktop options require a user')
         return
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,30}', name):
@@ -142,6 +164,9 @@ def files(settings, originals):
                   authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'],
                   ShadowHashData=[shadow])
     yield updated(f'{USERS}/{name}.plist', record, 0o600)
+    # The account's own overrides, as `launchctl disable gui/501/...` records them.
+    yield f'{DISABLED_DIR}/disabled.{uid}.plist', launchd_overrides(None, USER_DISABLED), 0o644, 0, 0
+    yield f'{home}/{WALLPAPER_INDEX}', wallpaper_index(now), 0o600, uid, 20
     # The only account is an administrator, as the first account Setup Assistant creates on a Mac.
     for group in (STAFF, ADMIN):
         if group in originals:
@@ -165,19 +190,20 @@ def files(settings, originals):
     login = {}
     if settings.get('auto_login'):
         login['autoLoginUser'] = name
-        built = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
-        yield 'private/var/db/erhai-build-utc', built.strftime('%m%d%H%M%Y.%S\n').encode(), 0o644, 0, 0
+        yield 'private/var/db/erhai-build-utc', now.strftime('%m%d%H%M%Y.%S\n').encode(), 0o644, 0, 0
         key = bytes.fromhex('7d895223d2bcddeaa3b91f')
         padded = password + b'\0'
         padded += bytes(-len(padded) % 12)
         encoded = bytes(b ^ key[i % len(key)] for i, b in enumerate(padded))
         yield 'private/etc/kcpassword', encoded, 0o600, 0, 0
+    access = {key: True for option, key in DISPLAY_OPTIONS.items() if settings.get(option)}
     if settings.get('accessibility_keyboard'):
         # AssistiveControlType 2 is the keyboard, as the System Settings switch writes it; the login window reads the
         # same keys from loginwindow's accessibilitySettings.
         keyboard = {'virtualKeyboardOnOff': True, 'AssistiveControlType': 2}
         login['accessibilitySettings'] = keyboard
-        yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist',
-                      {**keyboard, 'virtualKeyboardEnabledByAccessibility': True}, uid=uid, gid=20)
+        access.update(keyboard, virtualKeyboardEnabledByAccessibility=True)
+    if access:
+        yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist', access, uid=uid, gid=20)
     if login:
         yield updated(LOGIN, login)

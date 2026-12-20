@@ -75,6 +75,7 @@ def version():
         PROJECT / 'tools/project_identity.py',
         PROJECT / 'tools/build-support/utilities.py',
         PROJECT / 'boot/stage0/handoff.h',
+        PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
         *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'video-service')),

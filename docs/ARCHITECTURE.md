@@ -3,15 +3,16 @@
 
 [English](ARCHITECTURE.en.md)
 
-本页讲原理：平板怎样从原厂引导程序走到 macOS 桌面，电脑上的构建和安装为什么这样做，以及代码放在哪里。操作步骤见[安装、升级与恢复](INSTALL.md)和[构建](BUILD.md)。
+本页讲原理：平板怎样从原厂引导程序走到 macOS 桌面，平板上的安装和电脑上的构建为什么这样做，以及代码放在哪里。操作步骤见[安装、升级与恢复](INSTALL.md)和[构建](BUILD.md)。
 
 ```text
-电脑（x86_64 Linux）
-│  输入：Apple 服务器上 macOS 27.3（26C62）恢复镜像的成员；
-│        预构建模式下加 Release 的预构建包，源码构建时加 SDK、KDK 和本仓源码
-│
-├─▶ tools/build    在本地组装安装包（只供自用，不可分发）
-└─▶ tools/install  经 USB 写入平板
+电脑（任意系统，Google platform-tools）
+└─▶ fastboot boot installer.img（只运行一次）
+                       │
+                       ▼
+安装环境（installer.img，在平板的内存里运行）
+│  输入：Apple 服务器上 macOS 27.3（26C62）恢复镜像的成员；Release 的预构建包
+└─▶ 在 macos 分区上就地组装系统盘，写 ESP，最后写 boot_a；含 Linux 的布局只建 Linux 分区
                        │
                        ▼
 一加平板 2 Pro
@@ -36,7 +37,7 @@ Mac 上，iBoot 负责把内核、设备树、内存信息和信任缓存交给 
 
 - 含 Android 的布局：安装器用 `tools/boot-hook.py --android` 把 Stage 0 和板级 UEFI 挂在原厂 Android v4 内核上，原厂内核原样保留在后面。设备树里的启动模式是充电或 recovery 时，Stage 0 直接跳回原厂内核；
 - 不含 Android 的布局：`tools/boot-hook.py --no-android` 生成只有 Stage 0 和板级 UEFI 的镜像；
-- 其他情况下，Stage 0 读 PMIC SDAM2 里跨复位保留的一次性启动请求和启动守卫计数，读音量键，把结果写进一块保留内存交给 UEFI，然后启动板级 UEFI。选了 Android 的请求由 Stage 0 跳回原厂内核。
+- 其他情况下，Stage 0 读 PMIC SDAM2 里跨复位保留的一次性启动请求，读音量键，把结果写进一块保留内存交给 UEFI，然后启动板级 UEFI。选了 Android 的请求由 Stage 0 跳回原厂内核。
 
 镜像按 `boot_a` 的大小封上 AVB 尾部。这台平板的 ABL 在 `boot_a` 没有 AVB 尾部时拒绝 `fastboot boot`，所以 `boot_a` 不能擦空。Stage 0 的板级地址都由 `tools/boot-hook.py` 从 `boards/erhai/board.toml` 填进它的参数块，代码里不写死。
 
@@ -47,7 +48,7 @@ Mac 上，iBoot 负责把内核、设备树、内存信息和信任缓存交给 
 UniXNU 是触控和按键都能用的中英双语启动菜单，读 `EFI/UniXNU/unixnu.toml` 里的系统、默认项和倒计时：
 
 - macOS：交给 DarwinLoader，载荷是 `EFI/DARWIN/BOOT.BIN`；
-- Ubuntu：用 `Ext4Dxe.efi` 从 `linux_rootfs` 读 `/boot/erhai/` 里的内核、initrd、设备树和命令行，把 ABL 实时设备树里的校准数据和内存信息移植过去，按 EFI stub 启动；
+- Ubuntu：用 `Ext4Dxe.efi` 从 `linux_rootfs` 读 `/boot/erhai/` 里的内核、initrd、设备树和命令行，把 ABL 实时设备树里的校准数据和内存信息移植过去，按 EFI stub 启动；这四个文件读不全时，菜单不列出 Ubuntu，自动启动也不选它；
 - Android：写一次性请求后复位，由 Stage 0 进原厂内核。
 
 系统里的 `boot-switch next` 也是写这个一次性请求，所以日常切换不写 `boot_a`。
@@ -72,26 +73,28 @@ Apple 设备树的主体在构建时由 `boot/adt/` 从板级参数生成，随 
 安装包里的系统用 `--reset-after 0` 构建，打开启动守卫：
 
 - 开机时内核让 Gunyah 看门狗一直上膛，180 秒内没有启动 WindowServer 就复位，回到 Stage 0；
-- 桌面就绪后，`org.erhai.boot-healthy` 运行 `boot-switch clear-attempts`，清零 PMIC SDAM2 里的尝试计数；
-- UniXNU 和 DarwinLoader 按计数回退：`BOOT.BIN` 连续两次没有清零就改用 `BOOT.PREV.BIN`（上一个版本），仍然失败就暂停自动启动，停在菜单。
+- 桌面就绪后，`org.erhai.boot-healthy` 运行 `boot-switch clear-attempts`，清零尝试计数；
+- UniXNU 和 DarwinLoader 按计数回退：`BOOT.BIN` 连续两次没有清零就改用 `BOOT.PREV.BIN`（上一个版本），仍然失败就暂停 macOS 的自动启动，菜单改选“安装与更新”，见[安装环境](#安装环境)。
 
-安装器的试启动也用这套计数：新的启动镜像只有在计数被清零（默认系统确实到了桌面）后才写进 `boot_a`。
+尝试计数存在 `macos_nvram` 分区开头的两个 4 KiB 槽里，每个槽一条带序号和 CRC32 的记录，两个槽轮流写，写盘用强制写入（FUA）；读的时候取有效且序号较新的一条，两条都无效就当作全零。所以断电最多丢掉最后一次更新。板级 UEFI、macOS 的驱动和 Ubuntu 的 `boot-switch` 都按 GPT 类型和名字认出这个分区，只写这一个分区。PMIC SDAM2 只放丢了也没有害处的东西：一次性启动请求丢了只是按默认项开机，其余是诊断字节。
+
+电脑路线的试启动也用这套计数：新的启动镜像只有在计数被清零（默认系统确实到了桌面）后才写进 `boot_a`。
 
 ## 开机时生成内存表
 
 12 GB 和 16 GB 机型的内存大小和保留区域不同，这些信息都在 ABL 交给内核的实时设备树里。板级 UEFI 的早期阶段和 DarwinLoader 每次开机用同一套规则（`boot/darwin/ErhaiMemoryFdt.c`）解析这棵设备树，生成 UEFI 的内存映射和 Apple 设备树 `/chosen` 里的内存属性。所以同一个安装包适用于两种内存，构建时不需要连接平板。
 
-电脑上的 `tools/erhai-memory.py` 实现同一套规则。安装器写盘之前，从 RAM 安装环境下载平板的 `/sys/firmware/fdt`，按这套规则算一遍，算不出来就拒绝安装，什么都不写。
+`tools/erhai-memory.py` 实现同一套规则。安装器写盘之前，按这套规则对平板的 `/sys/firmware/fdt` 算一遍（电脑路线先从安装环境下载它），算不出来就拒绝安装，什么都不写。
 
 ## 内核集合
 
 macOS 的内核和内核扩展装在一个内核集合（kernel collection）里。这里的内核集合以 Apple 26C62 的 `kernelcache.release.mac17j` 为底本：
 
-- 保留 APFS、AMFI、sandbox、IOHIDFamily、IOUSBHostFamily 等闭源的 Apple 内核扩展，原样留在原来的位置，清单在 `kernel/config/desktop-kc-keep.txt`；
+- 保留 APFS、AMFI、sandbox、IOHIDFamily、IOUSBHostFamily 等闭源的 Apple 内核扩展，留在原来的位置，清单在 `kernel/config/desktop-kc-keep.txt`；代码只改一处：`AppleUSBXHCI` 让传输完成事件走 1、2 号中断器，SM8750 只把 0 号中断器接到中断控制器，构建时把这些中断器号改成 0（`drivers/soc/usb/host/tooling/k27/xhci-abi.py route-ir0`）；
 - Apple 的内核换成自编的 XNU，底本里的其余部分丢掉；
 - 本项目的驱动由 `tools/build-support/kc/` 的链接器在主机上链接进去，模块清单在 `tools/build-support/collection.py` 的 `MODULES`。
 
-链接必须在用户自己的电脑上做：结果里既有 Apple 的文件，又有 GPL-2.0-only 的驱动和 APSL-2.0 的 XNU 链接在一起，不能分发，见[常见问题](FAQ.md#为什么要自己构建不提供下载)。预构建包只带未链接的目标文件。
+链接必须在用户自己的设备上做（平板上的安装器，或电脑路线的电脑）：结果里既有 Apple 的文件，又有 GPL-2.0-only 的驱动和 APSL-2.0 的 XNU 链接在一起，不能分发，见[常见问题](FAQ.md#为什么不提供系统镜像下载)。预构建包只带未链接的目标文件。
 
 ## 系统盘
 
@@ -102,7 +105,7 @@ macOS 要一块像 Mac 内置磁盘那样的系统盘。`image/system_disk.py` �
 - OS 和 App 两个 cryptex 放进 Preboot 卷的 `Cryptexes/`，System 卷里的 `/System/Cryptexes` 链接指向那里；
 - 内核把构建时记下的 System 卷作为根卷挂载。
 
-电脑不能直接写 APFS，卷内的文件由构建在一个一次性的 Linux 辅助虚拟机（QEMU/KVM）里写；容器的布局、扩容和加卷由 `image/system_disk.py` 直接改映像文件。
+电脑不能直接写 APFS，卷内的文件由构建在一个一次性的 Linux 辅助虚拟机（QEMU/KVM）里写；容器的布局、扩容和加卷由 `image/system_disk.py` 直接改映像文件。平板上的安装环境本身就是 Linux，加载同一个 APFS 模块，在 `macos` 分区上就地组装，见[就地组装系统盘](#就地组装系统盘)。
 
 系统盘不是原样写进 `macos` 分区，而是写成一个“存储”：
 
@@ -115,8 +118,8 @@ macOS 要一块像 Mac 内置磁盘那样的系统盘。`image/system_disk.py` �
 
 | 分区 | 类型 | 内容 |
 | --- | --- | --- |
-| `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`、本机身份、传感器校准包，`EFI/UniXNU/` 下的启动菜单和配置 |
-| `macos_nvram` | 本项目自定的固定类型 GUID，8 MiB | 预留给 NVRAM，安装时清零 |
+| `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`、本机身份、传感器校准包，`EFI/UniXNU/` 下的启动菜单和配置；平板安装时还有 `EFI/DARWIN/scan/`（信任缓存扫描结果）和 `EFI/erhai-installer/`（安装环境、备份、续跑状态和日志） |
+| `macos_nvram` | 本项目自定的固定类型 GUID，8 MiB | 开头 8 KiB 是启动守卫计数，其余预留给 NVRAM；安装时清零 |
 | `macos` | Apple APFS 类型，至少 64 GiB | 系统盘的存储 |
 
 写盘的安全边界见[参与贡献：来源、数据与存储](../CONTRIBUTING.md#来源数据与存储)。
@@ -138,36 +141,80 @@ macOS 的 AMFI 按信任缓存认定哪些程序属于系统。Mac 上，信任�
 
 ## 预构建包
 
-构建里能分发的部分和不能分发的部分在这里分开：凡是只用本项目源码和公开工具链就能做出来的（启动固件、XNU 内核、驱动的未链接目标文件、用户态组件、APFS 工具），在 Release 里作为预构建包提供；凡是要用到 Apple 文件或要把 Apple 的内核扩展和 GPL 代码链接起来的（内核集合、系统盘、信任缓存、`BOOT.BIN`、安装包），始终在用户电脑上做。
+构建里能分发的部分和不能分发的部分在这里分开：凡是只用本项目源码和公开工具链就能做出来的（启动固件、XNU 内核、驱动的未链接目标文件、用户态组件、APFS 工具），在 Release 里作为预构建包提供；凡是要用到 Apple 文件或要把 Apple 的内核扩展和 GPL 代码链接起来的（内核集合、系统盘、信任缓存、`BOOT.BIN`、安装包），始终在用户自己的平板或电脑上做。安装环境 `installer.img` 也是预构建的，它内嵌本版其余预构建包的 SHA-256 清单。
 
-预构建包里每个组件都带一个版本标识，是从对应的源码算出来的。使用前，构建从本地源码重新算一遍，必须逐项一致；所以预构建包等于同一份源码在本地编出来的结果，版本、源码对不上就拒绝。文件清单、校验方式和信任前提见[构建：预构建包](BUILD.md#预构建包)。
+预构建包里每个组件都带一个版本标识，是从对应的源码算出来的。电脑路线使用前，构建从本地源码重新算一遍，必须逐项一致；所以预构建包等于同一份源码在本地编出来的结果，版本、源码对不上就拒绝。平板上的安装器按内嵌的清单核对。文件清单、校验方式和信任前提见[构建：预构建包](BUILD.md#预构建包)。
+
+## 构建与安装
+
+构建和安装是同一份流程代码，有两种后端：
+
+| | 平板后端（用户路线） | 主机后端（电脑路线，给开发者） |
+| --- | --- | --- |
+| 在哪里跑 | 平板上的安装环境，`tools/installer/erhai-setup` 驱动触控界面 | 电脑上的 `tools/build` 和 `tools/install` |
+| 执行命令 | 本机直接执行（`transport.LocalSerial`） | 经 USB ACM 串口发给安装环境（`transport.Serial`） |
+| 写分区 | 本机写块设备，复用同一个 sparse 写入器（`LocalFastboot`） | `fastboot flash` |
+| 写 APFS 卷 | 本机加载 `apfs.ko`、挂 loop 设备（`apfs_vm.Local`） | 一次性的辅助虚拟机（`apfs_vm.Tools`） |
+| 系统盘 | 在 `macos` 分区上就地组装 | 组装成映像文件，打成 sparse 安装包 |
+
+两种后端走 `tools/installer/main.py` 的同一套检查、分区计划和写盘步骤，组装走 `tools/build` 和 `image/` 的同一套步骤（平板入口是 `tools/build-support/tablet.py`）。平板只装 Release 的预构建包，不做源码构建；自定账户和分区大小、换 macOS 版本并保留数据、源码构建只在主机后端提供。
+
+### 就地组装系统盘
+
+平板上没有放得下整块系统盘映像的地方，所以直接在 `macos` 分区上组装。分区里是系统盘的“存储”（头块、位图、各页，见[系统盘](#系统盘)），安装器把头块和位图之后的页区映射成 loop 设备，在上面跑和主机相同的组装步骤：
+
+1. 先把头块写成零，中途停下的存储不会被驱动打开；
+2. **工作区** [0, W)（W = 40 GiB，26C62 加默认账户的数据止于约 22.2 GiB）先清零：先用 `fallocate` 打洞（内核保证读回为零），设备不支持时用 `BLKZEROOUT` 写零；主容器只扩到 W 以内；
+3. **临时下载区**放在分区尾部 [W, 末尾) 的一个临时 ext4 上（至少 24 GiB）。Apple 的 OS 映像下载后直接解密写到主容器在系统盘上的位置，不落中间文件；
+4. 组装完删掉下载区，把容器扩到整个分区并补写分区表尾，记下这一步写过的页；
+5. `apfsck` 检查两个容器；
+6. **位图**等于 [0, W) 加上第 4 步记下的页，先写位图，最后写头块。
+
+没置位的页读出来是零，和主机路线里映像文件的空洞一样，所以驱动读到的系统盘和主机组装的一致。安装器把信任缓存扫描结果存到 ESP 的 `EFI/DARWIN/scan/`，以后的平板更新不再读系统盘，只下载内核集合的那一个 Apple 文件和预构建包，重新生成 `BOOT.BIN`。
+
+### 安装环境
+
+`installer.img` 是 Release 的单独附件，不含 Apple 文件，一段放进 96 MiB 的 `boot_a`（`fastboot boot` 也按 `boot_a` 的大小封装）。由 `tools/installer-build` 生成：
+
+- 内核、设备树和固件取自锁定的一加 Ubuntu 发布版 setup 镜像，显示、触控和 Wi‑Fi 驱动编在内核里；`socinfo` 和 `apfs.ko` 按同一提交的内核源码编译；
+- 用户态是锁定的 Ubuntu arm64 包：BusyBox、分区和文件系统工具（含 mtools）、GNU tar、wpa_supplicant、CA 证书、Python 3.12 和 cryptography、liblzfse；
+- 触控界面 `erhai-installer-ui`（LVGL，自带屏幕键盘，配色和字体与启动菜单相同）、静态链接的 `mkapfs`、`apfsck`、`macho-inventory`；
+- 安装器要用的本仓源码，放在 `/opt/erhai/src`，路径和仓库相同；本版预构建包的 SHA-256 清单（`/opt/erhai/prebuilt.sha256`）。
+
+后端 `erhai-setup` 和界面之间一行一个 JSON：界面里有全部中英文字，后端只发编号和数字。`erhai-net` 连 Wi‑Fi，国家码取所选地区。
+
+ESP 上放一份同样的安装环境（`EFI/erhai-installer/` 下的 `Image`、`initramfs.img`、`erhai.dtb`、`cmdline`，由 `erhai-self-image` 下载 `installer.img` 并逐段核对它就是正在运行的这一个后写出），启动菜单有一项“安装与更新”启动它。启动守卫暂停 macOS 时，菜单默认改选这一项，空闲后自动启动；这一项本身不计数、不暂停。
 
 ## 安装器的安全设计
 
-安装器假定任何一步都可能中断，所以每一步之后平板都停在一个能回来的状态。
+安装器假定任何一步都可能中断，所以每一步之后平板都停在一个能回来的状态。下面先讲平板上的安装器，最后是电脑路线不同的地方。
 
-**RAM 安装环境**：用 `fastboot boot` 临时启动，不写进平板（中途保护 `boot_a` 时除外）。它是锁定版本的一加 Ubuntu 内核加 BusyBox，和电脑之间走 USB ACM 串口，命令和回应按编号配对。启动后先把磁盘设为只读，要写时才临时打开；默认不挂载任何文件系统。电脑 900 秒没有发来命令，或一条命令运行满 900 秒，它就回到 fastboot；Gunyah 看门狗一直在喂，内核卡死也会复位。
+**安装环境**：用 `fastboot boot` 临时启动，或从 ESP 上的“安装与更新”启动，都在内存里运行。启动后先把磁盘设为只读，只有用户在确认屏按住开始后才打开写；默认不挂载任何文件系统。界面 900 秒没有操作就正常重启；Gunyah 看门狗一直在喂，内核卡死也会复位。
 
-**写之前核对**：型号、项目号、序列号；前 14 个原厂分区和 `userdata` 起点与已知布局完全一致；设备树能算出内存表；安装包的每个文件按 `install.json` 核对 SHA-256。
+**写之前核对**：活动槽、解锁状态、型号、项目号、序列号；前 14 个原厂分区和 `userdata` 起点与已知布局完全一致；设备树能算出内存表；电量不低于 30% 或接着充电器。下载的预构建包按安装环境内嵌的清单核对 SHA-256，Apple 的文件按锁文件核对，Ubuntu 按锁定版本的 SHA-256 核对。
 
-**先备份**：分区表和 A 槽的三个启动分区下载到电脑，按平板上算出的 SHA-256 核对后才继续。原厂 Android 的启动分区另存一份，取自原厂布局、Ubuntu 切换器的存档或用户给的文件；`boot_a` 已经被改过（RAM 安装环境、Linux 或 Stage 0）时不当作原厂。
+**先备份，备份在 ESP 上**：在改分区表之前什么都不写；分区表一改，先格式化 ESP，把分区表和 A 槽的三个启动分区备份到 `EFI/erhai-installer/backup/`，按平板上算出的 SHA-256 核对。原厂 Android 的启动分区取自原厂布局或已有的 ESP 备份；`boot_a` 已经被改过（Linux 或 Stage 0）时不当作原厂。以后的安装保留第一份备份。
 
-**改分区表之前保护 `boot_a`**：把 RAM 安装环境写进 `boot_a` 并读回核对。之后任何复位都进入只读的 RAM 安装环境，旧系统不会在已经改了位置的分区上启动。`boot_a` 从不被擦空。
+**不再先写安装环境、不再试启动**：`boot_a` 在最后一步才写，写完整分区读回核对。在那之前复位，平板启动 `boot_a` 里原来的内容，再运行一次 `fastboot boot installer.img` 就能接着装。
 
-**写系统盘**：用 `fastboot flash` 写 sparse 镜像，存储的头块最后写。
+**AVB 属性继承**：最终的 `boot_a` 封装时，`os_version` 和 `security_patch` 取自写之前的 `boot_a`（`tools/boot-hook.py` 的 `seal_boot_version`）。ABL 是否接受启动镜像只看这些字段，所以不用再试启动一次。剩下的失败只有 ABL 拒绝或 Stage 0 本身坏了，两种都停在 fastboot，再运行同一条 `fastboot boot` 就能修。
 
-**写 `boot_a` 之前试启动**：用 `fastboot boot` 临时启动最终的启动镜像，平板进默认系统，最长 180 秒后自动复位回到 `boot_a` 里的 RAM 安装环境。安装器读 PMIC SDAM2 的启动守卫计数，只有计数被清零，说明默认系统确实到了桌面，才写入 `boot_a`，然后整分区读回核对。
+**写系统盘**：就地组装，存储的头块最后写，见[就地组装系统盘](#就地组装系统盘)。
 
-**可以续跑**：做完的每一步记在 `--work/install-state.json`。`resume` 要求平板的分区表和保存的计划完全一致，只做没做完的步骤。
+**可以续跑**：做完的每一步记在 ESP 的 `EFI/erhai-installer/state.json`，日志同步到 `install.log`。重新启动安装环境后，欢迎屏把中断的操作放在第一项；续跑要求平板的分区表和保存的计划完全一致，只做没做完的步骤，最后删掉状态文件。
 
-**升级**：ESP 上的文件先写成 `.NEW`、同步，再改名替换；旧的 `BOOT.BIN` 和 `UniXNU.efi` 留作 `.PREV`。要换 `boot_a` 时同样先试启动，失败就还原原来的 `boot_a` 和 ESP 文件。
+**更新**：ESP 上的文件先写成 `.NEW`、同步，再改名替换；旧的 `BOOT.BIN` 和 `UniXNU.efi` 留作 `.PREV`。要换 `boot_a` 时同样继承 AVB 属性、写入后读回，失败就还原原来的 `boot_a` 和 ESP 文件。
+
+**恢复 Android**：先刷回原厂的三个启动分区，再还原分区表、擦除 `userdata` 和 `metadata`。备份在 ESP 上，还原分区表会覆盖 ESP，所以顺序是这样：刷完启动分区、还原分区表之前复位，ESP 还在，可以再来一次。
+
+**电脑路线**：安装环境经 USB ACM 串口执行电脑发来的命令，电脑 900 秒没有发来命令就回到 fastboot。备份下载到电脑的 `--work`；改分区表之前先把安装环境写进 `boot_a`，之后任何复位都进入只读的安装环境；写 `boot_a` 之前用 `fastboot boot` 试启动最终的启动镜像，读 `macos_nvram` 里的启动守卫计数确认默认系统到了桌面才写；续跑状态在 `--work/install-state.json`。
 
 ## 仓库布局与改动位置
 
 | 层 / 改动类型 | 位置 | 边界与说明 |
 | --- | --- | --- |
 | 板级 UEFI 与启动菜单 | `firmware/` | 板级 UEFI 补丁与 `UniXNU.efi` 启动菜单；原厂 XBL、TZ、Gunyah、ABL 不改 |
-| 引导与设备树 | `boot/` | Stage 0、DarwinLoader、Apple 设备树生成、启动菜单配置和 RAM 安装环境 |
+| 引导与设备树 | `boot/` | Stage 0、DarwinLoader、Apple 设备树生成、启动菜单配置和安装环境（`boot/installer/`，触控界面在 `ui/`） |
 | 板级参数 | `boards/<板>/board.toml` | 固定地址、GPIO、总线、电压、时序等板级事实的唯一出处，不写成共用代码里的常量 |
 | XNU 内核（EL1，4 KiB 页） | `kernel/patches/<xnu 版本>/` | 每个改动一个按主题命名的补丁，顺序只看 `series` |
 | 芯片通用驱动与共用设施 | `drivers/soc/`、`drivers/common/` | `drivers/soc/` 只依赖 SM8750 芯片；跨驱动共用的基础设施在 `drivers/common/` |

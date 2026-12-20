@@ -23,6 +23,7 @@ struct Hw {
         writes.push_back(address);
     }
     void barrier() {}
+    void note(const char *, ...) {}
     unsigned scaleWrites() const
     {
         unsigned count = 0;

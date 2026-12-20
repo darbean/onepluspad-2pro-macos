@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Download this release's installer.img and check it is the running environment, segment by segment: the
+initramfs against erhai.initrd_sha256 on the kernel command line, the kernel and DTB against
+/etc/erhai-installer.json inside that initramfs.
+
+  erhai-self-image OUT          write the checked installer.img to OUT (a file or a partition)
+  erhai-self-image --esp DIR    write Image, initramfs.img, erhai.dtb and cmdline for EFI/erhai-installer/"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import urllib.request
+import zlib
+
+PAGE = 4096
+
+
+def segments(image):
+    """kernel, ramdisk, dtb and cmdline of an Android v2 boot image (tools/boot-hook.py write_v2_boot)."""
+    if image[:8] != b'ANDROID!' or struct.unpack_from('<I', image, 40)[0] != 2:
+        sys.exit('installer.img is not an Android v2 boot image')
+    ksize, rsize = struct.unpack_from('<I', image, 8)[0], struct.unpack_from('<I', image, 16)[0]
+    dsize = struct.unpack_from('<I', image, 1648)[0]
+    up = lambda n: -(-n // PAGE) * PAGE
+    kernel = image[PAGE:PAGE + ksize]
+    roff = PAGE + up(ksize)
+    ramdisk = image[roff:roff + rsize]
+    doff = roff + up(rsize)
+    return kernel, ramdisk, image[doff:doff + dsize], image[64:576].split(b'\0', 1)[0]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('out', nargs='?', type=Path)
+    p.add_argument('--esp', type=Path)
+    p.add_argument('--url', help='installer.img to fetch instead of the release asset')
+    args = p.parse_args()
+    if (args.out is None) == (args.esp is None):
+        p.error('give OUT or --esp DIR')
+    meta = json.loads(Path('/etc/erhai-installer.json').read_text())
+    words = dict(w.split('=', 1) for w in Path('/proc/cmdline').read_text().split() if '=' in w)
+    initrd_sha = words.get('erhai.initrd_sha256')
+    if not initrd_sha:
+        sys.exit('erhai.initrd_sha256 is not on the kernel command line')
+    with urllib.request.urlopen(args.url or meta['url'], timeout=120) as stream:
+        image = stream.read()
+    kernel_gz, ramdisk, dtb, cmdline = segments(image)
+    for name, data, want in [('kernel', kernel_gz, meta['kernel_gz_sha256']), ('initramfs', ramdisk, initrd_sha),
+                             ('dtb', dtb, meta['dtb_sha256'])]:
+        if hashlib.sha256(data).hexdigest() != want:
+            sys.exit(f'downloaded installer.img: the {name} differs from the running environment')
+    if args.out:
+        with args.out.open('r+b' if args.out.is_block_device() else 'wb') as out:
+            out.write(image)
+            out.flush()
+        return
+    kernel = zlib.decompress(kernel_gz, wbits=31)
+    if hashlib.sha256(kernel).hexdigest() != meta['kernel_sha256']:
+        sys.exit('downloaded installer.img: the kernel differs from the running environment')
+    args.esp.mkdir(parents=True, exist_ok=True)
+    for name, data in [('Image', kernel), ('initramfs.img', ramdisk), ('erhai.dtb', dtb), ('cmdline', cmdline + b'\n')]:
+        (args.esp / name).write_bytes(data)
+
+
+if __name__ == '__main__':
+    main()

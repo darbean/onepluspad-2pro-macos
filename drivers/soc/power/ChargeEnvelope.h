@@ -3,7 +3,9 @@
 // drivers/power/supply/erhai_cell_envelope.h and erhai_charge_curve.h
 // (erhai_curve_select, erhai_curve_start, erhai_cell_cv, erhai_cell_entry).
 // Cell data: OnePlusOSS sm8750 cc463675855a, oplus-chg-erhai-common.dtsi
-// svooc_charge_strategy (project 24926 includes oplus-chg-24924.dtsi).
+// svooc_charge_strategy, with the 80 W rows of the project 24976 overlay of
+// the stock dtbo (OPD2413 C.34, OPD2415 16.0.1.302): the 24924/24926 projects
+// run the same cell, pumps and gauge and stop at 67 W.
 // soc_range upper bounds are inclusive, temp_range bounds exclusive; above
 // the last SOC boundary the last curve applies until the physical CV.
 // Temperatures are in 0.1 C, currents are bus mA before adapter limits.
@@ -23,10 +25,12 @@ static const Step cool_soc20[] = {
     {4150, 4800, 0}, {4150, 4500, 0}, {4150, 4000, 0}, {4150, 3500, 0}, {4150, 3000, 0},
     {4200, 2900, 0}, {4535, 2500, 0}, {4535, 2000, 0}, {4535, 1500, 0}, {4545, 1000, 1},
 };
+// 24976 sc8547a@6F svooc_charge_strategy: its 0_to_50 and 0_to_50_mid
+// little_cool_high and normal_low, and 0_to_50_high normal_low, start 4050/73.
 static const Step little_cool_high_soc20[] = {
-    {4230, 6100, 0}, {4230, 5000, 0}, {4230, 4000, 0}, {4380, 3900, 0}, {4380, 3500, 0},
-    {4380, 3000, 0}, {4535, 2900, 0}, {4535, 2500, 0}, {4535, 2000, 0}, {4535, 1500, 0},
-    {4545, 1000, 1},
+    {4050, 7300, 0}, {4230, 6100, 0}, {4230, 5000, 0}, {4230, 4000, 0}, {4380, 3900, 0},
+    {4380, 3500, 0}, {4380, 3000, 0}, {4535, 2900, 0}, {4535, 2500, 0}, {4535, 2000, 0},
+    {4535, 1500, 0}, {4545, 1000, 1},
 };
 static const Step normal_high_soc20[] = {
     {4200, 6100, 0}, {4200, 6000, 0}, {4200, 5000, 0}, {4230, 4800, 0}, {4230, 4500, 0},

@@ -40,5 +40,19 @@ every build. The `slots` column with the symbol names is ours, from that read.
   virtual method, a stolen slot, a missing slot, another signing key, an unsigned pointer, a foreign binding, and a changed
   collection.
 
+## Every transfer event on interrupter 0
+
+SM8750's DWC_usb31 reports 3 interrupters, but only interrupter 0 has a wire to the GIC (SPI 133; `sm8750.dtsi` gives the core no
+other xHCI line). `AppleUSBXHCIRequest::prepare`, `AppleUSBXHCISparseRequest::prepare` and
+`AppleUSBXHCIIsochronousRequest::prepare` write interrupter 1 (control, bulk, interrupt, streams) and 2 (isochronous) into every TRB
+as literals, so their completion events land on rings nothing signals and advance only through the transfer timeout. Linux targets
+every TRB at interrupter 0, and Apple's primary handler dispatches a transfer event exactly as the secondary ones do.
+
+`xhci-abi.py route-ir0 KC OUT` (run by `tools/build-support/collection.py` before the link) copies the pinned collection with those
+literals set to 0. It finds them by instruction pattern in the three functions (`MOVZ`/`MOVK #1<<6|#2<<6, LSL #16` and
+`ORR #1<<22|#1<<23` for dword 2 bits 31:22; the literal `w3` of every `addTD` call, located through `AppleUSBXHCIRequest`'s vtable
+entry for `addTD`). `interrupter_routing` records how many of each the 26C62 build has per function and the SHA-256 of
+`AppleUSBXHCI`'s `__TEXT_EXEC` after the change; any other collection, count or result is refused.
+
 **Never carry the slot numbers to another collection.** A new seed or a new macOS build needs a fixture rebuilt for it; the gate
 exists to make that failure loud.

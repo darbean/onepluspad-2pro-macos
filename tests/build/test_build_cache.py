@@ -852,6 +852,22 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         source.write_text(source.read_text() + '\n')
         self.assertNotEqual(rot['version'](), r0)
 
+    def test_wifi_firmware_of_each_model(self):
+        wifi = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))
+        base = {f['name']: f for f in wifi['firmware']()}
+        self.assertEqual(wifi['firmware']('opd2409'), wifi['firmware']())
+        own = {f['name']: f for f in wifi['firmware']('opd2415')}
+        self.assertEqual(own['bdwlan.elf']['path'], 'opd2415/bdwlan.elf')
+        self.assertNotEqual(own['bdwlan.elf']['sha256'], base['bdwlan.elf']['sha256'])
+        self.assertEqual({n: f for n, f in own.items() if n != 'bdwlan.elf'},
+                         {n: f for n, f in base.items() if n != 'bdwlan.elf'})
+        for model in (None, 'opd2415'):
+            root = self.root / f'wifi-{model}'
+            wifi['place_firmware'](root, model)
+            for f in wifi['firmware'](model):
+                data = (root / 'Library/Firmware/WCN7860' / f['name']).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), f['sha256'])
+
     def test_project_identity_version_is_date_stable(self):
         identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
         d1 = self.root / 'id1'
@@ -973,6 +989,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u32'], {'installed-os': 0})
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
+
+        adsp_board = self.root / 'adsp.toml'
+        adsp_board.write_text(orig_board.replace('image_size = 0x05080000', 'image_size = 0x05100000'))
+        self.assertNotEqual(build_mod['firmware_version'](False, adsp_board), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True, adsp_board), fw0_esp)
+        memory = runpy.run_path(str(repo / 'tools/erhai-memory.py'))
+        header = memory['render_board_reserved_header'](tomllib.loads(adsp_board.read_text()))
+        self.assertIn('{0x9ee00000ULL, 0xa3f00000ULL}', header)
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)

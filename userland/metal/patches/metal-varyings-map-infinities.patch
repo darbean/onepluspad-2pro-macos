@@ -93,10 +93,11 @@ diff --git a/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs b/crates/m
 +use crate::pipeline::testing::{typed_module, AssembleError};
  use crate::pipeline::{RenderPipeline, StageEntries};
 +use crate::spirv::ir::{BinOp, Inst};
- use crate::spirv::testing::check_words_valid;
+-use crate::spirv::testing::check_words_valid;
++use crate::spirv::testing::{check_words_valid, committed_profiles};
  
  /// The module, from
-@@ -409,3 +410,28 @@
+@@ -409,3 +410,29 @@
      assert!(linked(VertexStepFunction::Constant, keys(&["a", "tint"])).is_ok());
      assert!(linked(VertexStepFunction::Constant, BTreeSet::new()).is_ok());
  }
@@ -119,6 +120,7 @@ diff --git a/crates/metal2vulkan/src/tests/engine_uniform_varyings.rs b/crates/m
 +            typed_module(&bc, "flt_vertex", dev.profile()).expect("flt_vertex module");
 +        let compared = module
 +            .blocks()
++            .iter()
 +            .flat_map(|b| b.insts.iter())
 +            .filter(|i| matches!(i.inst, Inst::Binary { op: BinOp::IEqual, .. }))
 +            .count();

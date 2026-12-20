@@ -1,0 +1,394 @@
+SPDX-License-Identifier: MIT
+
+A raster order group on a color input, or on a color output of an attachment the function
+reads, made the function run in the pixel interlock wherever the device orders framebuffer
+fetch, and refused it as Unsupported(RasterOrderGroups, FragmentShaderPixelInterlock) on a
+device with rasterization-order color attachment access and no pixel interlock (Turnip on
+Adreno 830). Blender declares its deferred G-buffer reads that way
+(eevee_deferred_tile_classify: [[color(1), raster_order_group(0)]]). The fetch's own form
+already orders such a read and write as Metal does: an input attachment under
+rasterization-order access is read after every earlier fragment's color write of the pixel
+(VK_EXT_rasterization_order_attachment_access), the storage form runs inside the interlock
+whether or not a group is named, and a device with neither keeps its between-draws order and
+note. So such a group no longer interlocks the function; a group on other memory still does.
+The fixture inventory's SwiftShader cells of those functions (rasterization-order access, no
+interlock) move from that refusal to ok.
+The rule upstream metal2vulkan's rog.rs holds since 4aee2fa9f. Bumps
+cache::SEMANTICS_VERSION so a refusal kept under the old version misses.
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 5fbc37600..dc4a50897 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -61,7 +61,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2142;
++pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2143;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/fragment/rog.rs b/crates/metal2vulkan/src/lower/fragment/rog.rs
+index dcb7e95c6..62c49b75c 100644
+--- a/crates/metal2vulkan/src/lower/fragment/rog.rs
++++ b/crates/metal2vulkan/src/lower/fragment/rog.rs
+@@ -1,6 +1,6 @@
+-//! Raster order groups: a fragment function that names a raster order group on any parameter it
+-//! uses, output it reads, or argument-buffer member runs its whole body inside a fragment-interlock
+-//! critical section.
++//! Raster order groups: a fragment function that names a raster order group on memory it reads and
++//! writes (a parameter it uses other than a color input, or an argument-buffer or imageblock
++//! member) runs its whole body inside a fragment-interlock critical section.
+ //!
+ //! Metal orders a raster order group's accesses between fragments that cover the same pixel (the
+ //! same sample at sample rate). AIR states the group only as `air.raster_order_group` metadata on
+@@ -27,13 +27,14 @@
+ //! output alone does not interlock the function, so a function whose groups hold nothing else
+ //! compiles on every device, the ones without an interlock included.
+ //!
+-//! **Color inputs without an ordered fetch form**. On a device with neither rasterization-order
+-//! color attachment access nor the pixel interlock (`fetch::fetch_unordered`), a color input reads
+-//! its input attachment ordered between draws alone, by the consumer's barriers. A group on such
+-//! an input, or on a color output of an attachment the function reads, asks for the order of that
+-//! read, which is the read's own there: it does not interlock the function, and the read's
+-//! fragments of one draw stay unordered (`PrecisionNote::UnorderedFetchWithinDraw`, which the read
+-//! records). A group on anything else still needs the interlock.
++//! **Color inputs**. A group on a color input, or on a color output of an attachment the function
++//! reads, asks for the order of that read and write, which the fetch's own form already gives
++//! (`fetch`): rasterization-order color attachment access orders the input attachment read after
++//! every earlier fragment's color write of the pixel, as Metal does; the storage form reads and
++//! writes inside the interlock whether or not a group is named (`fragment::finish`); a device with
++//! neither reads ordered between draws alone (`PrecisionNote::UnorderedFetchWithinDraw`, which the
++//! read records). Such a group does not interlock the function on any device. A group on anything
++//! else, memory the function reads and writes, still needs the interlock.
+ //!
+ //! **Unused inputs**. A group on a parameter the body never uses, such as an input whose reads the
+ //! function's constants fold away, orders no access, and neither does a member of a layout only
+@@ -88,37 +89,19 @@ fn role_layouts(role: &ParamRole) -> [Option<StructRef>; 2] {
+ }
+ 
+ /// Whether the function names a raster order group that needs the interlock: on a parameter its
+-/// body uses, a color output whose attachment the function reads (a used color input of the same
+-/// attachment), or an argument-buffer or imageblock member of a layout its used parameters and its
+-/// outputs reach. `e.structs` holds every layout of the module, so a layout only another function
+-/// names does not count. A group's color output the function does not read needs none, and neither
+-/// does a group on a parameter the body never uses, nor, on a device with neither ordered fetch
+-/// form, a group on a color input or on a color output of an attachment the function reads
++/// body uses other than a color input, or on an argument-buffer or imageblock member of a layout
++/// its used parameters and its outputs reach. `e.structs` holds every layout of the module, so a
++/// layout only another function names does not count. A group's color output needs none, and
++/// neither does a group on a parameter the body never uses, nor a group on a color input
+ /// ([module docs](self)).
+ pub(super) fn declared(cx: &SelectCx<'_>) -> bool {
+     let e = cx.entry;
+     let used = &crate::lower::users::params_used(cx.body);
+     let params = || e.ep.params.iter().filter(move |b| used.contains(&b.param));
+-    let read = |attachment| {
+-        params()
+-            .any(|b| matches!(b.role, ParamRole::ColorInput { index, .. } if index == attachment))
+-    };
+-    // Whether a group on a color read interlocks: not where the read is ordered between draws
+-    // alone.
+-    let colors = !super::fetch::fetch_unordered(cx.profile);
+-    let named = params().any(|b| {
+-        role_group(&b.role).is_some() && (colors || !matches!(b.role, ParamRole::ColorInput { .. }))
+-    });
+-    let outputs = colors
+-        && e.ep.outputs.iter().any(|o| match o.role {
+-            OutputRole::RenderTarget {
+-                attachment,
+-                raster_order_group: Some(_),
+-                ..
+-            } => read(attachment),
+-            _ => false,
+-        });
+-    if named || outputs {
++    // A group on a color read is ordered by the read's own form ([module docs](self)).
++    let named = params()
++        .any(|b| role_group(&b.role).is_some() && !matches!(b.role, ParamRole::ColorInput { .. }));
++    if named {
+         return true;
+     }
+     let mut stack: Vec<StructRef> = params()
+diff --git a/crates/metal2vulkan/src/tests/engine_dead_reads.rs b/crates/metal2vulkan/src/tests/engine_dead_reads.rs
+index c28733558..df92ad92b 100644
+--- a/crates/metal2vulkan/src/tests/engine_dead_reads.rs
++++ b/crates/metal2vulkan/src/tests/engine_dead_reads.rs
+@@ -8,11 +8,14 @@
+ //!   draws `dfr_color` (a color 0 input in group 0) and `dfr_buffer` (a buffer in group 0) over
+ //!   five colors, and `dfr_output` (a color 0 input of a color 0 output in group 0) over one, with
+ //!   the read dead as with it live. Specialized dead, each compiles on every profile here without
+-//!   an interlock, including a device without one, passing L3; specialized live, each takes the
+-//!   pixel interlock where the device has it, and is refused where it has neither interlock but
+-//!   orders a color read in rasterization order. On a device with neither ordered fetch form
+-//!   (`vk12-floor`) the group on `dfr_output`'s color orders only what its read orders there: the
+-//!   input attachment, between draws, compiled without an interlock and noted
++//!   an interlock, including a device without one, passing L3. Specialized live, the group on
++//!   `dfr_buffer`'s buffer takes the pixel interlock where the device has it and is refused where
++//!   it has none; the groups on `dfr_color`'s and `dfr_output`'s color take the order of the
++//!   color read's own form: the input attachment in rasterization order without an interlock
++//!   (`lavapipe`, with and without its interlocks: the shape of a device with rasterization-order
++//!   access alone), the storage form's interlock (`moltenvk-m3`), and on a device with neither
++//!   ordered fetch form (`moltenvk-m3` without either interlock, `vk12-floor`) the input
++//!   attachment, ordered between draws, without an interlock and noted
+ //!   (`PrecisionNote::UnorderedFetchWithinDraw`).
+ //! - **A color input without an attachment** is Metal's pipeline error whether or not the body
+ //!   reads it ("Shaders reads from a color attachment whose pixel format is
+@@ -70,6 +73,11 @@ fn devices() -> Vec<(&'static str, Device, bool)> {
+     ];
+     vec![
+         ("lavapipe", device_without("lavapipe", &[]), true),
++        (
++            "lavapipe without interlock",
++            device_without("lavapipe", &neither),
++            false,
++        ),
+         ("moltenvk-m3", device_without("moltenvk-m3", &[]), true),
+         (
+             "moltenvk-m3 without interlock",
+@@ -135,6 +143,13 @@ fn unordered(dev: &Device) -> bool {
+     !f.rasterization_order_color_access && !f.pixel_interlock
+ }
+ 
++/// Whether `dev` reads a color in the interlocked storage form: the pixel interlock without
++/// rasterization-order color attachment access.
++fn storage_form(dev: &Device) -> bool {
++    let f = dev.profile().fragment();
++    !f.rasterization_order_color_access && f.pixel_interlock
++}
++
+ fn fragment(p: &RenderPipeline) -> &[u32] {
+     let m = p
+         .stages
+@@ -152,11 +167,13 @@ fn validate(p: &RenderPipeline, dev: &Device, what: &str) {
+ 
+ /// A raster order group on an input the specialized body never reads orders nothing (the module
+ /// docs): dead, `dfr_color`, `dfr_buffer` (five colors) and `dfr_output` (one) compile without an
+-/// interlock on `lavapipe`, `moltenvk-m3` and `moltenvk-m3` without either interlock, and
+-/// `dfr_output` on `vk12-floor` (no interlock); live, each interlocks where the device has the
+-/// pixel interlock, and is refused on `moltenvk-m3` without either interlock. `dfr_output` live on
+-/// `vk12-floor`, which has neither ordered fetch form, reads its color as the input attachment
+-/// without an interlock, its fragment stage noting `UnorderedFetchWithinDraw`.
++/// interlock on `lavapipe` with and without its interlocks, `moltenvk-m3` and `moltenvk-m3`
++/// without either interlock, and `dfr_output` on `vk12-floor` (no interlock). Live, `dfr_buffer`
++/// interlocks where the device has the pixel interlock and is refused elsewhere; `dfr_color` and
++/// `dfr_output` read their color in the device's fetch form, which orders the group: through the
++/// input attachment without an interlock under rasterization-order access, not noted; in the
++/// storage form's interlock; and with neither form through the input attachment without an
++/// interlock, the fragment stage noting `UnorderedFetchWithinDraw`.
+ #[test]
+ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock() {
+     let (Some(vs), Some(fs)) = (fixture("color_groups"), fixture("dfk_dead_rog")) else {
+@@ -202,25 +219,31 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
+         let what = format!("{entry} live on {name}");
+         let live =
+             dev.compile_render_pipeline(&specialized(&vs, &fs, entry, colors, true), &budget);
+-        match (interlock, live) {
+-            (true, Ok(p)) => {
++        let color = *entry != "dfr_buffer";
++        match (color, live) {
++            // The group on memory: the pixel interlock, or refused without it.
++            (false, Ok(p)) if *interlock => {
++                assert!(interlocks(fragment(&p)), "{what}: no interlock");
++                validate(&p, dev, &what);
++            }
++            (false, Err(Error::Unsupported(u))) if !*interlock => {
++                assert_eq!(u.feature, Feature::RasterOrderGroups, "{what}");
++            }
++            // The group on a color read: the read's own form orders it.
++            (true, Ok(p)) if storage_form(dev) => {
+                 assert!(interlocks(fragment(&p)), "{what}: no interlock");
+                 validate(&p, dev, &what);
+             }
+-            // Neither ordered fetch form: the group orders the color read alone, which is ordered
+-            // between draws there.
+-            (false, Ok(p)) if unordered(dev) => {
++            (true, Ok(p)) => {
+                 assert!(!interlocks(fragment(&p)), "{what}: interlocked");
+                 assert_eq!(p.graphics.input_attachments.len(), 1, "{what}");
+                 let noted = (p.stages.iter()).any(|m| {
+                     m.precision_notes
+                         .contains(&PrecisionNote::UnorderedFetchWithinDraw)
+                 });
+-                assert!(noted, "{what}: not noted");
++                assert_eq!(noted, unordered(dev), "{what}: noted");
+                 validate(&p, dev, &what);
+             }
+-            // What the device lacks: the interlock, or a fetch form for a color read.
+-            (false, Err(Error::Unsupported(_))) => {}
+             (_, other) => panic!("{what}: {:?}", other.map(|_| ())),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
+index 14f1fddf6..ba061661f 100644
+--- a/crates/metal2vulkan/src/tests/engine_fragment.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
+@@ -476,8 +476,9 @@ fn fetch_state(read: &[u32], formats: &[PixelFormat], blending: bool) -> Lowerin
+ /// blended attachment's blend the shader computes, Metal's of a 16-bit float or 8-bit unorm one,
+ /// the generic one, noted `UnmeasuredFetchBlend`, of another. With neither, it is one input
+ /// attachment with a `FramebufferFetch` fact, ordered between draws alone and noted
+-/// `UnorderedFetchWithinDraw`, a raster order group on it (`fetch_ordered`) taking no interlock.
+-/// Every compiled module passes L3.
++/// `UnorderedFetchWithinDraw`. A raster order group on the read (`fetch_ordered`) takes no
++/// interlock in the input attachment forms: the read's own form orders it
++/// (`a_group_on_a_color_input_takes_the_fetch_s_order`). Every compiled module passes L3.
+ #[test]
+ fn framebuffer_fetch_reads_in_an_ordered_form_where_the_device_has_one() {
+     let Some(bc) = fixture("fragment_fetch") else {
+@@ -502,20 +503,6 @@ fn framebuffer_fetch_reads_in_an_ordered_form_where_the_device_has_one() {
+     for (stem, strict) in committed_profiles().expect("profiles") {
+         let frag = strict.fields().fragment;
+         for (entry, colors, formats) in entries {
+-            // A color input in a raster order group needs the interlock where rasterization-order
+-            // access orders the read; with neither ordered form the group orders the read alone
+-            // (below).
+-            if entry == "fetch_ordered"
+-                && !frag.pixel_interlock
+-                && frag.rasterization_order_color_access
+-            {
+-                assert_eq!(
+-                    refusal(&bc, entry, &strict),
+-                    (Feature::RasterOrderGroups, pixel_interlock()),
+-                    "{stem}"
+-                );
+-                continue;
+-            }
+             let clean = fetch_state(colors, formats, false);
+             if frag.rasterization_order_color_access {
+                 forms[0] += 1;
+@@ -4796,8 +4783,7 @@ fn raster_order_groups_run_the_body_inside_the_interlock() {
+ /// needs no interlock: Vulkan already orders a fragment's color writes and blending per sample in
+ /// rasterization order, as Metal does. It compiles without an interlock mode or instruction on
+ /// every committed profile, and on a device with neither interlock, and passes L3. (A group on a
+-/// color input still needs the interlock:
+-/// `framebuffer_fetch_reads_in_an_ordered_form_where_the_device_has_one`.)
++/// color input takes the fetch's own order: `a_group_on_a_color_input_takes_the_fetch_s_order`.)
+ #[test]
+ fn a_group_of_color_outputs_alone_needs_no_interlock() {
+     let Some(bc) = fixture("fragment_rog") else {
+@@ -4843,6 +4829,89 @@ fn a_group_of_color_outputs_alone_needs_no_interlock() {
+     assert!(without > 0, "no profile without pixel interlock");
+ }
+ 
++/// A raster order group on a color input (`fetch_ordered`) takes the order of the read's own form
++/// and no interlock of its own. On `lavapipe` without either interlock, the shape of a device with
++/// rasterization-order color attachment access alone (Turnip), it compiles: the input attachment
++/// of color 0 with its `FramebufferFetch` fact, no interlock mode or instruction, not noted
++/// `UnorderedFetchWithinDraw`; on `lavapipe` with its interlocks the same. A group on a buffer
++/// (`rog_buffer`) is still refused there, and the storage form (`moltenvk-m3`) still interlocks
++/// the fetching function whatever the groups.
++#[test]
++fn a_group_on_a_color_input_takes_the_fetch_s_order() {
++    let (Some(fetch), Some(rog)) = (fixture("fragment_fetch"), fixture("fragment_rog")) else {
++        return;
++    };
++    let neither = [
++        VkFeature::FragmentShaderPixelInterlock,
++        VkFeature::FragmentShaderSampleInterlock,
++    ];
++    let lavapipe = |features: &[VkFeature]| {
++        let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++        for f in features {
++            assert!(desc.features.remove(f), "lavapipe has {f:?}");
++        }
++        let dev = Device::new(desc, DevicePolicy::default()).expect("device");
++        dev.profile().clone()
++    };
++    for (stem, p) in [
++        ("lavapipe", lavapipe(&[])),
++        ("lavapipe without interlock", lavapipe(&neither)),
++    ] {
++        let f = p.fields().fragment;
++        assert!(f.rasterization_order_color_access, "{stem}");
++        let (_, m) =
++            typed_module(&fetch, "fetch_ordered", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
++        let entry = m.entry();
++        assert!(
++            !entry.modes.iter().any(|mode| matches!(
++                mode,
++                ExecMode::PixelInterlockOrdered | ExecMode::SampleInterlockOrdered
++            )),
++            "{stem}: {:?}",
++            entry.modes
++        );
++        for func in m.functions() {
++            for &b in &func.blocks {
++                for n in &m.blocks()[b.index()].insts {
++                    assert!(
++                        !matches!(n.inst, Inst::BeginInterlock | Inst::EndInterlock),
++                        "{stem}: an interlock instruction"
++                    );
++                }
++            }
++        }
++        let a = compile(&fetch, "fetch_ordered", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
++        assert_eq!(attachments(&a), [0], "{stem}");
++        assert!(
++            a.facts
++                .contains(&RuntimeFact::FramebufferFetch { color: 0 }),
++            "{stem}: {:?}",
++            a.facts
++        );
++        assert!(
++            !a.precision
++                .contains(&PrecisionNote::UnorderedFetchWithinDraw),
++            "{stem}"
++        );
++        if !f.pixel_interlock {
++            assert_eq!(
++                refusal(&rog, "rog_buffer", &p),
++                (Feature::RasterOrderGroups, pixel_interlock()),
++                "{stem}"
++            );
++        }
++    }
++    let p = profile("moltenvk-m3", DevicePolicy::default()).expect("moltenvk-m3");
++    assert!(!p.fields().fragment.rasterization_order_color_access);
++    let inputs = fetch_state(&[0], &[PixelFormat::RGBA16Float], false);
++    let (_, m) = typed_module_with(&fetch, "fetch_ordered", &p, &inputs).expect("moltenvk-m3");
++    check_interlocked(
++        &m,
++        ExecMode::PixelInterlockOrdered,
++        "fetch_ordered on moltenvk-m3",
++    );
++}
++
+ /// With only sample interlock, a function that runs at sample rate is ordered per sample (Metal's
+ /// own ordering at sample rate), and a pixel-rate one is refused.
+ #[test]
+diff --git a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+index 579b0756c..318cdfd8a 100644
+--- a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
++++ b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+@@ -658,13 +658,13 @@ engine/dfk_dead_group.air.ll	dfg_branch	NeedsInput{FramebufferFetch}	NeedsInput{
+ engine/dfk_dead_group.air.ll	dfg_gated	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+ engine/dfk_dead_group.ll	dfg_branch	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+ engine/dfk_dead_group.ll	dfg_gated	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+-engine/dfk_dead_rog.air.ll	dfr_color	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
++engine/dfk_dead_rog.air.ll	dfr_color	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+ engine/dfk_dead_rog.air.ll	dfr_buffer	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+-engine/dfk_dead_rog.air.ll	dfr_output	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok
++engine/dfk_dead_rog.air.ll	dfr_output	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/dfk_dead_rog.air.ll	dfr_lacks	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+-engine/dfk_dead_rog.ll	dfr_color	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
++engine/dfk_dead_rog.ll	dfr_color	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+ engine/dfk_dead_rog.ll	dfr_buffer	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{InterfaceComponents; AnyOf[[Limit { limit: MaxFragmentOutputAttachments, required: 5, available: 4 }]]}
+-engine/dfk_dead_rog.ll	dfr_output	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok
++engine/dfk_dead_rog.ll	dfr_output	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/dfk_dead_rog.ll	dfr_lacks	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/dfl_float_denormals.air.ll	dfl_float_denormals	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/dfl_float_denormals.ll	dfl_float_denormals	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+@@ -1096,10 +1096,10 @@ engine/fragment_discard_msl22.ll	discard_loop	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
+ engine/fragment_discard_msl22.ll	discard_simd	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Lowering(Fragment); AnyOf[[Feature(ShaderDemoteToHelperInvocation)]]}	ok	Unsupported{SubgroupOperations; AnyOf[[Feature(ShaderQuadControl)]]}	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Feature(ShaderQuadControl)]]}	Unsupported{SubgroupOperations; AnyOf[[Feature(ShaderQuadControl)]]}	Unsupported{Lowering(Fragment); AnyOf[[Feature(ShaderDemoteToHelperInvocation)]]}
+ engine/fragment_fetch.air.ll	fetch_blend	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/fragment_fetch.air.ll	fetch_scalar	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+-engine/fragment_fetch.air.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok
++engine/fragment_fetch.air.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/fragment_fetch.ll	fetch_blend	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/fragment_fetch.ll	fetch_scalar	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+-engine/fragment_fetch.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{RasterOrderGroups; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok
++engine/fragment_fetch.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	ok
+ engine/fragment_imageblock_views.air.ll	imageblock_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/fragment_imageblock_views.air.ll	imageblock_transition	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_imageblock_views.air.ll	imageblock_accumulate	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}

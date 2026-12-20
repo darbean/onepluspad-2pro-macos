@@ -13,8 +13,8 @@ that may or may not be a defect, does not affect the exit status, and goes to th
 rewrite the commits and run it again until none is left. The host tests of tests/host-tests.toml that the commits
 touch run per commit in a temporary worktree; an input they need that is pinned in pins/ is fetched into
 ~/.cache/onepluspad-2pro-macos, and a NOTE line names a test skipped because this host lacks an input no public host
-can fetch. --release, for a version, adds the release gate (version, changelog, pending documentation) and fails
-on every skipped test except those only a macOS host can run.
+can fetch. --release, for a version, adds the release gate (version, changelog, pending documentation), runs every
+host test once at HEAD instead, and fails on every skipped test except those only a macOS host can run.
 
 The second form prints the prompt of the adversarial self-review: the rules of CONTRIBUTING.en.md, the prompt of
 .github/review-prompt.md, the pull request description, the CHECK lines, the commits and the diff. Give its whole
@@ -38,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 GATES = ('merge', 'message', 'hygiene', 'docs', 'series', 'dead', 'template', 'ai', 'tests', 'arch', 'pins', 'source',
@@ -528,13 +529,16 @@ def _in_tree(rev, path):
 
 NAMED_SOURCE = re.compile(r'[\w.-]+\.(?:c|cc|cpp|h|hpp|m|mm)\b')
 SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm')
+PY_IMPORT = re.compile(r'^\s*(?:from\s+(\w+)\s+import|import\s+(\w+))', re.M)
+QUOTED_PATH = re.compile(r'''['"]([\w.-]+(?:/[\w.-]+)+)['"]''')
 RUNNER_SUFFIXES = ('', '.sh', '.py')
 GLOB = re.compile(r'[^\s"\'()\[\],=;|&<>`]*\*[^\s"\'()\[\],=;|&<>`]*')
 
 
 def _subjects(rev, path, seen):
     """The non-test files a test builds at rev: those it includes, also through its test headers, or, for a runner
-    script, the sources it names."""
+    script, the sources it names; for a Python test, also the modules it imports from its own directory or from a
+    directory it names."""
     here = os.path.dirname(path)
     script = not path.endswith(SOURCE_SUFFIXES)
     found = []
@@ -551,6 +555,14 @@ def _subjects(rev, path, seen):
                         seen.add(candidate)
                         found += _subjects(rev, candidate, seen)
                     break
+    if path.endswith('.py'):
+        text = '\n'.join(show(rev, path))
+        modules = {a or b for a, b in PY_IMPORT.findall(text)}
+        for directory in {here, *QUOTED_PATH.findall(text)}:
+            for module in modules:
+                candidate = os.path.normpath(os.path.join(directory, module + '.py'))
+                if _in_tree(rev, candidate) and not is_test(candidate):
+                    found.append(candidate)
     return found
 
 
@@ -615,8 +627,20 @@ def _named_outside_tests(rev, name):
     return any(not is_test(line.split(':', 1)[1]) for line in found.splitlines())
 
 
+QUALIFIED = re.compile(r'\b([A-Za-z_]\w*)\.([A-Za-z_]\w{2,})\b')
+
+
+@functools.lru_cache(maxsize=None)
+def _module_names(rev, module, name):
+    found = git('grep', '-l', '-w', '-F', '-e', name, rev, '--', f'{module}.py', f'*/{module}.py', check=False) or ''
+    return any(not is_test(line.split(':', 1)[1]) for line in found.splitlines())
+
+
 def _names_removed_code(rev, text):
-    """Names something code named before rev and only tests name at rev."""
+    """Names something code named before rev and only tests name at rev. module.name is looked up in module.py, so a
+    same-named function elsewhere does not keep it alive."""
+    if any(_module_names(f'{rev}^', m, n) and not _module_names(rev, m, n) for m, n in set(QUALIFIED.findall(text))):
+        return True
     return any(_named_outside_tests(f'{rev}^', n) and not _named_outside_tests(rev, n) for n in set(IDENTIFIER.findall(text)))
 
 
@@ -1204,15 +1228,16 @@ def fetch_input(rev, name, pin):
 
 
 def check_tests(commits, diffs, release):
+    # A pull request runs what each commit touches, at that commit; a release runs every test once, at the tree it ships.
     jobs, skipped, fetched = [], defaultdict(list), {}
-    for rev, short, _ in commits:
+    for rev, short, _ in commits[-1:] if release else commits:
         text = git('show', f'{rev}:tests/host-tests.toml', check=False)
         if text is None:
             continue
         table = tomllib.loads(text)
         changed = {p for f in diffs[rev] for p in (f.old, f.new)}
         for test in table.get('test', []):
-            if not any(p.startswith(tuple(test['paths'])) for p in changed):
+            if not release and not any(p.startswith(tuple(test['paths'])) for p in changed):
                 continue
             env, missing = {}, []
             for need in test.get('needs', []):
@@ -1256,24 +1281,29 @@ def check_tests(commits, diffs, release):
         def run(job):
             rev, short, test, env = job
             out = Path(tempfile.mkdtemp(prefix='out.', dir=temp))
+            start = time.monotonic()
             try:
                 done = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', test['run']], cwd=trees[rev],
                                       env={**os.environ, **env, 'OUT': str(out)}, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, text=True, errors='replace',
                                       timeout=test.get('timeout', 1800))
-                return job, done.returncode, done.stdout
+                return job, done.returncode, done.stdout, time.monotonic() - start
             except subprocess.TimeoutExpired as expired:
                 return job, 'timeout', (expired.stdout or b'').decode(errors='replace') if isinstance(
-                    expired.stdout, bytes) else (expired.stdout or '')
+                    expired.stdout, bytes) else (expired.stdout or ''), time.monotonic() - start
             finally:
                 shutil.rmtree(out, ignore_errors=True)
 
+        took = []
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-            for (rev, short, test, _), code, output in pool.map(run, jobs):
+            for (rev, short, test, _), code, output, seconds in pool.map(run, jobs):
+                took.append((seconds, test['name']))
                 if code:
                     tail = '\n    '.join(output.rstrip().splitlines()[-20:])
                     report('FAIL', 'tests', f'{short}:{test["name"]}', f'exited with {code}; fix the code (not the test) '
                            f'until it passes. Last lines:\n    {tail}')
+        if release:
+            report('NOTE', 'tests', 'slowest', ', '.join(f'{name} {seconds:.0f} s' for seconds, name in sorted(took)[-5:][::-1]))
     finally:
         for tree in trees.values():
             git('worktree', 'remove', '--force', tree, check=False)

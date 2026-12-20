@@ -21,6 +21,7 @@ tools/apfs-guest-kit builds in an arm64 Ubuntu 24.04 root; APFS_GUEST_KIT names 
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -194,6 +195,27 @@ class Tools:
         return self.kernel_image
 
 
+class Local(Tools):
+    """The same jobs on the Linux this runs on, as root: apfs.ko (built for this kernel) loaded here and the disks attached as
+    loop devices. For an installation environment whose kernel the module was built for and in which nothing else uses the
+    disks; PROGRAMS holds mkapfs and apfsck built for this machine."""
+
+    def __init__(self, work, module, programs):
+        self.work = Path(work) / 'tools'
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.lock = tomllib.loads(LOCK.read_text())
+        self._module, self.programs = Path(module), Path(programs)
+
+    def module(self):
+        return self._module
+
+    def mkapfs(self):
+        return self.programs / 'mkapfs'
+
+    def apfsck(self):
+        return self.programs / 'apfsck'
+
+
 def _binaries(tools=None):
     """GNU tar and its libraries (busybox's tar keeps neither every owner nor every hard link): {guest path: host file}."""
     if tools is not None and tools.kit:
@@ -244,6 +266,7 @@ def initramfs(tools, script, path, binaries=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(binary, target)
     for guest, program in (binaries or {}).items():
+        (root / guest.lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(program, root / guest.lstrip('/'))
     shutil.copy2(tools.module(), root / 'apfs.ko')
     (root / 'init').write_text(INIT)
@@ -260,8 +283,11 @@ def initramfs(tools, script, path, binaries=None):
 def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, ranges=None, binaries=None):
     """Run SCRIPT with DISKS [(path, writable)] as /dev/vda...; console goes to LOG.
 
-    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES as for initramfs.
+    RANGES optionally maps a disk index to an (offset, size) byte window. BINARIES as for initramfs: a script runs them by the
+    path they have on the host. TOOLS decides where: a Tools runs a guest, a Local this Linux.
     """
+    if isinstance(tools, Local):
+        return local_job(tools, name, script, disks, log, timeout, ranges)
     work = tools.work.parent
     image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
     if DARWIN:
@@ -293,31 +319,69 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
     return text
 
 
+def local_job(tools, name, script, disks, log, timeout, ranges):
+    """job on this Linux: each /dev/vdX of SCRIPT becomes a loop device of the disk, and the script runs in a mount namespace
+    of its own, so a mount it leaves behind goes with it."""
+    if not Path('/sys/module/apfs').is_dir():
+        run(['insmod', tools.module()])
+    loops = []
+    print(f'local {name}: ' + ' '.join(f'{Path(p).name}{"" if w else "(ro)"}' for p, w in disks), flush=True)
+    try:
+        for index, (path, writable) in enumerate(disks):
+            window = ['--offset', str(ranges[index][0]), '--sizelimit', str(ranges[index][1])] \
+                if ranges and index in ranges else []
+            loops.append(subprocess.check_output(['losetup', '--find', '--show', *([] if writable else ['--read-only']),
+                                                  *window, str(path)], text=True).strip())
+        body = re.sub(r'/dev/vd([a-z])\b', lambda m: loops[ord(m[1]) - ord('a')], script)
+        path = tools.work / f'{name}.sh'
+        path.write_text('mkdir -p /m\n' + body)
+        with open(log, 'w') as out:
+            try:
+                shell = [shutil.which('busybox'), 'sh'] if shutil.which('busybox') else ['sh']   # the guest's shell
+                result = subprocess.run(['unshare', '--mount', '--propagation', 'private', *shell, '-e', str(path)],
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=timeout, cwd='/')
+            except subprocess.TimeoutExpired:
+                raise Failed(f'local {name}: no result in {timeout} s (log {log})')
+    finally:
+        for loop in reversed(loops):
+            subprocess.run(['losetup', '--detach', loop], check=False)
+    text = Path(log).read_text(errors='replace')
+    if result.returncode:
+        tail = '\n'.join(text.splitlines()[-25:])
+        raise Failed(f'local {name} failed with {result.returncode} (log {log}):\n{tail}')
+    return text + OK + '\n'
+
+
 def volume_job(tools, name, container, volume, script, log, inputs=None, env=None, writable=True, **options):
     """The one way the build puts files into a volume, or reads them out: mount volume VOLUME (its index in the container) of
     CONTAINER (an image path, or (path, offset, size): a container inside a disk image) at /m, read-write when WRITABLE, and run
     SCRIPT there (the working directory) with ENV {name: value} exported.
 
     INPUTS {name: (path, kind)}: kind 'apfs' mounts the first volume of that image read-only at /in/NAME; 'file' exports $NAME,
-    a path the file's bytes are read from; 'output' as 'file' but written. Laying out a container (its size, its volumes, their
-    roles and groups) is not done here but on the image file itself (system_disk.py)."""
+    a path the file's bytes are read from; 'output' as 'file' but written; 'volume' mounts the volume of CONTAINER whose index
+    is given as the path read-only at /in/NAME (after VOLUME, whose mount decides that the container is writable). Laying out a
+    container (its size, its volumes, their roles and groups) is not done here but on the image file itself (system_disk.py)."""
     path, window = (container, None) if isinstance(container, (str, Path)) else (container[0], container[1:])
     disks, lines = [(path, writable)], ['set -eu', 'set -o pipefail']
     for key, value in (env or {}).items():
         lines.append(f'export {key}={q(value)}')
-    mounts = []
-    for index, (key, (file, kind)) in enumerate((inputs or {}).items(), 1):
-        if not key.isidentifier() or kind not in ('apfs', 'file', 'output'):
+    mounts, own = [], []
+    for key, (file, kind) in (inputs or {}).items():
+        if not key.isidentifier() or kind not in ('apfs', 'file', 'output', 'volume'):
             raise ValueError(f'invalid input {key}: {kind}')
-        device = f'/dev/vd{chr(ord("a") + index)}'
+        if kind == 'volume':
+            own += [f'mkdir -p /in/{key}', f'mount -t apfs -o ro,vol={int(file)} /dev/vda /in/{key}']
+            mounts.append(f'/in/{key}')
+            continue
+        device = f'/dev/vd{chr(ord("a") + len(disks))}'
         disks.append((file, kind == 'output'))
         if kind == 'apfs':
             lines += [f'mkdir -p /in/{key}', f'mount -t apfs -o ro {device} /in/{key}']
             mounts.append(f'/in/{key}')
         else:
             lines.append(f'export {key}={device}')
-    lines += [f'mount -t apfs -o {"readwrite" if writable else "ro"},vol={int(volume)} /dev/vda /m', 'cd /m', '(', script, ')',
-              'cd /', 'umount /m', *(f'umount {m}' for m in mounts)]
+    lines += [f'mount -t apfs -o {"readwrite" if writable else "ro"},vol={int(volume)} /dev/vda /m', *own, 'cd /m', '(', script,
+              ')', 'cd /', *(f'umount {m}' for m in reversed(mounts)), 'umount /m']
     return job(tools, name, '\n'.join(lines) + '\n', disks, log, ranges={0: window} if window else None, **options)
 
 

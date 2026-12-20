@@ -81,6 +81,7 @@ struct TestMetallibEntry {
     std::vector<uint8_t> bitcode;
     uint64_t overrideOffset = UINT64_MAX;
     uint64_t overrideSize = UINT64_MAX;
+    bool withSize = true;
 };
 
 static std::vector<uint8_t> makeTestMetallib(const std::vector<TestMetallibEntry> &items)
@@ -101,7 +102,8 @@ static std::vector<uint8_t> makeTestMetallib(const std::vector<TestMetallibEntry
             entry.insert(entry.end(), p, p + len);
         };
         appendTag("NAME", item.name, static_cast<uint16_t>(strlen(item.name) + 1));
-        appendTag("MDSZ", &mdsz, 8);
+        if (item.withSize)
+            appendTag("MDSZ", &mdsz, 8);
         const uint64_t offt[3] = {0, 0, bcOff};
         appendTag("OFFT", offt, 24);
         entry.insert(entry.end(), {'E', 'N', 'D', 'T'});
@@ -152,6 +154,27 @@ static void testExtractMetallibBitcode(void)
     assert(!nbExtractMetallibBitcode(badSz.data(), badSz.size(), "add_delta_3", &outBytes, &outLength));
     const std::vector<uint8_t> zeroSz = makeTestMetallib({{"add_delta_3", p1, 0, 0}});
     assert(!nbExtractMetallibBitcode(zeroSz.data(), zeroSz.size(), "add_delta_3", &outBytes, &outLength));
+    // Format 2.2: no MDSZ, so a module runs to the next module's start, the last to the section's end.
+    const std::vector<uint8_t> p2 = {0x42, 0x43, 0xc0, 0xde, 0x21, 0x22};
+    const std::vector<uint8_t> unsized = makeTestMetallib({{"first", p0, UINT64_MAX, UINT64_MAX, false},
+                                                           {"second", p1, UINT64_MAX, UINT64_MAX, false},
+                                                           {"third", p2, UINT64_MAX, UINT64_MAX, false}});
+    assert(nbExtractMetallibBitcode(unsized.data(), unsized.size(), "first", &outBytes, &outLength));
+    assert(outLength == p0.size() && memcmp(outBytes, p0.data(), p0.size()) == 0);
+    assert(nbExtractMetallibBitcode(unsized.data(), unsized.size(), "second", &outBytes, &outLength));
+    assert(outLength == p1.size() && memcmp(outBytes, p1.data(), p1.size()) == 0);
+    assert(nbExtractMetallibBitcode(unsized.data(), unsized.size(), "third", &outBytes, &outLength));
+    assert(outLength == p2.size() && memcmp(outBytes, p2.data(), p2.size()) == 0);
+}
+
+static void testLanguageStandard(void)
+{
+    assert(nbLanguageStandard(2, 2, false) == "-std=macos-metal2.2");
+    assert(nbLanguageStandard(2, 2, true) == "-std=ios-metal2.2");
+    assert(nbLanguageStandard(1, 1, false) == "-std=macos-metal1.1");
+    assert(nbLanguageStandard(3, 0, false) == "-std=metal3.0");
+    assert(nbLanguageStandard(3, 1, true) == "-std=metal3.1");
+    assert(nbLanguageStandard(4, 0, false) == "-std=metal4.0");
 }
 
 static void testResolveStitchedConstants(void)
@@ -277,6 +300,7 @@ int main(void)
     testExtractCompilerVersion();
     testParseCompilerReply();
     testExtractMetallibBitcode();
+    testLanguageStandard();
     testResolveStitchedConstants();
     testSerializeFunctionConstants();
     testBuildSpecializedFunctionRequest();
