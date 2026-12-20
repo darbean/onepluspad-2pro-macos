@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "VKeyPanelController.h"
+#import "VKeyOverlaySpace.h"
 #import "VKeyView.h"
 #import <QuartzCore/QuartzCore.h>
 
@@ -124,6 +125,7 @@ static VKeyNonActivatingPanel *makePanel(NSRect frame, NSView *rootView, NSWindo
     p.hasShadow = YES;
     p.hidesOnDeactivate = NO;
     p.canHide = NO;
+    p.canBecomeVisibleWithoutLogin = YES;
     // Set floatingPanel BEFORE level: AppKit's setFloatingPanel:YES resets level to NSFloatingWindowLevel.
     p.floatingPanel = YES;
     p.level = level;
@@ -180,11 +182,90 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     NSTimer *_autoHideTimer;
     NSUInteger _visibilityGeneration;
     NSUInteger _pendingCursorTaps;
+    VKeyOverlaySpace *_overlaySpace;
+    BOOL _loginPresentation;
+    NSPoint _loginOrigin;
+    BOOL _hasLoginOrigin;
+    NSPoint _loginFloatingOrigin;
+    BOOL _hasLoginFloatingOrigin;
 }
 @property (nonatomic, readwrite) BOOL visible;
 @end
 
 @implementation VKeyPanelController
+
+
+- (NSWindowLevel)panelLevel {
+    if (_loginPresentation) return MAX(NSScreenSaverWindowLevel, CGShieldingWindowLevel());
+    return NSScreenSaverWindowLevel;
+}
+
+- (NSArray<NSNumber *> *)overlayWindowNumbers {
+    NSMutableArray<NSNumber *> *numbers = [NSMutableArray array];
+    if (_mainPanel) {
+        NSInteger number = _mainPanel.windowNumber;
+        if (number > 0) [numbers addObject:@(number)];
+    }
+    if (_rightPanel && _mode == VKeyModeSplit) {
+        NSInteger number = _rightPanel.windowNumber;
+        if (number > 0) [numbers addObject:@(number)];
+    }
+    return numbers;
+}
+
+- (void)refreshLoginOverlay {
+    if (!_loginPresentation || !self.visible) return;
+    if (!_overlaySpace) _overlaySpace = [VKeyOverlaySpace new];
+    NSArray<NSNumber *> *numbers = [self overlayWindowNumbers];
+    if (numbers.count == 0) return;
+    if (![_overlaySpace activateWithWindows:numbers]) return;
+    _mainPanel.level = [self panelLevel];
+    _rightPanel.level = [self panelLevel];
+    [_mainPanel orderFrontRegardless];
+    if (_mode == VKeyModeSplit) [_rightPanel orderFrontRegardless];
+}
+
+- (void)deactivateOverlaySpace {
+    if (!_overlaySpace) return;
+    NSMutableArray<NSNumber *> *numbers = [NSMutableArray array];
+    if (_mainPanel.windowNumber > 0) [numbers addObject:@(_mainPanel.windowNumber)];
+    if (_rightPanel.windowNumber > 0) [numbers addObject:@(_rightPanel.windowNumber)];
+    [_overlaySpace deactivateWithWindows:numbers];
+}
+
+- (void)setLoginPresentation:(BOOL)login {
+    if (_loginPresentation == login) return;
+    _loginPresentation = login;
+    if (login) {
+        _hasLoginOrigin = NO;
+        _hasLoginFloatingOrigin = NO;
+        if (!_overlaySpace) _overlaySpace = [VKeyOverlaySpace new];
+        NSWindowLevel level = [self panelLevel];
+        _mainPanel.level = level;
+        _rightPanel.level = level;
+        _capsulePanel.level = level - 1;
+        [_capsulePanel orderOut:nil];
+        if (self.visible) {
+            [self layoutPanels];
+            [self refreshLoginOverlay];
+        }
+    } else {
+        [self deactivateOverlaySpace];
+        _hasLoginOrigin = NO;
+        _hasLoginFloatingOrigin = NO;
+        NSWindowLevel level = [self panelLevel];
+        _mainPanel.level = level;
+        _rightPanel.level = level;
+        _capsulePanel.level = level - 1;
+        if (self.visible) {
+            [self layoutPanels];
+            [_mainPanel orderFrontRegardless];
+            if (_mode == VKeyModeSplit) [_rightPanel orderFrontRegardless];
+            else [_rightPanel orderOut:nil];
+        }
+        [self updateCapsuleVisibility];
+    }
+}
 
 - (instancetype)initWithBridge:(VKeyHidBridge *)bridge {
     self = [super init];
@@ -317,26 +398,40 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     BOOL portrait = vis.size.height > vis.size.width;
 
-    _mainView.mode = _mode;
+    const VKeyMode layoutMode = _mode;
+    const VKeyLayer layoutLayer = _layerKind;
+    _mainView.mode = layoutMode;
     _mainView.side = 0;
-    _mainView.layerKind = _layerKind;
+    _mainView.layerKind = layoutLayer;
     _mainView.shortcutPage = _shortcutPage;
 
-    _rightView.mode = _mode;
+    _rightView.mode = layoutMode;
     _rightView.side = 1;
-    _rightView.layerKind = _layerKind;
+    _rightView.layerKind = layoutLayer;
     _rightView.shortcutPage = _shortcutPage;
 
     if (_mode == VKeyModeDocked) {
         CGFloat marginX = 12.0;
-        CGFloat marginY = 8.0;
         CGFloat w = MIN(vis.size.width - marginX * 2.0, 1360.0);
-        CGFloat h = portrait ? MIN(vis.size.height * 0.28, 340.0)
-                             : MIN(vis.size.height * 0.34, 320.0);
-        h = MAX(h, 240.0);
-        NSRect f = NSMakeRect(NSMidX(vis) - w * 0.5, NSMinY(vis) + marginY, w, h);
-        _mainView.handleHeight = 0;
-        [_mainPanel setFrame:f display:YES];
+        if (_loginPresentation) {
+            // Keep the docked keyboard above the bottom password field while
+            // preserving a draggable top handle on the lock/login screen.
+            CGFloat h = MIN(vis.size.height * 0.28, 320.0);
+            h = MAX(h, 220.0);
+            CGFloat bottomOffset = MIN(MAX(vis.size.height * 0.34, 200.0), vis.size.height * 0.42);
+            NSPoint origin = NSMakePoint(NSMidX(vis) - w * 0.5, NSMinY(vis) + bottomOffset);
+            if (_hasLoginOrigin) origin = clampOriginToScreen(_loginOrigin, NSMakeSize(w, h), vis);
+            _mainView.handleHeight = 18.0;
+            _rightView.handleHeight = 16.0;
+            [_mainPanel setFrame:NSMakeRect(origin.x, origin.y, w, h) display:YES];
+        } else {
+            CGFloat h = portrait ? MIN(vis.size.height * 0.28, 340.0)
+                                 : MIN(vis.size.height * 0.34, 320.0);
+            h = MAX(h, 240.0);
+            NSRect f = NSMakeRect(NSMidX(vis) - w * 0.5, NSMinY(vis) + 8.0, w, h);
+            _mainView.handleHeight = 0;
+            [_mainPanel setFrame:f display:YES];
+        }
         [_mainView rebuildLayout];
     } else if (_mode == VKeyModeFloating) {
         CGFloat maxW = MIN(vis.size.width - 20.0, 1180.0);
@@ -346,11 +441,24 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
         w = MIN(MAX(w, 360.0), maxW);
         h = MIN(MAX(h, 190.0), maxH);
         _floatingSize = NSMakeSize(w, h);
-        NSPoint o = _hasFloatingOrigin
-                  ? _floatingOrigin
-                  : NSMakePoint(NSMidX(vis) - w * 0.5, NSMinY(vis) + 60.0);
-        o = clampOriginToScreen(o, NSMakeSize(w, h), vis);
-        _floatingOrigin = o;
+        NSPoint o;
+        if (_loginPresentation) {
+            if (_hasLoginFloatingOrigin) {
+                o = _loginFloatingOrigin;
+            } else {
+                CGFloat bottomOffset = MIN(MAX(vis.size.height * 0.34, 200.0), vis.size.height * 0.42);
+                o = NSMakePoint(NSMidX(vis) - w * 0.5, NSMinY(vis) + bottomOffset);
+            }
+            o = clampOriginToScreen(o, NSMakeSize(w, h), vis);
+            _loginFloatingOrigin = o;
+            _hasLoginFloatingOrigin = YES;
+        } else {
+            o = _hasFloatingOrigin
+              ? _floatingOrigin
+              : NSMakePoint(NSMidX(vis) - w * 0.5, NSMinY(vis) + 60.0);
+            o = clampOriginToScreen(o, NSMakeSize(w, h), vis);
+            _floatingOrigin = o;
+        }
         _mainView.handleHeight = 18.0;
         [_mainPanel setFrame:NSMakeRect(o.x, o.y, w, h) display:YES];
         [_mainView rebuildLayout];
@@ -381,6 +489,10 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
 }
 
 - (void)updateCapsuleVisibility {
+    if (_loginPresentation) {
+        [_capsulePanel orderOut:nil];
+        return;
+    }
     BOOL silenced = _externalKeyboard && _silenceOnExternal;
     if (_bridge.hidConnected && !self.visible && _showCapsuleWhenHidden && !silenced) {
         NSScreen *scr = [self activeScreen];
@@ -404,9 +516,12 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     [self saveState];
     if (self.visible) {
         [self layoutPanels];
+        _mainPanel.level = [self panelLevel];
+        _rightPanel.level = [self panelLevel];
         [_mainPanel orderFrontRegardless];
         if (_mode == VKeyModeSplit) [_rightPanel orderFrontRegardless];
         else [_rightPanel orderOut:nil];
+        if (_loginPresentation) [self refreshLoginOverlay];
     }
 }
 
@@ -448,8 +563,8 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     BOOL wasVisible = self.visible;
     [self applyTheme];
     [self layoutPanels];
-    _mainPanel.level = NSScreenSaverWindowLevel;
-    _rightPanel.level = NSScreenSaverWindowLevel;
+    _mainPanel.level = [self panelLevel];
+    _rightPanel.level = [self panelLevel];
     self.visible = YES;
     if (!wasVisible) {
         _visibilityGeneration++;
@@ -485,6 +600,10 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
         if (_mode == VKeyModeSplit) [_rightPanel orderFrontRegardless];
         else [_rightPanel orderOut:nil];
     }
+    if (_loginPresentation) {
+        _mainPanel.level = [self panelLevel];
+        [self refreshLoginOverlay];
+    }
     [self updateCapsuleVisibility];
 }
 
@@ -493,15 +612,19 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
 }
 
 - (void)raiseIfVisible {
+    if (_loginPresentation) {
+        if (self.visible) [self refreshLoginOverlay];
+        return;
+    }
     if (self.visible) {
-        _mainPanel.level = NSScreenSaverWindowLevel;
+        _mainPanel.level = [self panelLevel];
         [_mainPanel orderFrontRegardless];
         if (_mode == VKeyModeSplit) {
-            _rightPanel.level = NSScreenSaverWindowLevel;
+            _rightPanel.level = [self panelLevel];
             [_rightPanel orderFrontRegardless];
         }
     } else if (_capsulePanel.isVisible) {
-        _capsulePanel.level = NSScreenSaverWindowLevel - 1;
+        _capsulePanel.level = [self panelLevel] - 1;
         [_capsulePanel orderFrontRegardless];
     }
 }
@@ -574,6 +697,16 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
 }
 
 - (void)handleEditableFocus:(BOOL)editable secure:(BOOL)secure autoPopupEnabled:(BOOL)autoPopup newFocus:(BOOL)newFocus {
+    if (_loginPresentation) {
+        if (editable) {
+            _manualDismissed = NO;
+            [_autoHideTimer invalidate];
+            _autoHideTimer = nil;
+            if (!self.visible) [self showAutomatic:YES];
+            else [self raiseIfVisible];
+        }
+        return;
+    }
     if (!autoPopup && !secure) return;
     if (_externalKeyboard && _silenceOnExternal) return;
     if (editable) {
@@ -612,6 +745,7 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
 }
 
 - (void)teardown {
+    if (_loginPresentation) [self deactivateOverlaySpace];
     [_autoHideTimer invalidate];
     _autoHideTimer = nil;
     _visibilityGeneration++;
@@ -802,6 +936,30 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     (void)view;
     NSScreen *scr = [self activeScreen];
     NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    if (_loginPresentation) {
+        if (_mode == VKeyModeSplit) {
+            NSPoint lo = _mainPanel.frame.origin;
+            NSPoint ro = _rightPanel.frame.origin;
+            CGFloat ny = lo.y + delta.y;
+            ny = MIN(MAX(ny, NSMinY(vis) + 6.0), NSMaxY(vis) - _mainPanel.frame.size.height - 6.0);
+            [_mainPanel setFrameOrigin:NSMakePoint(lo.x, ny)];
+            [_rightPanel setFrameOrigin:NSMakePoint(ro.x, ny)];
+            _splitBottomOffset = ny - NSMinY(vis);
+        } else if (_mode == VKeyModeFloating) {
+            NSPoint o = _mainPanel.frame.origin;
+            o = clampOriginToScreen(NSMakePoint(o.x + delta.x, o.y + delta.y), _mainPanel.frame.size, vis);
+            [_mainPanel setFrameOrigin:o];
+            _loginFloatingOrigin = o;
+            _hasLoginFloatingOrigin = YES;
+        } else {
+            NSPoint o = _mainPanel.frame.origin;
+            o = clampOriginToScreen(NSMakePoint(o.x + delta.x, o.y + delta.y), _mainPanel.frame.size, vis);
+            [_mainPanel setFrameOrigin:o];
+            _loginOrigin = o;
+            _hasLoginOrigin = YES;
+        }
+        return;
+    }
     if (_mode == VKeyModeFloating) {
         NSPoint o = _mainPanel.frame.origin;
         o = clampOriginToScreen(NSMakePoint(o.x + delta.x, o.y + delta.y), _mainPanel.frame.size, vis);
@@ -852,9 +1010,14 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
         top = MIN(MAX(top, bottom + minH), bottom + maxH);
     }
     NSRect nf = NSMakeRect(left, bottom, right - left, top - bottom);
-    _floatingOrigin = nf.origin;
+    if (_loginPresentation) {
+        _loginFloatingOrigin = nf.origin;
+        _hasLoginFloatingOrigin = YES;
+    } else {
+        _floatingOrigin = nf.origin;
+        _hasFloatingOrigin = YES;
+    }
     _floatingSize = nf.size;
-    _hasFloatingOrigin = YES;
     _hasFloatingSize = YES;
     [_mainPanel setFrame:nf display:YES];
     [_mainView rebuildLayout];

@@ -13,7 +13,7 @@ from project_identity import bundle
 
 APP_CONFIG = {'copyright': ''}
 C_SOURCES = ('VKeyLayout',)
-OBJC_SOURCES = ('VKeyHidBridge', 'VKeyView', 'VKeyPanelController', 'main')
+OBJC_SOURCES = ('VKeyHidBridge', 'VKeyView', 'VKeyOverlaySpace', 'VKeyPanelController', 'main')
 
 
 def build(work):
@@ -43,6 +43,8 @@ def build(work):
     ent.write_bytes(plistlib.dumps({
         'com.apple.developer.hid.virtual.device': True,
         'com.apple.private.tcc.allow': ['kTCCServiceAccessibility'],
+        'com.apple.private.SkyLight.accessibility.ui': True,
+        'com.apple.private.accessibility.secureTap': True,
     }))
 
     info = {
