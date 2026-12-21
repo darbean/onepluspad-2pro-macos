@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+--- a/App.swift
++++ b/App.swift
+@@ -20,4 +20,25 @@
+   var active: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+   var permitted = { CGPreflightPostEventAccess() }
++  var requestAccess = { CGRequestPostEventAccess() }
++  enum Connection: Equatable { case connected, denied, reconnect, noTarget }
++
++  // Called only for a user-initiated connection, never from the key delivery path.
++  func connect(to candidate: pid_t?) -> Connection {
++    target = nil
++    guard let pid = candidate, pid > 0, pid != getpid(), active() == pid else {
++      return .noTarget
++    }
++    guard permitted() else {
++      // A system prompt may change the frontmost app. Never bind across it.
++      let requested = requestAccess()
++      let granted = permitted()
++      NSLog("ErhaiKeyboard PostEvent request=%d preflight=%d", requested ? 1 : 0, granted ? 1 : 0)
++      return granted ? .reconnect : .denied
++    }
++    guard active() == pid else { return .noTarget }
++    target = pid
++    return .connected
++  }
++
+   var post: (CGEvent, pid_t) -> Void = { $0.postToPid($1) }
+   var blocked: () -> Void = {}
+@@ -149,15 +170,23 @@
+     keys.resetAllInputState(sendClear: true)
+     link.title = "连接"
+-    message = CGPreflightPostEventAccess() ? "先点目标文本框，再点连接" : "请在辅助功能中允许此 App"
++    message = bridge.permitted() ? "先点目标文本框，再点连接" : "点连接申请发键权限"
+   }
+   @objc func connect() {
+-    let was = bridge.target
++    let wasConnected = bridge.target != nil
+     disconnect()
+-    guard was == nil, CGPreflightPostEventAccess(), let a = NSWorkspace.shared.frontmostApplication,
+-      a.processIdentifier != getpid(), a.activationPolicy == .regular
+-    else { return }
+-    bridge.target = a.processIdentifier
+-    link.title = "断开"
+-    message = "已连接 · " + (a.localizedName ?? "前台应用")
++    guard !wasConnected else { return }
++    let app = NSWorkspace.shared.frontmostApplication
++    let candidate = app?.activationPolicy == .regular ? app?.processIdentifier : nil
++    switch bridge.connect(to: candidate) {
++    case .noTarget:
++      message = "请先点要输入的文稿"
++    case .denied:
++      message = "发键未获准，请检查辅助功能授权后重连"
++    case .reconnect:
++      message = "已获准，请回到文稿重新连接"
++    case .connected:
++      link.title = "断开"
++      message = "已连接 · " + (app?.localizedName ?? "前台应用")
++    }
+   }
+   @objc func mode() {
+--- a/Test.swift
++++ b/Test.swift
+@@ -5,4 +5,36 @@
+   @MainActor static func main() {
+     _ = NSApplication.shared
++    let gate = OPDTouchBridge()
++    gate.post = { _, _ in preconditionFailure("unexpected delivery") }
++    let editor: pid_t = getpid() == 100 ? 101 : 100
++    var foreground: pid_t? = editor
++    var allowed = false
++    var requests = 0
++    gate.active = { foreground }
++    gate.permitted = { allowed }
++    gate.requestAccess = { requests += 1; return false }
++    precondition(gate.connect(to: nil) == .noTarget)
++    precondition(gate.connect(to: getpid()) == .noTarget)
++    precondition(gate.connect(to: editor + 1) == .noTarget)
++    gate.tap(0)
++    precondition(requests == 0)
++    precondition(gate.connect(to: editor) == .denied)
++    precondition(gate.target == nil && requests == 1)
++    gate.requestAccess = {
++      requests += 1
++      foreground = nil
++      allowed = true
++      return true
++    }
++    precondition(gate.connect(to: editor) == .reconnect)
++    precondition(gate.target == nil && requests == 2)
++    gate.tap(0)
++    foreground = editor
++    precondition(gate.connect(to: editor) == .connected)
++    precondition(gate.target == editor && requests == 2)
++    allowed = false
++    gate.tap(0)
++    precondition(requests == 2)
++
+     let b = OPDTouchBridge()
+     b.active = { 100 }
+--- a/Info.plist
++++ b/Info.plist
+@@ -5,6 +5,6 @@
+ <key>CFBundleExecutable</key><string>ErhaiKeyboard</string>
+ <key>CFBundlePackageType</key><string>APPL</string>
+-<key>CFBundleVersion</key><string>1</string>
+-<key>CFBundleShortVersionString</key><string>0.1.0</string>
++<key>CFBundleVersion</key><string>2</string>
++<key>CFBundleShortVersionString</key><string>0.1.1</string>
+ <key>LSMinimumSystemVersion</key><string>14.0</string>
+ <key>LSUIElement</key><true/>
+--- a/build.sh
++++ b/build.sh
+@@ -9,9 +9,9 @@
+ cp OPPO-LICENSE.txt "$app/Contents/Resources/"
+ cp Info.plist "$app/Contents/"
+ common=(-target arm64-apple-macosx14.0 App.swift Context.swift OPD*.swift)
+-swiftc "${common[@]}" Test.swift -o "$tmp/test"
++swiftc -j 1 -num-threads 1 "${common[@]}" Test.swift -o "$tmp/test"
+ "$tmp/test"
+-swiftc "${common[@]}" Main.swift -o "$app/Contents/MacOS/ErhaiKeyboard"
++swiftc -j 1 -num-threads 1 "${common[@]}" Main.swift -o "$app/Contents/MacOS/ErhaiKeyboard"
+ codesign --force --sign - "$app"
+ codesign --verify --strict "$app"
+ if [[ "${1:-}" == "--smoke" ]]; then "$app/Contents/MacOS/ErhaiKeyboard" --smoke; fi
