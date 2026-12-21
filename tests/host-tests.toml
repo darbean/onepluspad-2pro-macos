@@ -391,6 +391,15 @@ c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 '''
 
 [[test]]
+name = "dp-d3"
+paths = ["drivers/soc/dp/"]
+run = '''
+python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
+c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -Idrivers/soc/display/Sm8750Dpu -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/include -I"$OUT" drivers/soc/dp/tests/dp_d3_host.cpp drivers/soc/dp/DpAuxEngine.cpp drivers/soc/dp/DpComboPhy.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "dp-host"
 paths = ["drivers/soc/dp/"]
 run = '''
