@@ -10,11 +10,18 @@
 //              own clock gates, the QMP DP half behind the PHY's power/clock gate, the DPU's DP side behind the MDSS gate; every
 //              MMIO access is a load, no store) and D2 port-event logging on the worker thread: each decoded notification's
 //              changes and what a plug would program (logged, never written).
-// Other arguments: sm8750-dp-survey=0 (no survey: no MMIO at all), sm8750-dp-raw=N (bytes of the first N notifications logged,
-// default 16, max 1000), sm8750-dp-delay=S (wait S s before the survey, max 600).
+// sm8750-dp=2: D3/D4 (with sm8750-dp-train=1, the default at level 2): on a DP HPD event the worker takes the shared combo-PHY
+//              route (WCD9395-USBSS via ErhaiPump, QMP DP PHY, DISPCC AUX/LINK clocks), reads DPCD/EDID and trains the link with
+//              DpAuxEngine; on HPD loss or exit it stops mainlink/AUX and restores the USB route. Pin C/E 4-lane (DP only) is the
+//              supported live route; D/F (USB3+DP) requires an already trained USB3 PHY and is refused otherwise. No DPU stream or
+//              second display yet: this level ends at a trained link and the admitted EDID modes in the log.
+// Other arguments: sm8750-dp-survey=0 (no survey: no MMIO at all), sm8750-dp-train=0 (disarm D3/D4 at level 2),
+// sm8750-dp-live=0 (refuse live routes), sm8750-dp-raw=N (bytes of the first N notifications logged, default 16, max 1000),
+// sm8750-dp-delay=S (wait S s before the survey, max 600).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -24,11 +31,15 @@
 #include <Sm8750Irq.h>
 #include "DpPort.h"
 #include "DpSurvey.h"
+#include "DpAuxEngine.h"
+#include "DpExternalModes.h"
+#include "DpSm8750Kernel.h"
+#include "DpSleepGate.h"
 
 namespace {
 
 struct Args {
-    uint32_t level, survey, raw, delay;
+    uint32_t level, survey, raw, delay, train, live;
     bool hwGatedAhb;
 };
 Args gArgs;
@@ -43,7 +54,9 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 void readArgs()
 {
     gArgs.level = bootArg("sm8750-dp", 0);
-    if (gArgs.level > 1) gArgs.level = 1;   // only D1/D2 are built in this cut; higher levels behave as read-only
+    if (gArgs.level > 2) gArgs.level = 2;   // levels above 2 (DPU stream/second display) are not built in this cut
+    gArgs.train = gArgs.level > 1 ? bootArg("sm8750-dp-train", 1) : 0;
+    gArgs.live = bootArg("sm8750-dp-live", 1);
     gArgs.survey = bootArg("sm8750-dp-survey", 1);
     gArgs.raw = bootArg("sm8750-dp-raw", 16);
     if (gArgs.raw > 1000) gArgs.raw = 1000;
@@ -62,6 +75,24 @@ void note(const char *fmt, ...)
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     IOLog("Sm8750Dp: %s\n", line);
+}
+
+uint64_t nowMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+
+bool dpSleepBlocked()
+{
+    if (bootArg("sm8750-sleep", 0) != 1) return false;
+    bool disabled = false;
+    IOService *root = IOService::getPMRootDomain();
+    OSObject *value = root ? root->copyProperty("SleepDisabled") : nullptr;
+    disabled = value == kOSBooleanTrue;
+    if (value) value->release();
+    return sm8750dp::sleepGateRefuses(true, false, false, disabled);
 }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
@@ -296,6 +327,11 @@ class Sm8750Dp : public IOService {
     bool fSurveyDone, fResurveyed;
     uint32_t fEvents, fInvalid;
     char fSurveySummary[160];
+    bool fTrainingAvailable;
+    sm8750dp::DpTrainingEvents fTrainingEvents;
+    unsigned fRestoreRetries;
+    uint64_t fRestoreDue;
+    uint32_t fRestoreLogged;
 
     static void event(void *ctx, const Sm8750PortEvent *raw)
     {
@@ -343,6 +379,7 @@ class Sm8750Dp : public IOService {
         }
         auto &s = logPorts[e.port];
         const sm8750dp::PortStep step = sm8750dp::portStep(s, e);
+        if (fTrainingAvailable) fTrainingEvents.submit(e);
         const sm8750dp::PinInfo pin = sm8750dp::pinInfo(e.pin);
         note("port %u: SVID 0x%04x%s, mux %u (%s), orientation %s, pin %c, HPD %s%s; %u events, %u plugs, %u unplugs, %u IRQ_HPD",
              e.port, e.svid, e.dp ? " DisplayPort" : "", e.mux, sm8750dp::muxName(e.mux), sm8750dp::orientationName(e.orientation),
@@ -389,6 +426,100 @@ class Sm8750Dp : public IOService {
         }
     }
 
+    unsigned liveLevel()
+    {
+        if (!fTrainingAvailable || !gArgs.train || !gArgs.live) return 0;
+        if (dpSleepBlocked()) return 0;
+        return 2;
+    }
+
+    void trainEvent(const sm8750dp::PortEvent &e, const sm8750dp::DpTrainingTicket &ticket, sm8750dp::DpAuxEngine &aux)
+    {
+        const unsigned level = liveLevel();
+        aux.setStage(level);
+        if (!level) {
+            if (aux.active()) {
+                if (!aux.close()) {
+                    fRestoreRetries = 3;
+                    fRestoreDue = nowMs() + 100;
+                }
+            }
+            aux.forget();
+            note("D3: live route refused (%s)", !gArgs.live ? "sm8750-dp-live=0" : !gArgs.train ? "sm8750-dp-train=0" : "system sleep enabled without a sleep gate");
+            return;
+        }
+        sm8750dp::DpDiscovery result;
+        const auto status = aux.trainingEvent(gArgs.train, e, ticket, result);
+        const char *name = "other";
+        switch (status) {
+            case sm8750dp::DpDiscoveryStatus::Trained: name = "trained"; break;
+            case sm8750dp::DpDiscoveryStatus::HpdLost: name = "HPD lost"; break;
+            case sm8750dp::DpDiscoveryStatus::RouteError: name = "route error"; break;
+            case sm8750dp::DpDiscoveryStatus::CapsError: name = "receiver caps error"; break;
+            case sm8750dp::DpDiscoveryStatus::EdidError: name = "EDID error"; break;
+            case sm8750dp::DpDiscoveryStatus::TrainError: name = "link training error"; break;
+            case sm8750dp::DpDiscoveryStatus::Disconnected: name = "disconnected, route restored"; break;
+            case sm8750dp::DpDiscoveryStatus::TopologyError: name = "branch topology not supported"; break;
+            case sm8750dp::DpDiscoveryStatus::Probed: name = "probed"; break;
+            case sm8750dp::DpDiscoveryStatus::Ignored: name = "ignored"; break;
+        }
+        if (status == sm8750dp::DpDiscoveryStatus::Trained) {
+            const sm8750dp::DpExternalModes modes =
+                sm8750dp::buildDpExternalModes(result.edid, result.training.link, sm8750dp::DpPixelFormat::Rgb8);
+            note("D3: CR/EQ and alignment, %u lanes at %u kHz after %u attempts; DPCD %#x, EDID %u blocks, %u RGB8 timings, audio %s",
+                 result.training.link.lanes, result.training.link.rateKhz, result.training.attempts, result.caps.revision,
+                 1u + result.edid.extensionCount, unsigned(modes.count), result.edid.hasAudio() ? "yes" : "no");
+            for (size_t i = 0; i < modes.count && i < 8; ++i) {
+                const auto &t = modes.modes[i];
+                note("D3: mode %zu: %ux%u@%u.%03u Hz (pixel %u kHz, timing id %u)", i, t.horizontal.active, t.vertical.active,
+                     t.refresh16_16 >> 16, ((t.refresh16_16 & 0xffffu) * 1000u) >> 16, t.pixelHz / 1000u, modes.timingId(i));
+            }
+            setProperty("sm8750-dp-link", "trained");
+        } else if (status != sm8750dp::DpDiscoveryStatus::Ignored) {
+            note("D3: %s (EDID read %u, parse %u, training %u, AUX %u, caps retries %u)%s", name, unsigned(result.edidRead),
+                 unsigned(result.edidParse), unsigned(result.training.status), unsigned(result.training.auxStatus),
+                 unsigned(result.capsRetries), result.restorePending ? ", shared route restore pending" : "");
+        }
+        if (aux.restorePending()) {
+            fRestoreRetries = 3;
+            fRestoreDue = nowMs() + 100;
+        } else {
+            fRestoreRetries = 0;
+            fRestoreDue = 0;
+        }
+    }
+
+    void serviceTraining(sm8750dp::DpAuxEngine &aux)
+    {
+        if (!fTrainingAvailable) return;
+        sm8750dp::PortEvent e;
+        uint32_t generation = 0;
+        while (fTrainingEvents.take(e, generation)) {
+            const sm8750dp::DpTrainingTicket ticket = fTrainingEvents.ticket(generation);
+            trainEvent(e, ticket, aux);
+        }
+        if (fRestoreDue && nowMs() >= fRestoreDue) {
+            const bool restored = aux.close();
+            if (restored) note("D3: shared route restored on retry");
+            if (!restored) {
+                if (fRestoreRetries) fRestoreRetries--;
+                if (!fRestoreRetries) {
+                    note("D3: shared route restore retry limit reached, lease retained");
+                    fRestoreDue = 0;
+                } else {
+                    fRestoreDue = nowMs() + 100;
+                }
+            } else {
+                fRestoreDue = 0;
+                fRestoreRetries = 0;
+            }
+        }
+        if (fRestoreLogged != (aux.restorePending() ? 1u : 0u)) {
+            fRestoreLogged = aux.restorePending() ? 1u : 0u;
+            if (fRestoreLogged) note("D3: shared route restore pending");
+        }
+    }
+
     void run()
     {
         if (gArgs.delay && gArgs.survey) {
@@ -397,6 +528,12 @@ class Sm8750Dp : public IOService {
         }
         if (gArgs.survey) runSurvey("survey done");
         else note("no survey (sm8750-dp-survey=0: no MMIO at all)");
+        fTrainingAvailable = gArgs.level >= 2 && gArgs.train && sm8750dp::dpBoardCombo().mode() == sm8750dp::DpComboMode::UsbOnly;
+        if (gArgs.level >= 2) {
+            note("D3: SM8750 combo-PHY provider %s", fTrainingAvailable ? "armed, awaiting a DisplayPort HPD event (nothing is written until one arrives)"
+                                                                      : "disarmed (sm8750-dp-train=0)");
+        }
+        sm8750dp::DpAuxEngine aux(gArgs.level, fTrainingAvailable ? &sm8750dp::dpBoardCombo() : nullptr);
         for (;;) {
             const uint32_t seen = gWake.now();
             bool drained = false;
@@ -409,6 +546,7 @@ class Sm8750Dp : public IOService {
                 handleEvent(raw);
                 drained = true;
             }
+            serviceTraining(aux);
             if (drained) continue;
             gWake.wait(seen, 1000);
         }
@@ -429,10 +567,11 @@ public:
         if (sm8750_port_events(&client, this) < 0) return false;
         retain(); // PortEvents has no unregister API; callback owner is resident.
         if (gArgs.level >= 1) {
-            note("start: sm8750-dp=%u%s: read-only: %s the port events (D2: needs Sm8750Power's DSP events); nothing is written",
-                 gArgs.level, gArgs.survey ? "" : " (survey=0)",
+            note("start: sm8750-dp=%u%s%s: %s the port events (D2: needs Sm8750Power's DSP events); %s",
+                 gArgs.level, gArgs.survey ? "" : " (survey=0)", gArgs.level >= 2 && gArgs.train ? ", D3/D4 live training requested" : "",
                  gArgs.survey ? "the D1 survey (DP controller, QMP DP half, the DPU's DP side, each block behind its clock gate), then"
-                              : "no survey, only");
+                              : "no survey, only",
+                 gArgs.level >= 2 && gArgs.train ? "a DP HPD event will take the combo-PHY route and train the link" : "nothing is written");
             thread_t t = nullptr;
             if (kernel_thread_start(&Sm8750Dp::thread, this, &t) == KERN_SUCCESS) {
                 retain(); // the worker lives for the boot

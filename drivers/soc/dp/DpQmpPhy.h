@@ -1,23 +1,23 @@
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Data-only PHY selection. dp-phy-tables.py generates DpQmpTables.h.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SM8750 PHY table selection. The host runner generates DpQmpTables.h.
 #pragma once
 #include "DpLinkTrain.h"
 #include "DpQmpTables.h"
 
 namespace sm8750dp {
 
-static_assert(sm8750_dp_qmp_sm8750_max_mbps * 100u == kSm8750DpMaxRateKhz);
+static_assert(sm8750_dp_qmp_sm8750_max_mbps * 100u == kDpHbr3Khz);
 
 struct DpQmpPhySettings {
   const Sm8750DpQmpRate *rate = nullptr;
   uint8_t swing = 0, preemphasis = 0;
 };
 
-constexpr bool lookupDpQmpPhy(uint32_t rateKhz, DpDrive drive, DpQmpPhySettings &out)
+constexpr bool lookupDpQmpPhy(uint32_t rateKhz, DpDrive drive, DpQmpPhySettings &out,
+                             uint32_t sourceMaxRateKhz = kSm8750DpMaxRateKhz)
 {
   out = {};
-  if (!validDpLink({rateKhz, 1}) || rateKhz > kSm8750DpMaxRateKhz ||
+  if (!validDpLink({rateKhz, 1}) || rateKhz > sourceMaxRateKhz ||
       drive.swing > 3 || drive.preemphasis > 3 - drive.swing)
     return false;
 

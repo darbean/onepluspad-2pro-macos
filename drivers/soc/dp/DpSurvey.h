@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Origin: UniXNU-xiaomipad8pro (package/PianoDp/DpSurvey.h), main db63836a; renamed for the Erhai port.
 // Sm8750Dp D1: the read-only survey of the DisplayPort path: what is read, behind which gate, and what the readings say. Portable (host
-// tests in tests/dp_d1_host.cpp): every hardware access goes through Load, a function of a physical address returning the 32-bit word
+// tests in tests/dp_host.cpp): every hardware access goes through Load, a function of a physical address returning the 32-bit word
 // there. There is no store anywhere in this file, so the survey cannot write to the hardware.
 //
 // Order and gates (docs/drivers/displayport.md D1). A load from an unclocked block can stall the bus or reset the SoC (msm's own DP
@@ -14,6 +13,8 @@
 //       rule) DP_COM, the USB3 PCS words it reads, and the DP half's version, power-down, mode, status and AUX configuration words;
 //   (5) the DPU's DP side with the MDSS gate open: every CTL (so the panel's path is known), every LM, MERGE_3D 0..3, INTF0 and INTF3,
 //       the TOP interface and interrupt words (msm's snapshot reads all of them with only the MDSS clocks on);
+//   (6) the TLMM words of the Type-C orientation line and the DIO4485's I2C pins (an always-on block); the DIO4485 itself is not read
+//       (an I2C read needs the pins taken: writes).
 #pragma once
 #include <stdint.h>
 #include "DpHw.h"

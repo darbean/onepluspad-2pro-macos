@@ -1,6 +1,21 @@
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8750 DisplayPort register model.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Sm8750Dp: the hardware facts of piano's USB-C DisplayPort path (SM8750: the DP controller at af54000, the DP half of the QMP USB3/DP
+// combo PHY at 88e8000, the DSP's USB-C port notifications, the DIO4485 SBU switch), each with its source. Every number here is a fact
+// read from a source, never code:
+//   DT     the piano boot DT (out/inputs/piano-boot.dtb): displayport-controller@af54000, clock-controller@af00000, phy@88e8000
+//   msm    the Ubuntu piano kernel (piano/dev 7f8d6bed, GPL-2.0, read as the specification only): drivers/gpu/drm/msm/dp/dp_reg.h,
+//          dp_ctrl.c, dp_display.c; drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c (dpu_kms_mdp_snapshot)
+//   qmp    the same kernel: drivers/phy/qualcomm/phy-qcom-qmp-combo.c (qmp_combo_offsets_v8, sm8750_usb3dpphy_cfg, the v8 register
+//          layout, qmp_combo_typec_mux_set, qmp_v456_configure_dp_phy), phy-qcom-qmp-dp-phy.h, phy-qcom-qmp-dp-phy-v6.h,
+//          phy-qcom-qmp-qserdes-com-v8.h
+//   cc     the same kernel: drivers/clk/qcom/dispcc-sm8750.c, clk-rcg2.c
+//   glink  the same kernel: drivers/soc/qcom/pmic_glink_altmode.c (struct usbc_notify, the callback and the worker)
+//   fsa    the same kernel: drivers/usb/typec/mux/fsa4480.c (fsa4480_set)
+// The shared facts are included, not copied: the DPU's (package/Sm8750Dpu/DpuHw.h: MDP base, CTL/LM/INTF/MERGE_3D offsets, DISPCC's
+// MDSS words) and the USB side's (package/Sm8750UsbHost/UsbHostHw.h: the QMP base, DP_COM, the GCC PHY clocks, the TLMM pins).
+// docs/drivers/displayport.md section 2 has the same facts with their state (verified / inferred / needs-boot).
+// data/dp/ supplies the PHY tuning values to the injectable register engine.
+// The live Sm8750Dp survey uses the register facts for reads.
 #pragma once
 #include <stdint.h>
 
@@ -30,7 +45,7 @@ constexpr uint32_t kAuxHpdCtrl = 0x00, kAuxHpdIntStatus = 0x04, kAuxHpdIntMask =
                    kAuxStatus = 0x44;
 constexpr uint32_t kAuxDataNeverRead = 0x34, kAuxHpdAckNeverRead = 0x08;
 // link (msm dp_reg.h): MAINLINK_CTRL bit 0 enable, bit 1 reset; STATE_CTRL TPS1..4 bits 0..3, bit 7 SEND_VIDEO, bit 8 PUSH_IDLE;
-// CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 10:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
+// CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 9:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
 constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkTotalHorVer = 0x1c,
                    kLinkActiveHorVer = 0x28, kLinkMisc = 0x2c, kLinkLaneMap = 0x38, kLinkMainlinkReady = 0x40, kLinkLevels = 0x44,
                    kLinkTu = 0x4c;
@@ -54,7 +69,7 @@ constexpr uint32_t kRcgRootOff = 1u << 31;
 // DP_PHY +0x3c00. DP_PHY (phy-qcom-qmp-dp-phy.h): REVISION_ID0..3 +0x00..+0x0c, CFG +0x10, CFG_1 +0x14, PD_CTL +0x18, MODE +0x1c,
 // AUX_CFG0..9 +0x20..+0x44; the v6 words sm8750's layout names (qmp_v8_usb3phy_regs_layout: QSERDES_V6_DP_PHY_*): VCO_DIV +0x70,
 // AUX_INTERRUPT_STATUS +0xe0, STATUS +0xe4. The DP serdes' status words (QSERDES_V8_COM_*): CMN_STATUS +0x2c8, C_READY_STATUS +0x2f0.
-// Register access needs the PHY's power domain and its aux and com_aux clocks.
+// Register access needs the PHY's power domain and its aux and com_aux clocks (Sm8750UsbHost's rule, UsbHostSurvey.h phyOn).
 constexpr uint32_t kQmpDpSerdes = 0x3000, kQmpDpTxA = 0x3400, kQmpDpTxB = 0x3800, kQmpDpPhy = 0x3c00;
 constexpr uint32_t kDpPhyRevision0 = 0x00, kDpPhyCfg = 0x10, kDpPhyCfg1 = 0x14, kDpPhyPdCtl = 0x18, kDpPhyMode = 0x1c,
                    kDpPhyAuxCfg0 = 0x20, kDpPhyVcoDiv = 0x70, kDpPhyAuxIntStatus = 0xe0, kDpPhyStatus = 0xe4;
@@ -83,15 +98,24 @@ constexpr unsigned kIntfDp = 0, kIntfDpMst = 3;
 // then port_idx @12, orientation @13 (0 normal, 1 reverse, else none), mux_ctrl @14 (0 no connection, 1 USB3 only, 2 DP 4 lanes, 3 USB3
 // + DP, 4 tunnelling), res @15, vid @16 (le16), svid @18 (le16), the extended data @20 (DP: 5:0 pin assignment 0 HPD_OUT, 1 A .. 6 F,
 // bit 6 HPD state, bit 7 IRQ_HPD; tunnelling: 2:0 USB speed, 5:3 cable type, 6 rounded, 7 power limited), reserved @28: 32 bytes,
-// and Linux takes only exactly 32. Three ports (PMIC_GLINK_MAX_PORTS); the tablet's one connector is port 0. Linux's worker: orientation to the switch; SVID DP with mux "no connection" = the safe state (an HPD-low report),
+// and Linux takes only exactly 32. Three ports (PMIC_GLINK_MAX_PORTS); piano's connector is port 0, the other two are acknowledged
+// only (pan_ack). Linux's worker: orientation to the switch; SVID DP with mux "no connection" = the safe state (an HPD-low report),
 // else the pin assignment (mode = pin - 1, at most F) to the mux and the HPD state to the DRM bridge; other SVIDs by mux: tunnelling
-// TBT/USB4, USB3 only, none = safe; then the acknowledgement.
+// TBT/USB4, USB3 only, none = safe; then the acknowledgement (Sm8750Power sends it).
 constexpr uint32_t kPanOwner = 0x800c, kPanNotify = 0x16, kNotifyBytes = 32, kPorts = 3;
-constexpr uint16_t kSvidDp = 0xff01;
+constexpr uint16_t kSvidDp = 0xff01, kSvidTbt = 0x8087;
 enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kMuxTunnel = 4 };
 
-// Board DP endpoint permits RBR, HBR, HBR2 and HBR3 (sm8750-erhai.dts).
+// ----------------------------------------------------------------------------------------------------- the DIO4485 (fsa)
+// I2C3 (i2c@a8c000) address 0x42 (UsbHostHw.h kMuxAddress): SWITCH_ENABLE 0x04 (DEVICE bit 7, SBU 6:5, USB 4:3, SENSE 2, MIC 1, AGND
+// 0), SWITCH_SELECT 0x05 (SBU reverse 6:5, USB 4:3). fsa4480_set: USB states ENABLE DEVICE|USB, SELECT USB; pins C/E ENABLE DEVICE|SBU,
+// SELECT 0 (SBU reverse when reversed); pins D/F ENABLE DEVICE|USB|SBU, SELECT USB (| SBU reverse); anything else (A, B) refused. Before
+// a change with SBU on: SBU off and 35 us; after one turning SBU on: 15 us. Nothing here writes it (levels >= 2, docs section 6).
+constexpr uint8_t kDioDevice = 0x80, kDioSbu = 0x60, kDioUsb = 0x18, kDioSelSbuReverse = 0x60, kDioSelUsb = 0x18;
+
+// ------------------------------------------------------------------------------------------------------- the link (DT)
+// The endpoint's link-frequencies: 1.62, 2.7, 5.4 GHz: piano's stock cap is HBR2 (Ubuntu dts K:b364e5a90e68); data-lanes 0..3.
 // 8b/10b: a lane carries rate x 8 / 10 of payload.
-constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = 8100;
+constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = kRateHbr2;   // cap at HBR2 for the first live path (Erhai DT also permits HBR3)
 
 }  // namespace sm8750dp

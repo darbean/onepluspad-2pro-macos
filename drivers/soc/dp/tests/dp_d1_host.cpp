@@ -295,7 +295,7 @@ static void testPort()
     CHECK(pinInfo(4).lanes == 2 && pinInfo(4).usb3 && pinInfo(4).qmpMode == 3);
     CHECK(!pinInfo(1).supported && !pinInfo(2).supported && pinInfo(2).lanes == 2 && pinInfo(2).usb3);
     CHECK(fittingModes(4) & 1u);
-    CHECK(fittingModes(2) & 1u);
+    CHECK(!(fittingModes(2) & 1u));
     CHECK(!(fittingModes(1) & 1u));
   }
   {

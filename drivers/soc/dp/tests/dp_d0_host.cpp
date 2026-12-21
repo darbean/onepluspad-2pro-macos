@@ -1,5 +1,4 @@
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Run run-dp-host.sh to generate DpQmpTables.h and run both sanitized host tests.
 // After generating that header in /tmp, the standalone build from this directory is:
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
@@ -206,7 +205,7 @@ static void testMalformedEdid()
     CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
   };
   mutate(1, 0x00, Edid::BadHeader);
-  mutate(19, 3, Edid::UnsupportedVersion);
+  mutate(19, 2, Edid::UnsupportedVersion);
   mutate(8, 0xff, Edid::BadManufacturer);
   mutate(126, 255, Edid::InvalidSize);
   mutate(126, 0, Edid::InvalidSize);
@@ -560,7 +559,8 @@ struct Sink {
   bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned pre)
   {
     DpQmpPhySettings phy;
-    CHECK(validDpLink({rate, lanes}) && lookupDpQmpPhy(rate, {swing, pre}, phy));
+    CHECK(validDpLink({rate, lanes}) && (DpDrive{swing, pre} == clampDpDrive(swing, pre)));
+    CHECK(lookupDpQmpPhy(rate, {swing, pre}, phy, kDpHbr3Khz));
     const size_t nextAttempt = current == Pattern::Disabled ? attempt : attempt - 1;
     CHECK(nextAttempt < script.size());
     if (nextAttempt < script.size()) {
@@ -594,25 +594,26 @@ static void testTrainSuccess()
     CHECK(sink.reads == 3 && sink.writes == 5 && sink.disableWrites == 1);
   }
   {
-    StatusBytes requestSwing3{0x11, 0x01, 0, 0, 0x0e, 0x03}; // lane 3 lacks CR, lane 0 asks (2,3), lane 2 swing 3
-    StatusBytes requestEq{0x77, 0x77, 0, 0, 0x0d};     // EQ bits set but alignment pending
+    StatusBytes requestSwing2{0x11, 0x01, 0, 0, 0xc0, 0x20}; // lane 1 requests pre 3, lane 3 requests swing 2
+    StatusBytes requestEq{0x77, 0x77, 0, 0, 0, 0x81};       // lanes 2/3 request swing 1 / pre 2 while alignment is pending
     Sink sink{{{kDpHbr2Khz, 4},
-               {kCrPending, kCrPending, kCrPending, requestSwing3, kCrOk},
+               {kCrPending, kCrPending, kCrPending, requestSwing2, kCrOk},
                {requestEq, kEqOk}}};
     CHECK(trainDpLink(sink, 4).status == Train::Trained);
-    CHECK((sink.drives == std::vector<DpDrive>{{0, 0}, {3, 0}, {1, 2}}));
+    CHECK((sink.drives == std::vector<DpDrive>{{0, 0}, {2, 1}, {1, 2}}));
     CHECK(sink.delays.size() == 7);
   }
   {
-    Sink sink{{{kDpHbr3Khz, 2}, {{0x11}}, {{0x77, 0, 1}}}};
+    Sink sink{{{kDpHbr2Khz, 2}, {{0, 0, 0, 0, 0, 0xff}, {0x11}}, {{0x77, 0, 1}}}};
     sink.caps = {0x12, 0x0a, 0x84, 0, 0, 0, 1};
     sink.caps[14] = 0xff; // base interval is superseded by the extended block
     sink.extendedCaps = {0x14, 0x1e, 0x84, 0x80, 0, 0, 1};
     sink.extendedCaps[14] = 2;
     const auto result = trainDpLink(sink, 2);
-    CHECK(result.status == Train::Trained && result.link.rateKhz == kDpHbr3Khz && result.link.lanes == 2);
+    CHECK(result.status == Train::Trained && result.link.rateKhz == kDpHbr2Khz && result.link.lanes == 2);
     CHECK(!result.downspread && (sink.patterns == std::vector{Pattern::Tps1, Pattern::Tps4, Pattern::Disabled}));
-    CHECK((sink.delays == std::vector{100u, 8000u}) && sink.reads == 4);
+    CHECK((sink.delays == std::vector{100u, 100u, 8000u}) && sink.reads == 5);
+    CHECK((sink.drives == std::vector<DpDrive>{{0, 0}})); // Ignore inactive lanes 2 and 3.
   }
   {
     Sink sink{{{kDpRbrKhz, 1}, {{1}}, {{7, 0, 1}}}};
@@ -628,26 +629,26 @@ static void testTrainSuccess()
 
 static void testTrainFallback()
 {
-  const std::vector<StatusBytes> noCr(4, kCrPending);
-  const std::vector<StatusBytes> noEq(6, StatusBytes{0x33, 0x33, 1}); // symbol lock absent
+  const std::vector<StatusBytes> noCr(5, kCrPending);
+  const std::vector<StatusBytes> noEq(5, StatusBytes{0x33, 0x33, 1}); // symbol lock absent
   {
     Sink sink{{{kDpHbr2Khz, 4}, noCr}, {{kDpHbrKhz, 4}, noCr}, {{kDpRbrKhz, 4}}};
     const auto result = trainDpLink(sink, 4);
     CHECK(result.status == Train::Trained && result.attempts == 3 && result.link.rateKhz == kDpRbrKhz);
-    CHECK(sink.delays.size() == 10 && sink.disableWrites == 3);
+    CHECK(sink.delays.size() == 12 && sink.disableWrites == 3);
   }
   {
     Sink sink{{{kDpHbr2Khz, 1}, {kCrOk}, noEq}, {{kDpHbrKhz, 1}}};
     const auto result = trainDpLink(sink, 1);
     CHECK(result.status == Train::Trained && result.attempts == 2 && result.link.rateKhz == kDpHbrKhz);
-    CHECK(sink.delays.size() == 9 && sink.disableWrites == 2);
+    CHECK(sink.delays.size() == 8 && sink.disableWrites == 2);
   }
   {
     Sink sink{{{kDpHbr2Khz, 4}, noCr}, {{kDpHbrKhz, 4}, noCr}, {{kDpRbrKhz, 4}, noCr},
               {{kDpHbr2Khz, 2}, noCr}, {{kDpHbrKhz, 2}}};
     const auto result = trainDpLink(sink, 4);
     CHECK(result.status == Train::Trained && result.attempts == 5);
-    CHECK(result.link.rateKhz == kDpHbrKhz && result.link.lanes == 2 && sink.delays.size() == 18);
+    CHECK(result.link.rateKhz == kDpHbrKhz && result.link.lanes == 2 && sink.delays.size() == 22);
     CHECK(sink.disableWrites == 5 && sink.current == Pattern::Disabled);
   }
   {
@@ -657,8 +658,20 @@ static void testTrainFallback()
         sink.script.push_back({{rate, lanes}, noCr});
     const auto result = trainDpLink(sink, 4);
     CHECK(result.status == Train::ClockRecoveryFailed && result.attempts == 9);
-    CHECK(result.link.rateKhz == kDpRbrKhz && result.link.lanes == 1 && sink.delays.size() == 36);
+    CHECK(result.link.rateKhz == kDpRbrKhz && result.link.lanes == 1 && sink.delays.size() == 45);
     CHECK(sink.disableWrites == 9 && sink.current == Pattern::Disabled);
+  }
+  {
+    Sink sink{};
+    for (unsigned lanes : {4, 2, 1})
+      for (uint32_t rate : {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz})
+        sink.script.push_back({{rate, lanes}, noCr});
+    sink.script.back().cr = {kCrOk};
+    sink.caps[1] = 0x1e;
+    sink.caps[3] = 0x81;
+    const auto result = trainDpLink(sink, 4, kDpHbr3Khz);
+    CHECK(result.status == Train::Trained && result.attempts == 12 && sink.disableWrites == 12);
+    CHECK(result.link.rateKhz == kDpRbrKhz && result.link.lanes == 1 && sink.delays.size() == 57);
   }
   {
     Sink sink{{{kDpHbr2Khz, 4}, {kCrOk}, {{0x77, 0x07, 1}}}, {{kDpHbrKhz, 4}}};
@@ -674,11 +687,25 @@ static void testTrainFallback()
   }
   {
     std::vector<StatusBytes> oscillation;
-    for (unsigned i = 0; i < 16; ++i) oscillation.push_back({0, 0, 0, 0, uint8_t((i + 1) % 2)});
+    for (unsigned i = 0; i < 10; ++i) oscillation.push_back({0, 0, 0, 0, uint8_t((i + 1) % 2)});
     Sink sink{{{kDpRbrKhz, 1}, oscillation}};
     sink.caps[1] = 0x06;
     CHECK(trainDpLink(sink, 1).status == Train::ClockRecoveryFailed);
-    CHECK(sink.delays.size() == 16 && sink.disableWrites == 1);
+    CHECK(sink.delays.size() == 10 && sink.disableWrites == 1);
+  }
+  {
+    const StatusBytes pre1{0, 0, 0, 0, 4}, pre2{0, 0, 0, 0, 8};
+    Sink sink{{{kDpRbrKhz, 1}, {pre1, pre2, pre1, pre2, pre1}}};
+    sink.caps[1] = 0x06;
+    CHECK(trainDpLink(sink, 1).status == Train::ClockRecoveryFailed);
+    CHECK(sink.delays.size() == 5 && sink.drives.size() == 5 && sink.disableWrites == 1);
+  }
+  {
+    const StatusBytes swing1{0, 0, 0, 0, 1};
+    Sink sink{{{kDpRbrKhz, 1}, {kCrPending, kCrPending, kCrPending, kCrPending, swing1, kCrOk}}};
+    sink.caps[1] = 0x06;
+    CHECK(trainDpLink(sink, 1).status == Train::Trained);
+    CHECK((sink.drives == std::vector<DpDrive>{{0, 0}, {1, 0}}));
   }
 }
 
@@ -733,6 +760,31 @@ static void testTrainErrors()
     Sink sink{{{kDpHbr2Khz, 4}}};
     sink.failPhy = true;
     CHECK(trainDpLink(sink, 4).status == Train::PhyError && !sink.writes);
+  }
+  for (const Pattern unplug : {Pattern::Tps1, Pattern::Tps3}) {
+    Sink sink{{{kDpHbr2Khz, 4}}};
+    sink.faults = {{false, 0x202, unplug, Aux::HpdLost}};
+    const auto result = trainDpLink(sink, 4);
+    CHECK(result.status == Train::AuxError && result.auxStatus == Aux::HpdLost && result.attempts == 1);
+    CHECK(sink.current == Pattern::Disabled && !sink.disableWrites && sink.faults[0].used);
+  }
+  struct UnplugDuringDelay : Sink {
+    explicit UnplugDuringDelay(Pattern dropAt) : Sink{{{kDpHbr2Khz, 4}}}, dropAt(dropAt) {}
+    Pattern dropAt;
+    bool present = true;
+    bool connected() const { return present; }
+    void delayUs(unsigned delay)
+    {
+      Sink::delayUs(delay);
+      if (current == dropAt) present = false;
+    }
+  };
+  for (const Pattern unplug : {Pattern::Tps1, Pattern::Tps3}) {
+    UnplugDuringDelay sink(unplug);
+    const auto result = trainDpLink(sink, 4);
+    CHECK(result.status == Train::AuxError && result.auxStatus == Aux::HpdLost && result.attempts == 1);
+    CHECK(sink.current == Pattern::Disabled && !sink.disableWrites);
+    CHECK(sink.reads == (unplug == Pattern::Tps1 ? 1u : 2u));
   }
 }
 
@@ -898,7 +950,7 @@ static void testBandwidthMatrix()
   edid.modes[0].timing = k4k60Rb;
   edid.modes[1].timing = k1440p120;
   CHECK(preferredFittingMode(edid, {kDpHbr3Khz, 2}) == &edid.modes[1]); // raw bandwidth alone ranks 4K first
-  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count == 1); // HBR3 endpoint
+  CHECK(!buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count); // source cap HBR2 (kRateMaxMbps)
   edid.modes[1].timing.interlaced = true;
   CHECK(!preferredFittingMode(edid, {kDpHbr3Khz, 2}));
 }
@@ -944,9 +996,8 @@ static void testExternalModes()
   CHECK(edidModeFits(t, narrow) && !buildDpExternalModes(edid, narrow, rgb8).count);
   t = k4k60Cta;
   ++t.pixelKhz;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
-  t = {1045229, 3840, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 3840x2160 at 120 Hz, CVT-RB2
-  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8).count == 1);
+  DpMsaTu stream;
+  CHECK(computeDpMsaTu(t, wide, stream) && !buildDpExternalModes(edid, wide, rgb8).count);
 
   t = k1080p60;
   t.pixelKhz = 0;
@@ -967,17 +1018,15 @@ static void testExternalModes()
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
   t = k1080p60;
   ++t.hActive;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
-  t = {556750, 4096, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 4096x2160 at 60 Hz, CVT-RB2
-  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 
   t = {9600, 640, 160, 16, 96, 480, 20, 2, 2}; // 800 * 500 pixels per frame
   CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (24u << 16));
-  t.pixelKhz = 8000;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (20u << 16));
-  t.pixelKhz = 96000;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (240u << 16));
-  t = {300000, 1, 1, 0, 1, 1, 1, 0, 1}; // four pixels a frame: no 16.16 refresh
+  --t.pixelKhz;
+  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+  t.pixelKhz = 48000;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (120u << 16));
+  ++t.pixelKhz;
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 
   edid.modeCount = EdidInfo::kMaxModes;
@@ -994,6 +1043,53 @@ static void testExternalModes()
   }
   ++edid.modeCount;
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+}
+
+static void testCtaModesOnTrainedLink()
+{
+  const auto base = baseBlock(k1080p60, 2);
+  // 4K60 (16:9 and 64:27), 8K60, and a 4:2:0-only 4K30 code.
+  Block cta{2, 3, 11, 0, 0x43, 97, 107, 199, 0xe2, 0x0e, 95};
+  seal(cta.data());
+  auto displayId = displayIdTimingBlock(true);
+  // Advertise the 8K60 raster as a Type VII timing, with its 2376 MHz clock.
+  constexpr unsigned clock = 2376000 - 1;
+  displayId[8] = uint8_t(clock);
+  displayId[9] = uint8_t(clock >> 8);
+  displayId[10] = uint8_t(clock >> 16);
+  const uint8_t raster[] = {0xff, 0x1d, 0x2f, 0x02, 71, 0x80, 175, 0,
+                            0xdf, 0x10, 179, 0, 15, 0x80, 19, 0};
+  std::copy(std::begin(raster), std::end(raster), displayId.begin() + 12);
+  sealDisplayId(displayId);
+  auto wire = wireEdid({base, cta, displayId});
+  EdidInfo edid;
+  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::Ok);
+  CHECK(edid.modeCount == 4 && edid.hasVic(97) && edid.hasVic(107) && edid.hasVic(199) && !edid.hasVic(95));
+  CHECK(edid.modes[3].timing.hActive == 7680 && edid.modes[3].timing.vActive == 4320);
+  CHECK(!edidModeFits(edid.modes[3].timing, {kDpHbr3Khz, 4}));
+  auto overflow = k4k60Cta;
+  overflow.pixelKhz = UINT32_MAX;
+  CHECK(!dpStreamFits(overflow, {kDpHbr3Khz, 4}));
+
+  for (const DpLink link : {DpLink{kDpHbr2Khz, 4}, {kDpHbr3Khz, 4}, {kDpHbrKhz, 2}, {kDpHbr3Khz, 2}}) {
+    Sink sink{{link}};
+    sink.caps[1] = uint8_t(link.rateKhz / 27000);
+    sink.caps[3] = 0x80; // supports TPS4
+    const auto trained = trainDpLink(sink, link.lanes, link.rateKhz);
+    CHECK(trained.status == Train::Trained && trained.link.rateKhz == link.rateKhz && trained.link.lanes == link.lanes);
+    const auto modes = buildDpExternalModes(edid, trained.link, DpPixelFormat::Rgb8, link.rateKhz);
+    CHECK(modes.count == (link.lanes == 4 ? 2u : 1u));
+    CHECK(modes.modes[0].pixelHz == 148500000 && modes.modes[0].refresh16_16 == (60u << 16));
+    if (link.lanes == 4)
+      CHECK(modes.modes[1].pixelHz == 594000000 && modes.modes[1].refresh16_16 == (60u << 16));
+  }
+
+  wire[kEdidBlockBytes + 127] ^= 1;
+  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::BadChecksum && !edid.modeCount);
+  cta[10] = 128;
+  seal(cta.data());
+  wire = wireEdid({base, cta, displayId});
+  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::BadExtension && !edid.modeCount);
 }
 
 struct HotplugSink : Sink {
@@ -1088,7 +1184,7 @@ static void checkParked(const DpHotplug &port, const HotplugSink &sink)
 static void testHotplug()
 {
   DpHotplug port;
-  const std::vector<StatusBytes> noLock(4, kCrPending);
+  const std::vector<StatusBytes> noLock(5, kCrPending);
   HotplugSink sink{{{kDpHbr2Khz, 4}, noLock}, {{kDpHbrKhz, 4}, noLock}, {{kDpRbrKhz, 4}, noLock},
                    {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 4}}, {{kDpHbr2Khz, 2}}};
   checkParked(port, sink);
@@ -1259,7 +1355,7 @@ static void testBranchHotplug()
 
 static void testQmpTables()
 {
-  static_assert(sm8750_dp_qmp_sm8750_max_mbps * 100 == kDpHbr3Khz);
+  static_assert(sm8750_dp_qmp_sm8750_max_mbps * 100 == kDpHbr3Khz); // the table carries HBR3; the source cap is kRateMaxMbps (HBR2 here)
   const struct {
     uint32_t rateKhz;
     const Sm8750DpQmpWrite *overlay;
@@ -1274,8 +1370,8 @@ static void testQmpTables()
   for (const auto &rate : supported) {
     for (unsigned swing = 0; swing <= 4; ++swing) {
       for (unsigned pre = 0; pre <= 4; ++pre) {
-        CHECK(lookupDpQmpPhy(rate.rateKhz, {0, 0}, settings));
-        const bool found = lookupDpQmpPhy(rate.rateKhz, {swing, pre}, settings);
+        CHECK(lookupDpQmpPhy(rate.rateKhz, {0, 0}, settings, kDpHbr3Khz));
+        const bool found = lookupDpQmpPhy(rate.rateKhz, {swing, pre}, settings, kDpHbr3Khz);
         CHECK(found == (swing + pre <= 3));
         if (found && swing + pre <= 3) {
           CHECK(settings.rate && settings.rate->link_clk_hz == rate.rateKhz * 1000u &&
@@ -1287,11 +1383,11 @@ static void testQmpTables()
         }
         const DpDrive drive = clampDpDrive(swing, pre);
         CHECK(drive.swing == std::min(swing, 3u) && drive.preemphasis == std::min(pre, 3 - drive.swing));
-        CHECK(lookupDpQmpPhy(rate.rateKhz, drive, settings));
+        CHECK(lookupDpQmpPhy(rate.rateKhz, drive, settings, kDpHbr3Khz));
       }
     }
   }
-  for (uint32_t rate : {0u, kDpRbrKhz - 1, kDpHbr2Khz + 1, kDpHbr3Khz + 1, UINT32_MAX}) {
+  for (uint32_t rate : {0u, kDpRbrKhz - 1, kDpHbr2Khz + 1, kDpHbr3Khz, kDpHbr3Khz + 1, UINT32_MAX}) {
     CHECK(lookupDpQmpPhy(kDpHbr2Khz, {1, 0}, settings));
     CHECK(!lookupDpQmpPhy(rate, {0, 0}, settings));
     CHECK(!settings.rate && !settings.swing && !settings.preemphasis);
@@ -1315,6 +1411,7 @@ int main()
   testMsaTu();
   testBandwidthMatrix();
   testExternalModes();
+  testCtaModesOnTrainedLink();
   testHotplug();
   testHotplugErrors();
   testHpdIrq();

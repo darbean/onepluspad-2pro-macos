@@ -1,7 +1,10 @@
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// SPDX-License-Identifier: BSD-2-Clause-Patent
-// The DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16): decoder, pin assignments, link budget and the
-// per-port HPD state. No I/O; the power driver acknowledges each notification. Register facts: DpHw.h.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Sm8750Dp D2: the DSP's USB-C port notifications (PMIC GLINK owner 0x800c, opcode 0x16) as Sm8750Power hands them over
+// (PianoAdspContract.h, piano_port_events): the decoder, the pin-assignment table, the link budget and the per-port HPD state machine
+// whose transitions the kext logs (attach, detach, DisplayPort entry and exit, pin assignment, orientation, HPD up/down, IRQ_HPD).
+// Portable, no I/O and no allocation (host tests in tests/dp_host.cpp). Nothing here sends anything: the acknowledgement after every
+// notification is Sm8750Power's (ErhaiPower.c), and the switch, PHY and controller writes a plug would need are levels >= 2 (docs
+// section 6); the "plan" below only names them for the log. Facts: DpHw.h (glink, fsa, qmp, DT).
 #pragma once
 #include <stdint.h>
 #include "DpHw.h"
@@ -28,7 +31,7 @@ inline PortEvent decodePortEvent(const uint8_t *d, uint32_t length)
     return e;
   }
   const uint32_t owner = le32At(d), opcode = le32At(d + 8);
-  if (le32At(d + 4) != 2 || owner != kPanOwner || (opcode & 0xffu) != kPanNotify) {
+  if (owner != kPanOwner || (opcode & 0xffu) != kPanNotify) {
     e.why = "not a port notification (owner 0x800c, opcode 0x16)";
     return e;
   }
@@ -68,6 +71,7 @@ inline const char *muxName(uint8_t m)
     default: return "unknown";
   }
 }
+inline const char *svidName(uint16_t s) { return s == kSvidDp ? "DisplayPort" : s == kSvidTbt ? "Thunderbolt" : s == 0 ? "none" : "other"; }
 
 // ------------------------------------------------------------------------------------------------- the pin assignments
 // Lanes and USB per pin (VESA DP Alt Mode; what msm and fsa4480 do with each): C and E carry DP on all four lanes (no USB 3: USB 2
@@ -78,23 +82,123 @@ struct PinInfo {
   uint8_t lanes;
   bool usb3, supported;
   uint8_t qmpMode;                       // the DP_COM mode a plug would set: 2 DP only, 3 USB3 + DP (0: none)
-  uint8_t switchEnable, switchSelect;          // the WCD9390-USBSS's ENABLE and SELECT for the normal orientation (reverse: | SBU reverse)
+  uint8_t dioEnable, dioSelect;          // DIO4485 plan (reference only; Erhai uses the WCD9395-USBSS)
+  uint8_t switchEnable, switchSelect;    // WCD9395-USBSS ENABLE and SELECT for the normal orientation (reverse: | SBU reverse)
 };
 inline PinInfo pinInfo(uint8_t pin)
 {
   switch (pin) {
-    case 1: return {'A', 4, false, false, 0, 0, 0};
-    case 2: return {'B', 2, true, false, 0, 0, 0};
-    case 3: return {'C', 4, false, true, 2, uint8_t(0x80 | 0x60), 0x40};
-    case 4: return {'D', 2, true, true, 3, uint8_t(0x80 | 0x18 | 0x60), 0x54};
-    case 5: return {'E', 4, false, true, 2, uint8_t(0x80 | 0x60), 0x40};
-    case 6: return {'F', 2, true, true, 3, uint8_t(0x80 | 0x18 | 0x60), 0x54};
-    default: return {'-', 0, true, false, 0, 0, 0};
+    case 1: return {'A', 4, false, false, 0, 0, 0, 0, 0};
+    case 2: return {'B', 2, true, false, 0, 0, 0, 0, 0};
+    case 3: return {'C', 4, false, true, 2, uint8_t(kDioDevice | kDioSbu), 0, uint8_t(0x80 | 0x60), 0x40};
+    case 4: return {'D', 2, true, true, 3, uint8_t(kDioDevice | kDioUsb | kDioSbu), kDioSelUsb, uint8_t(0x80 | 0x18 | 0x60), 0x54};
+    case 5: return {'E', 4, false, true, 2, uint8_t(kDioDevice | kDioSbu), 0, uint8_t(0x80 | 0x60), 0x40};
+    case 6: return {'F', 2, true, true, 3, uint8_t(kDioDevice | kDioUsb | kDioSbu), kDioSelUsb, uint8_t(0x80 | 0x18 | 0x60), 0x54};
+    default: return {'-', 0, true, false, 0, 0, 0, 0, 0};
   }
 }
 inline uint8_t switchSelect(const PinInfo &p, bool reverse) { return uint8_t((p.switchSelect & 0x3f) | (reverse ? 0x80 : 0x40)); }
-// The USB-only state (fsa4480_set's USB mode): ENABLE DEVICE|USB, SELECT USB.
 constexpr uint8_t kWcdUsbEnable = 0x80 | 0x18, kWcdUsbSelect = 0x14;
+inline uint8_t dioSelect(const PinInfo &p, bool reverse) { return uint8_t(p.dioSelect | (reverse ? kDioSelSbuReverse : 0)); }
+// Pin C/E with the USB 2 pair kept on (machdep.piano_usbc.dio_usb=1, the C0 default): ENABLE DEVICE|USB|SBU, SELECT USB (| SBU
+// reverse), as for D/F. Whether the board's D+/D- pass through the DIO4485 at all is unknown (the piano DT routes HS straight to
+// DWC3); the switch carries only D+/D- and SBU, never SS lanes, so keeping it on cannot disturb DP. 0 = Linux fsa4480's DP-only route.
+inline PinInfo dioRoute(PinInfo p, bool keepUsb2)
+{
+  if (p.supported && !p.usb3 && keepUsb2) {
+    p.dioEnable = uint8_t(p.dioEnable | kDioUsb);
+    p.dioSelect = uint8_t(p.dioSelect | kDioSelUsb);
+  }
+  return p;
+}
+// The USB-only state (fsa4480_set's USB mode): ENABLE DEVICE|USB, SELECT USB.
+constexpr uint8_t kDioUsbEnable = kDioDevice | kDioUsb, kDioUsbSelect = kDioSelUsb;
+
+// A route requires DP HPD, an explicit orientation and a matching pin/mux.
+inline unsigned activeDpRoute(const PortEvent &event)
+{
+  const PinInfo pin = pinInfo(event.pin);
+  if (!event.dp || !event.hpd || !pin.supported || event.orientation > 1 ||
+      event.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) return 0;
+  return (unsigned(event.pin) << 1) | event.orientation;
+}
+
+class DpTrainingHpd {
+ public:
+  uint32_t observe(const PortEvent &event)
+  {
+    if (event.valid && event.port == 0) {
+      const unsigned route = activeDpRoute(event);
+      if (route != route_) {
+        route_ = route;
+        return __atomic_add_fetch(&generation_, 1, __ATOMIC_RELEASE);
+      }
+    }
+    return __atomic_load_n(&generation_, __ATOMIC_RELAXED);
+  }
+  bool current(uint32_t generation) const { return generation == __atomic_load_n(&generation_, __ATOMIC_ACQUIRE); }
+
+ private:
+  unsigned route_ = 0;
+  uint32_t generation_ = 0;
+};
+
+struct DpTrainingTicket {
+  using Witness = bool (*)(uint64_t epoch, uint8_t orientation);
+  const DpTrainingHpd *hpd = nullptr;
+  uint32_t generation = 0;
+  Witness witness = nullptr;
+  uint64_t epoch = 0;
+  uint8_t orientation = 0;
+
+  DpTrainingTicket() = default;
+  DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen) : hpd(&source), generation(gen) {}
+  bool current() const
+  {
+    if (!revoked_)
+      revoked_ = (hpd && !hpd->current(generation)) || (witness && !witness(epoch, orientation)) ||
+                 (hpd && !hpd->current(generation));
+    return !revoked_;
+  }
+
+ private:
+  mutable bool revoked_ = false; // Only the serialized DP worker uses this ticket.
+};
+
+// The producer and worker hold the port lock for submission and drain.
+// Diagnostic ring overflow cannot discard the hardware handoff. A newer
+// route supersedes older work and an IRQ survives repeats on the same route.
+class DpTrainingEvents {
+ public:
+  void submit(const PortEvent &event)
+  {
+    if (!event.valid || event.port != 0) return;
+    const uint32_t generation = hpd_.observe(event);
+    const bool irq = pending_ && generation == generation_ && latest_.irq;
+    latest_ = event;
+    latest_.irq = activeDpRoute(event) && (event.irq || irq);
+    generation_ = generation;
+    pending_ = true;
+  }
+
+  bool take(PortEvent &event, uint32_t &generation)
+  {
+    if (!pending_) return false;
+    event = latest_;
+    generation = generation_;
+    pending_ = false;
+    return true;
+  }
+
+  bool pending() const { return pending_; }
+  DpTrainingTicket ticket(uint32_t generation) const { return {hpd_, generation}; }
+
+ private:
+  DpTrainingHpd hpd_;
+  PortEvent latest_{};
+  uint32_t generation_ = 0;
+  bool pending_ = false;
+};
 
 // --------------------------------------------------------------------------------------------------------- the link budget
 // 8b/10b: payload = lanes x rate x 8 / 10. A mode fits when pixel clock x bits per pixel stays within it (the blanking is in the pixel
@@ -111,7 +215,7 @@ struct StdMode {
 // The modes the log names (4K60 CVT-RB 533.25 MHz as displayport.md section 4.3; 4K30 and 1080p60 CTA-861; 1440p60 CVT-RB).
 constexpr StdMode kStdModes[] = {{"3840x2160@60", 533250}, {"2560x1440@60", 241500}, {"3840x2160@30", 297000}, {"1920x1080@60", 148500}};
 constexpr unsigned kStdModeCount = sizeof kStdModes / sizeof kStdModes[0];
-// The standard modes that fit at 8 bpc RGB (24 bpp) on LANES at RATE (default the board's HBR3): bit i = kStdModes[i].
+// The standard modes that fit at 8 bpc RGB (24 bpp) on LANES at RATE (default piano's HBR2 cap): bit i = kStdModes[i].
 inline unsigned fittingModes(unsigned lanes, unsigned rateMbps = kRateMaxMbps)
 {
   unsigned bits = 0;
@@ -169,9 +273,9 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
   if (!dpMode && r.before.dp) r.changes |= kChDpExit;
   if (dpMode && r.before.dp && e.pin != r.before.pin) r.changes |= kChPin;
   if (dpMode && !pin.supported) r.changes |= kChUnsupportedPin;
-  if (dpMode && pin.supported && ((pin.lanes == 4) != (e.mux == kMuxDp4))) r.changes |= kChPinMuxMismatch;
+  if (dpMode && pin.supported && e.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) r.changes |= kChPinMuxMismatch;
   // HPD: reported with SVID DP, also in the safe state (SVID DP, no connection: an HPD-low report, Linux's special case).
-  const bool hpd = attached && e.dp && e.hpd;
+  const bool hpd = dpMode && e.hpd;
   if (hpd && !r.before.hpd) r.changes |= kChHpdUp;
   if (!hpd && r.before.hpd) r.changes |= kChHpdDown;
   if (e.dp && e.irq) r.changes |= hpd ? kChIrqHpd : kChIrqLow;
@@ -191,20 +295,23 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
 }
 
 // ------------------------------------------------------------------------------------------- what a plug would program
-// Published only, nothing is written: the WCD9390-USBSS words, the QMP mode, the lanes and what they carry.
+// For the log only (nothing is written at level 1): the DIO4485 words, the QMP mode, the lanes and what they carry at HBR2.
 struct PlugPlan {
   bool drive = false;          // a supported pin in DP mode
-  uint8_t switchEnable = kWcdUsbEnable, switchSelect = kWcdUsbSelect, qmpMode = 1, lanes = 0;
+  uint8_t dioEnable = kDioUsbEnable, dioSelect = kDioUsbSelect, qmpMode = 1, lanes = 0;
+  uint8_t switchEnable = kWcdUsbEnable, switchSelect = kWcdUsbSelect;
   bool usb3 = true;
-  unsigned modes = 0;          // fittingModes(lanes): the standard modes these lanes carry, 8 bpc
+  unsigned modes = 0;          // fittingModes(lanes): the standard modes these lanes carry at HBR3, 8 bpc
 };
 inline PlugPlan plugPlan(const PortState &s)
 {
   PlugPlan p;
   if (!s.dp) return p;
   const PinInfo pin = pinInfo(s.pin);
-  if (!pin.supported || s.orientation > 1 || ((pin.lanes == 4) != (s.mux == kMuxDp4))) return p;
+  if (!pin.supported || s.orientation > 1 || s.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) return p;
   p.drive = true;
+  p.dioEnable = pin.dioEnable;
+  p.dioSelect = dioSelect(pin, s.orientation == 1);
   p.switchEnable = pin.switchEnable;
   p.switchSelect = switchSelect(pin, s.orientation == 1);
   p.qmpMode = pin.qmpMode;
