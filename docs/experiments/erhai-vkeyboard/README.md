@@ -5,7 +5,7 @@
 
 [下载 ErhaiPanel.zip](https://github.com/darbean/onepluspad-2pro-macos/raw/refs/heads/experimental/erhai-vkeyboard/docs/experiments/erhai-vkeyboard/panel/ErhaiPanel.zip) · [操作说明](panel/README.md) · [实验设计](next.md)
 
-解压后收起系统辅助功能键盘，在解压目录执行 `./Panel`。仅测试本程序输入框，尚未验证真机。下文为此前调查记录。
+解压后收起系统辅助功能键盘，在解压目录执行 `./Panel`。[39b97c8 实机报告](panel/ErhaiPanel-39b97c8-test.md)记录了独立输入框的测试结果。四个方向手指点按 16/16、横屏鼠标点按 4/4 均命中并保持焦点。下文为此前调查记录。
 
 这是实验分支的历史诊断资料。没有合入 PR #373，没有修改驱动、启动服务、默认设置或刷机包。先读[实测记录](observations.md)，其中包含复现步骤、原始触点、换算值和两个方向的窗口测试。
 
