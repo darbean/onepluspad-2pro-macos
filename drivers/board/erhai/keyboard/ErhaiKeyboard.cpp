@@ -4,6 +4,7 @@
 // The standard IOHIDDevice publication/report pattern follows ErhaiKeyboard
 // (UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119).
 #include "KeyState.h"
+#include "BrightnessTrace.h"
 #include "BleReports.h"
 #include "CoverAttach.h"
 #include "TrackpadFeatures.h"
@@ -64,6 +65,7 @@ struct Session {
     IOService *owner;
     erhaiwire::Parser parser;
     erhaiwire::KeyState keys;
+    erhaiwire::BrightnessTrace brightness;
     bool hallClosed, touchRxErr;
     uint64_t touchEpoch, lastTouchRx;
     erhaimt::FrameClock touchClock;
@@ -474,6 +476,17 @@ void syncAttachSim() {
 }
 void count(const char *name,uint64_t v){session.owner->setProperty(name,v,64);}
 void counts() {
+    if(session.traceTransfers) {
+        const auto &b=session.brightness;
+        char summary[320];
+        snprintf(summary,sizeof(summary),
+                 "cycle=%u sync=%llu keys=%u media=%u rawDown=%llu rawUp=%llu hidDown=%llu hidUp=%llu failures=%u candidate=%u elapsed=%llu",
+                 session.powerCycles,(unsigned long long)b.sync,b.keyboard,b.media,
+                 (unsigned long long)b.raw.down,(unsigned long long)b.raw.up,
+                 (unsigned long long)b.hid.down,(unsigned long long)b.hid.up,b.failures,unsigned(b.candidate.phase),
+                 (unsigned long long)b.candidate.elapsed);
+        session.owner->setProperty("CoverBrightnessTrace",summary);
+    }
     erhaiuart::publishDma(session.owner);
     count("CoverPowerCycles",session.powerCycles);count("RxBytes",session.rxBytes);count("ValidFrames",session.frames);count("CrcErrors",session.parser.crcErrors);
     count("TXAttempts",session.txAttempts);count("TXCompleted",session.txCompleted);
@@ -536,14 +549,16 @@ void counts() {
         session.owner->setProperty(key,line);
     }
 }
-void deliverKey(const uint8_t *data,unsigned length) {
-    if(!devices[0]) return;
+bool deliverKey(const uint8_t *data,unsigned length) {
+    if(!devices[0]) return false;
     sm8750_cpu_input_boost();
     sm8750_gpu_input_boost();
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
-    if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
+    const bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
+    if(sent) ++session.reports;
     else ++session.failedReports;
     if(r)r->release();
+    return sent;
 }
 
 // The UART worker owns both snapshots and the preallocated input descriptor.
@@ -595,10 +610,14 @@ bool touchEnabled() {
     IOLockUnlock(h->featureLock);
     return enabled;
 }
-void sendKeys() {
+void sendKeys(erhaiwire::BrightnessTrace *trace=nullptr) {
     uint8_t k[9],m[5];session.keys.reports(k,m);
     if(memcmp(k,session.lastKeys,sizeof(k))){deliverKey(k,sizeof(k));memcpy(session.lastKeys,k,sizeof(k));}
-    if(memcmp(m,session.lastMedia,sizeof(m))){deliverKey(m,sizeof(m));memcpy(session.lastMedia,m,sizeof(m));}
+    if(memcmp(m,session.lastMedia,sizeof(m))){
+        const bool sent=deliverKey(m,sizeof(m));
+        if(trace) trace->delivered(m,session.lastRx,sent);
+        memcpy(session.lastMedia,m,sizeof(m));
+    }
     if(gInjectLock){
         IOLockLock(gInjectLock);
         memcpy(gInjectKeys,k,sizeof(k));
@@ -755,6 +774,8 @@ void frame(const uint8_t *f) {
     }
     if(f[1]!=erhaiwire::cover || f[2]!=erhaiwire::host)return;
     ++session.frames; session.lastRx=erhaiuart::milliseconds();
+    auto *brightness=session.traceTransfers ? &session.brightness : nullptr;
+    if(brightness) brightness->receive(cmd,d,n,session.lastRx);
     const bool matches=p.command && cmd==unsigned(p.command)+1 && n && d[0]==p.sub;
     auto touchpad=[](int v){
         if(v<0)return;
@@ -798,6 +819,7 @@ void frame(const uint8_t *f) {
     if(cmd==0x2f && n>=3 && d[1]==2 && (d[0]==1 || d[0]==5)) {
         ++session.syncs;
         if(!session.synced) {
+            if(brightness) brightness->sync=session.lastRx;
             session.synced=true;setCoverAttached(true);
             count("CoverSyncUptimeMS",session.lastRx);
             if(!session.charger.ready)session.owner->setProperty("CoverControlPhase","waiting for ADSP charger domain");
@@ -827,11 +849,13 @@ void frame(const uint8_t *f) {
     if(cmd==1 && n>=8) {
         if (!session.keys.applyKeyboard(d, session.hallClosed)) return;
         ++session.keyPackets;
-        sendKeys();
+        sendKeys(brightness);
     } else if(cmd==2 && n>=4) {
+        if (brightness && brightness->sync)
+            brightness->candidate.observe(d, session.lastRx-brightness->sync);
         if (!session.keys.applyConsumer(d, session.hallClosed)) return;
         ++session.keyPackets;
-        sendKeys();
+        sendKeys(brightness);
     } else if(cmd==3) {
         if (!touchEnabled()) {++session.touchOffline; return;}
         auto publish = [](const erhaiwire::Contacts &next) {
@@ -1146,6 +1170,7 @@ void worker(void *,wait_result_t) {
                     phase("UART setup failed; tried again when the cover is reattached or the hall sensor changes");
                     counts();continue;
                 }
+                session.brightness={};
                 session.parser.reset();session.synced=session.heartbeat=session.restarted=false;
                 session.pending={};session.lastRx=poweredAt=erhaiuart::milliseconds();rxBefore=session.rxBytes;
                 session.powerOn=poweredAt;session.lastCommand=0;
@@ -1194,7 +1219,7 @@ void worker(void *,wait_result_t) {
             count("RXBytesLastPowerCycle",session.rxBytes-rxBefore);counts();
             phase("waiting for unpowered attach sense");continue;
         }
-        if(now-lastStats>=1000){counts();lastStats=now;}
+        if(now-lastStats>=erhaiwire::statsIntervalMs){counts();lastStats=now;}
         erhaiuart::wait(seen,50);
     }
 }

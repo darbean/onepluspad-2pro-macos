@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Mac key positions of [keyboard.layout]: raw cover reports in, HID reports out.
 #include "../KeyState.h"
+#include "../BrightnessTrace.h"
 #include "../BleReports.h"
 #include <cassert>
 #include <cstdio>
@@ -36,6 +37,63 @@ static unsigned consumer(const Out &o, unsigned slot=0) {
 }
 
 int main() {
+    {
+        using Candidate = erhaiwire::BrightnessTrace::Candidate;
+        const uint8_t off[4]={}, one[4]={0x70}, two[4]={0,0,0x70}, combo[4]={0x70,0,0x6f};
+        Candidate c{};
+        c.observe(off,1);
+        c.observe(one,103);
+        assert(c.phase==Candidate::other);
+        c={};
+        c.observe(combo,103);
+        assert(c.phase==Candidate::other);
+        c={};
+        c.observe(two,104);
+        assert(c.phase==Candidate::pending && c.elapsed==104);
+        c.observe(one,105);
+        assert(c.phase==Candidate::nonempty);
+        c={};
+        c.observe(one,105);
+        c.observe(off,110);
+        assert(c.phase==Candidate::empty && c.elapsed==105);
+        // Host-only replay: omit the candidate pair, preserve a subsequent real press.
+        KeyState replay{};
+        if(c.phase!=Candidate::empty) media(replay,0x70);
+        Out out;
+        replay.reports(out.keys,out.usage);
+        assert(!consumer(out));
+        assert(consumer(media(replay,0x70))==0x70);
+        assert(!consumer(media(replay,0)));
+    }
+    {
+        erhaiwire::BrightnessTrace trace{};
+        const uint8_t none[8]={}, first[4]={0x70,0,0,0}, second[4]={0x6f,0,0x70,0};
+        trace.receive(0x3b,first,4,85);
+        trace.receive(2,first,3,88);
+        assert(!trace.media && !trace.raw.down);
+        trace.receive(2,first,4,90);
+        trace.sync=100;
+        trace.receive(1,none,8,101);
+        trace.receive(2,second,4,103);
+        assert(trace.keyboard==1 && trace.media==2 && trace.raw.down==90 && !trace.raw.up);
+        KeyState state{};
+        auto held=media(state,0x6f,0x70);
+        trace.delivered(held.usage,103,false);
+        assert(trace.failures==1 && !trace.hid.down);
+        trace.delivered(held.usage,110,true);
+        trace.delivered(held.usage,111,true);
+        auto released=media(state,0x6f);
+        trace.delivered(released.usage,112,false);
+        assert(trace.hid.down==110 && !trace.hid.up && trace.failures==2);
+        trace.receive(2,none,4,1100);
+        trace.delivered(released.usage,1100,true);
+        assert(trace.raw.up==1100 && trace.hid.up==1100 && trace.media==2);
+        trace={};
+        trace.sync=2000;
+        trace.receive(2,second,4,3000);
+        trace.delivered(held.usage,3000,true);
+        assert(!trace.media && !trace.failures && !trace.raw.down && !trace.hid.down);
+    }
     // Modifier bits: 0 LCtrl, 1 LShift, 2 LAlt, 3 LGUI, 4 RCtrl, 5 RShift, 6 RAlt, 7 RGUI.
     {
         KeyState s{};
