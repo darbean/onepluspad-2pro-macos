@@ -3,6 +3,8 @@
 
 [构建说明](BUILD.md) · [安装、升级与恢复](INSTALL.md)
 
+> **v0.14.0 实战记录**：合并上游 0.14.0、从源码构建并保留数据升级到 0.14.0 的完整步骤和踩坑见 [BUILD-MACOS-0.14.0.md](BUILD-MACOS-0.14.0.md)。
+
 本页说明如何在一台 Apple Silicon Mac 上独立完成**预构建模式**的构建，不需要另一台 x86_64 Linux 电脑。适用于 `tools/build bundle`（含 `--update-only`）；源码构建（Docker、Xcode SDK、KDK）仍按 [BUILD.md](BUILD.md)。安装和升级在 macOS 上本来就可以运行，见 [INSTALL.md](INSTALL.md)。
 
 构建产物含 Apple 文件和本机账户数据，只能留在本机，不能放进仓库或分发。
