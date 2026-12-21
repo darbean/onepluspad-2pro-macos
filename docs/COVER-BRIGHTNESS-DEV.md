@@ -2,6 +2,10 @@
 
 个人开发分支。六次吸附后约 102–105 ms 观测到系统亮度减事件。计时起点与驱动首次同步不一定相同。有线包来源仍待实测。不要将本分支作为发布版本。
 
+## 候选修复开关
+
+下方命令开启拦截实验。对照版改成 erhai-brightness-guard=0。省略开关或未启用 trace 都不会拦截。guard=1 表示已启用，blocked=1 表示本轮已丢弃一帧。仅对首次同步后不足 150 ms 内、在线的首个有效有线媒体帧生效，且须单独包含一个 0x70、开盖、没有已按下的普通键或媒体键。150 ms 是实验值。后续重复帧和松键正常处理。首帧为空会耗用本轮机会。若吸上立即真实按下亮度减，也可能丢掉这次按下，直到再次上报或重新按键。若真实按键受影响请停用。
+
 ## 构建机
 
 先运行 tests/host-tests.toml 的 keyboard-layout 测试。以下命令沿用 BUILD-MACOS-0.14.0.md 中的布局示例，须与设备实际布局、系统版本、recipe 和构建输入一致。使用独立输出目录，按原教程备齐匹配的内核和桌面构建依赖。普通 bundle 不接受 --boot-arg。只在测试机临时启动，开发模式包含额外调试工具，核对最终启动参数并保持 USB shell、USB HID、触摸和键盘模拟关闭。
@@ -13,7 +17,7 @@ INPUTS="$ROOT/inputs"
 python tools/build kernel --inputs "$INPUTS" --output "$OUT"
 python tools/build desktop --inputs "$INPUTS" --output "$OUT" --esp --persistent-data \
   --reset-after 0 --layout android-macos --android-gib 128 --recipe "$ROOT/account.toml" \
-  --development --boot-arg erhai-keyboard-trace=1 \
+  --development --boot-arg erhai-keyboard-trace=1 --boot-arg erhai-brightness-guard=1 \
   --boot-arg sm8750-usb-shell=0 --boot-arg sm8750-usb-hid=0 \
   --boot-arg erhai-touch-inject=0 --boot-arg erhai-keyboard-sim=0
 python tools/build stage0 --inputs "$INPUTS" --output "$OUT"

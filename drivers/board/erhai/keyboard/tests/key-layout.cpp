@@ -56,9 +56,26 @@ int main() {
         c.observe(one,105);
         c.observe(off,110);
         assert(c.phase==Candidate::empty && c.elapsed==105);
-        // Host-only replay: omit the candidate pair, preserve a subsequent real press.
+        c={};
+        assert(!c.filter(one,105,false,true) && !c.blocked);
+        c={};
+        assert(!c.filter(one,105,true,false));
+        c={};
+        assert(!c.filter(combo,105,true,true));
+        c={};
+        assert(!c.filter(one,150,true,true));
+        c={};
+        assert(c.filter(two,149,true,true) && c.blocked);
+        assert(!c.filter(two,149,true,true));
+        c={};
+        assert(!c.filter(off,1,true,true));
+        assert(!c.filter(one,105,true,true));
+        c={};
         KeyState replay{};
-        if(c.phase!=Candidate::empty) media(replay,0x70);
+        if(!c.filter(one,105,true,true)) replay.consumer(one);
+        assert(c.blocked && c.phase==Candidate::pending);
+        assert(!c.filter(off,110,true,true) && c.phase==Candidate::empty);
+        replay.consumer(off);
         Out out;
         replay.reports(out.keys,out.usage);
         assert(!consumer(out));

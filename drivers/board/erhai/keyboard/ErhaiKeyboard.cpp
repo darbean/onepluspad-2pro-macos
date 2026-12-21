@@ -81,7 +81,7 @@ struct Session {
     ControlReceipt control[6];
     unsigned receipts, publishedReceipts, lastCommand;
     uint64_t powerOn, txStarted;
-    bool traceTransfers,versionObserved,ledObserved;
+    bool guardBrightness,traceTransfers,versionObserved,ledObserved;
     bool knownVersion,knownAwake,businessEcho;
     unsigned controlTxFailures,controlEchoTimeouts,controlReplyTimeouts;
     erhaicharger::State charger;
@@ -480,11 +480,11 @@ void counts() {
         const auto &b=session.brightness;
         char summary[320];
         snprintf(summary,sizeof(summary),
-                 "cycle=%u sync=%llu keys=%u media=%u rawDown=%llu rawUp=%llu hidDown=%llu hidUp=%llu failures=%u candidate=%u elapsed=%llu",
+                 "cycle=%u sync=%llu keys=%u media=%u rawDown=%llu rawUp=%llu hidDown=%llu hidUp=%llu failures=%u candidate=%u elapsed=%llu guard=%u blocked=%u",
                  session.powerCycles,(unsigned long long)b.sync,b.keyboard,b.media,
                  (unsigned long long)b.raw.down,(unsigned long long)b.raw.up,
                  (unsigned long long)b.hid.down,(unsigned long long)b.hid.up,b.failures,unsigned(b.candidate.phase),
-                 (unsigned long long)b.candidate.elapsed);
+                 (unsigned long long)b.candidate.elapsed,unsigned(session.guardBrightness),unsigned(b.candidate.blocked));
         session.owner->setProperty("CoverBrightnessTrace",summary);
     }
     erhaiuart::publishDma(session.owner);
@@ -851,8 +851,12 @@ void frame(const uint8_t *f) {
         ++session.keyPackets;
         sendKeys(brightness);
     } else if(cmd==2 && n>=4) {
-        if (brightness && brightness->sync)
-            brightness->candidate.observe(d, session.lastRx-brightness->sync);
+        if (brightness && brightness->sync) {
+            bool idle=!session.hallClosed && !session.keys.media[0] && !session.keys.media[1];
+            for (auto key : session.keys.boot) if (key) idle=false;
+            if (brightness->candidate.filter(d,session.lastRx-brightness->sync,
+                                             session.guardBrightness,idle)) return;
+        }
         if (!session.keys.applyConsumer(d, session.hallClosed)) return;
         ++session.keyPackets;
         sendKeys(brightness);
@@ -1229,8 +1233,10 @@ class ErhaiKeyboard : public IOService {
 public:
     bool start(IOService *provider) override {
         if(!IOService::start(provider) || coverSession().owner)return false;
-        uint32_t trace=0, sim=0;
+        uint32_t trace=0, sim=0, guard=0;
         coverSession().traceTransfers=PE_parse_boot_argn("erhai-keyboard-trace",&trace,sizeof(trace)) && trace==1;
+        coverSession().guardBrightness=coverSession().traceTransfers &&
+            PE_parse_boot_argn("erhai-brightness-guard",&guard,sizeof(guard)) && guard==1;
         if(PE_parse_boot_argn("erhai-keyboard-sim",&sim,sizeof(sim)) && sim==1) registerAttachSimSysctl();
         coverSession().owner=this;thread_t t=THREAD_NULL;
         if(kernel_thread_start(worker,nullptr,&t)!=KERN_SUCCESS){coverSession().owner=nullptr;return false;}
