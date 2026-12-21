@@ -381,6 +381,16 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "dp-d1"
+paths = ["drivers/soc/dp/"]
+run = '''
+python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml "$OUT/ErhaiDpuBoard.h"
+python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -Idrivers/soc/display/Sm8750Dpu -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -I"$OUT" drivers/soc/dp/tests/dp_d1_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "dp-wcd-port"
 paths = ["drivers/soc/dp/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp -o $OUT/t && $OUT/t"
