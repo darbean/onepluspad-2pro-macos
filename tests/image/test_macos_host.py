@@ -45,6 +45,30 @@ class DebExtractTest(unittest.TestCase):
             deb_extract.extract(root / 'fixture.deb', root)
             run.assert_called_once_with(['/usr/bin/dpkg-deb', '-x', root / 'fixture.deb', root], check=True)
 
+    def test_falls_back_to_tarfile_when_dpkg_deb_fails(self):
+        import deb_extract
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode='w') as tar:
+                payload = b'erhai-deb-fallback\n'
+                info = tarfile.TarInfo('usr/share/erhai/test.txt')
+                info.size = len(payload)
+                info.mode = 0o644
+                tar.addfile(info, io.BytesIO(payload))
+            deb = tmp / 'sample.deb'
+            deb.write_bytes(_make_ar([
+                ('debian-binary', b'2.0\n'),
+                ('control.tar.xz', lzma.compress(b'')),
+                ('data.tar.xz', lzma.compress(tar_buf.getvalue())),
+            ]))
+            dest = tmp / 'out'
+            failure = subprocess.CalledProcessError(2, ['dpkg-deb'])
+            with mock.patch.object(deb_extract.shutil, 'which', return_value='/usr/bin/dpkg-deb'), \
+                 mock.patch.object(deb_extract.subprocess, 'run', side_effect=failure):
+                deb_extract.extract(deb, dest)
+            self.assertEqual((dest / 'usr/share/erhai/test.txt').read_bytes(), b'erhai-deb-fallback\n')
+
     def test_extracts_ar_deb_without_dpkg_deb(self):
         import deb_extract
         with tempfile.TemporaryDirectory() as tmp:

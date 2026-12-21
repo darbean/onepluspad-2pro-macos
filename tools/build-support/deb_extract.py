@@ -40,8 +40,15 @@ def extract(package, destination):
     destination.mkdir(parents=True, exist_ok=True)
     dpkg_deb = shutil.which('dpkg-deb')
     if dpkg_deb:
-        subprocess.run([dpkg_deb, '-x', package, destination], check=True)
-        return
+        try:
+            subprocess.run([dpkg_deb, '-x', package, destination], check=True)
+            return
+        except subprocess.CalledProcessError:
+            # Docker Desktop's Rosetta x86_64 emulation: GNU tar run by dpkg-deb fails to make nested
+            # directories there (ENOSYS, "Function not implemented") after extracting part of the
+            # package. Fall through to Python's tarfile, which uses ordinary calls and extracts over
+            # the partial tree.
+            pass
     offset, size, name = _ar_data_member(package)
     with package.open('rb') as stream:
         stream.seek(offset)
@@ -49,8 +56,14 @@ def extract(package, destination):
     if len(payload) != size:
         raise ValueError(f'{package}: truncated {name} member')
     if name == 'data.tar.zst':
-        # bsdtar supports zstd even on macOS versions whose Python tarfile does not.
-        subprocess.run(['tar', '--zstd', '-xf', '-', '-C', destination], input=payload, check=True)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(payload), mode='r:*') as archive:
+                # dpkg-deb keeps the packages' absolute symlinks (e.g. sitecustomize.py); these are
+                # pinned Ubuntu packages, so the fully trusted filter is the right behaviour here.
+                archive.extractall(destination, filter='fully_trusted')
+        except tarfile.TarError:
+            # bsdtar supports zstd even on macOS versions whose Python tarfile does not.
+            subprocess.run(['tar', '--zstd', '-xf', '-', '-C', destination], input=payload, check=True)
     else:
         with tarfile.open(fileobj=io.BytesIO(payload), mode='r:*') as archive:
             archive.extractall(destination, filter='data')
