@@ -1,5 +1,13 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 一加平板 2 Pro 竖屏键盘触摸错位调查
+## ErhaiKeyboard 0.1.0 · 跨应用实验
+
+[下载应用和源码](https://github.com/darbean/onepluspad-2pro-macos/raw/refs/heads/experimental/erhai-vkeyboard/docs/experiments/erhai-vkeyboard/app/ErhaiKeyboard-0.1.0.zip) · [真机操作说明](app/README.md) · [设计范围](design.md)
+
+应用需手动授权并连接前台编辑器。主机模拟及窗口自检通过，跨应用真机结果待反馈。SHA-256 `a3d1ae62021d3caa09911e89e82f6baa282be10c750930b56aa8e1788e4662d7`。
+
+![浮动键盘](app/preview.png)
+
 
 ## v0.14.0 真机测试
 
