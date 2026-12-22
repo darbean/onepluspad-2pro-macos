@@ -1,0 +1,89 @@
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index aea9217..2e154fc 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2873,7 +2873,9 @@ ir3_ra(struct ir3_shader_variant *v)
+          goto fail;
+       }
+       d("max pressure exceeded, spilling!");
+-      IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure);
++      /* This mandatory pass returns false only on allocation failure. */
++      if (!IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure))
++         goto fail;
+       ir3_calc_pressure(v, live, &max_pressure);
+ 
+       d("max pressure after spilling:");
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index 503f49c..0ce4c5a 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -283,14 +283,18 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
+    return progress;
+ }
+ 
+-static void
++static bool
+ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+ {
+    for (unsigned i = 0; i < ctx->live->block_count; i++) {
+       ctx->blocks[i].next_use_start =
+          ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++      if (!ctx->blocks[i].next_use_start)
++         return false;
+       ctx->blocks[i].next_use_end =
+          ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++      if (!ctx->blocks[i].next_use_end)
++         return false;
+ 
+       for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
+          ctx->blocks[i].next_use_start[j] = UINT_MAX;
+@@ -312,6 +316,9 @@ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+    unsigned *tmp_next_use =
+       ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+ 
++   if (!tmp_next_use)
++      return false;
++
+    bool progress = true;
+    while (progress) {
+       progress = false;
+@@ -319,6 +326,7 @@ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
+          progress |= compute_block_next_distance(ctx, block, tmp_next_use);
+       }
+    }
++   return true;
+ }
+ 
+ static bool
+@@ -2177,12 +2185,18 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
+ {
+    void *mem_ctx = ralloc_parent(*live);
+    struct ra_spill_ctx *ctx = rzalloc(mem_ctx, struct ra_spill_ctx);
++   if (!ctx)
++      return false;
+    spill_ctx_init(ctx, v, *live);
+ 
+    ctx->spilling = true;
+ 
+    ctx->blocks = rzalloc_array(ctx, struct ra_spill_block_state,
+                                ctx->live->block_count);
++   if (!ctx->blocks) {
++      ralloc_free(ctx);
++      return false;
++   }
+    rb_tree_init(&ctx->full_live_intervals);
+    rb_tree_init(&ctx->half_live_intervals);
+ 
+@@ -2190,7 +2204,11 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
+    ctx->spill_slot = v->pvtmem_size;
+ 
+    add_base_reg(ctx, ir);
+-   compute_next_distance(ctx, ir);
++   if (!compute_next_distance(ctx, ir)) {
++      /* Both distance rows and the temporary array are children of ctx. */
++      ralloc_free(ctx);
++      return false;
++   }
+ 
+    unmark_dead(ir);
+ 

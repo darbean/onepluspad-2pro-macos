@@ -1385,6 +1385,7 @@ def compile_native_metal(output, inputs, image):
     (directory / 'NativeAdrenoMetal').unlink(missing_ok=True)
     pin = tomllib.loads((REPO / 'pins/native-metal.lock.toml').read_text())
     reset_checkout('mesa-native', pin['mesa'], inputs, directory / 'mesa')
+    run('git', '-C', directory / 'mesa', 'apply', REPO / 'tools/native-metal/ir3-spill-oom.patch')
     sdk = ensure_mac_sdk(output, inputs)
     # Mount the pinned SDK and optional offline Rust toolchain read-only instead of copying them on every rebuild.
     mounts = ['-v', f'{sdk}:/macos-sdk:ro']
@@ -1486,7 +1487,7 @@ def graphics_versions(builtin_pack=None, *, image=''):
     if image:
         native_metal.update(image.encode())
     update(native_metal, [REPO / 'pins/native-metal.lock.toml', REPO / 'tools/build-support/native-metal.py',
-                          REPO / 'userland/nativemetal'])
+                          REPO / 'tools/native-metal/ir3-spill-oom.patch', REPO / 'userland/nativemetal'])
     panel_active = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']['active']
     turnip = hashlib.sha256(common + json.dumps(panel_active, sort_keys=True).encode())
     update(turnip, [REPO / 'userland/turnip/patches', REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h',

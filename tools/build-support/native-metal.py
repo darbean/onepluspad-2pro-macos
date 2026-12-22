@@ -154,7 +154,8 @@ def build_mesa(pin, jobs):
     cross = BUILD / 'cross-arm64e.txt'
     stamp = meson_build / '.native-metal-pin'
     write_mesa_cross(cross)
-    key = pin['commit'] + '\n' + cross.read_text()
+    overlay = PROJECT / 'tools/native-metal/ir3-spill-oom.patch'
+    key = pin['commit'] + '\n' + hashlib.sha256(overlay.read_bytes()).hexdigest() + '\n' + cross.read_text()
     if meson_build.exists() and (not stamp.is_file() or stamp.read_text() != key):
         shutil.rmtree(meson_build)
     if not (meson_build / 'build.ninja').is_file():
