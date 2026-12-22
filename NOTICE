@@ -207,6 +207,14 @@ Native build inputs
   The Metal patch metal-render-state-dedup ports UniXNU/AdrenoMetal (MIT)
   1ec39241a3648ed18024d6434dc8797c32e93d82.
 
+  The default NativeAdrenoMetal.bundle is built from userland/nativemetal,
+  the tree of BapiGso/NativeMetal f6d96161c3ac0877ae859993fae1f4c040e5edd2
+  (UniXNU/NativeMetal pull request #93, BSD-2-Clause-Patent), pinned in
+  pins/native-metal.lock.toml, with SPDX .license sidecars added for files
+  that carry no header in the upstream tree. Its AIR -> NIR -> IR3 compiler
+  links static archives of Mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  (MIT) from https://gitlab.freedesktop.org/mesa/mesa, also pinned there.
+
   The host builds the Metal frontend and bridge using Droid-VM/NativeMetal
   7e5c5210c5b17d9f41bf0063b7ec5f4cb71d42f5 and steelbrain/metal2vulkan
   46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71 (pinned in

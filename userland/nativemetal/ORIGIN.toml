@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Whole-tree import of UniXNU/NativeMetal PR #93 (A8XX PM4 emitter, Sm8750Gpu direct transport, Linux RAM lab),
+# branch BapiGso:feat/a830. Keep local changes in separate commits.
+url = "https://github.com/BapiGso/NativeMetal"
+commit = "f6d96161c3ac0877ae859993fae1f4c040e5edd2"
+license = "BSD-2-Clause-Patent"
+paths = ["."]

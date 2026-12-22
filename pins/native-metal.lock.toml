@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Vendored source identity for userland/nativemetal (UniXNU/NativeMetal PR #93, BapiGso:feat/a830).
+[source]
+url = "https://github.com/BapiGso/NativeMetal"
+commit = "f6d96161c3ac0877ae859993fae1f4c040e5edd2"
+license = "BSD-2-Clause-Patent"
+abi = 2
+
+[mesa]
+url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+commit = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
