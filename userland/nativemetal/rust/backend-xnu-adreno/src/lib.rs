@@ -494,6 +494,23 @@ fn arm64_release_store_barrier() {
     }
 }
 
+/// Drains write-combined CPU stores to memory before the GPU reads them (full-system store DSB).
+#[inline]
+fn arm64_wc_drain_barrier() {
+    fence(Ordering::Release);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb st", options(nostack, preserves_flags));
+    }
+}
+
+#[inline]
+pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
+    if ptr != 0 && len > 0 {
+        arm64_clean_dcache_range(ptr as *const u8, len);
+    }
+}
+
 pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     transport: T,
     params: NativeAdrenoAbiParams,
@@ -528,6 +545,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     /// preventing concurrent idle-sweep/purge calls from freeing the ring while in flight.
     pm4_ring_submit_pinned: bool,
     is_ws_process: bool,
+    /// Owned BOs' CPU views are write-combined (`XnuAdrenoTransport::owned_cpu_view_uncached`):
+    /// no `dc cvac` / `dc civac` around GPU use, only a store drain before submit.
+    owned_cpu_uncached: bool,
     pub pm4_ring_hits: u64,
     pub pm4_ring_fallbacks: u64,
     pub ib_pool_hits: u64,
@@ -689,6 +709,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             };
         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
+        // `NM_V2_OWNED_CPU_MAINT=1` keeps the per-use CPU cache maintenance on owned BOs anyway.
+        let owned_cpu_uncached = transport.owned_cpu_view_uncached()
+            && !matches!(std::env::var("NM_V2_OWNED_CPU_MAINT").as_deref(), Ok(v) if !v.is_empty() && v != "0");
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
             let ws = is_window_server_process();
@@ -730,6 +753,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             pm4_ring_promoted: false,
             pm4_ring_submit_pinned: false,
             is_ws_process,
+            owned_cpu_uncached,
             pm4_ring_hits: 0,
             pm4_ring_fallbacks: 0,
             ib_pool_hits: 0,
@@ -871,12 +895,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
-    pub fn make_gpu_visible_range(
-        &mut self,
+    pub fn prepare_gpu_visible_range(
+        &self,
         token: NmResourceToken,
         byte_offset: u64,
         byte_len: u64,
-    ) -> Result<(), XnuAdrenoError> {
+    ) -> Result<Option<(usize, usize)>, XnuAdrenoError> {
         let bo = self
             .bos
             .get(&token.id)
@@ -894,13 +918,32 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             if let Some(ptr) = bo.cpu_ptr {
                 if byte_offset < bo.size_bytes && byte_len > 0 {
                     let avail = bo.size_bytes - byte_offset;
-                    let clean_len = byte_len.min(avail);
-                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) };
-                    arm64_clean_dcache_range(clean_ptr, clean_len as usize);
-                    self.cpu_clean_count += 1;
-                    self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(clean_len);
+                    let clean_len = byte_len.min(avail) as usize;
+                    let clean_ptr = unsafe { ptr.add(byte_offset as usize) } as usize;
+                    return Ok(Some((clean_ptr, clean_len)));
                 }
             }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    pub fn record_cpu_clean(&mut self, len: usize) {
+        if len > 0 {
+            self.cpu_clean_count += 1;
+            self.cpu_clean_bytes = self.cpu_clean_bytes.saturating_add(len as u64);
+        }
+    }
+
+    pub fn make_gpu_visible_range(
+        &mut self,
+        token: NmResourceToken,
+        byte_offset: u64,
+        byte_len: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        if let Some((ptr, len)) = self.prepare_gpu_visible_range(token, byte_offset, byte_len)? {
+            clean_dcache_range_unlocked(ptr, len);
+            self.record_cpu_clean(len);
         }
         Ok(())
     }
@@ -1132,6 +1175,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         (self.params.flags & params_flags::OWNED_COHERENT) != 0
     }
 
+    /// Whether the CPU must clean (and invalidate) owned BOs around GPU use: they are neither
+    /// I/O coherent nor uncached for the CPU. On the direct A830 kext they are write-combined,
+    /// so a `dc cvac` sweep only costs time (a whole BO per GPU read in the compositor).
+    pub fn owned_needs_cpu_maint(&self) -> bool {
+        !self.owned_is_coherent() && !self.owned_cpu_uncached
+    }
+
     fn is_compositor_exe_name(name: &str) -> bool {
         matches!(name, "WindowServer" | "backboardd")
     }
@@ -1186,6 +1236,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.purge_ib_pool();
         }
         Ok(pressure)
+    }
+
+    pub fn query_dpu_ubwc_scanout_mode(&mut self) -> Result<u32, XnuAdrenoError> {
+        let mut p = NativeAdrenoAbiParams::default();
+        self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
+        self.params = p;
+        let mode = (p.flags >> params_flags::DPU_UBWC_MODE_SHIFT) & params_flags::DPU_UBWC_MODE_MASK;
+        Ok(if mode <= 2 { mode } else { 0 })
     }
 
     pub fn pooled_ib_count(&self) -> usize {
@@ -1765,7 +1823,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     core::ptr::write_bytes(ptr.add(flag_len), 0, total_len - flag_len);
                 }
             }
-            if !self.owned_is_coherent() {
+            if self.owned_needs_cpu_maint() {
                 arm64_clean_dcache_range(ptr, total_len);
                 self.cpu_clean_count += 1;
             }
@@ -1837,7 +1895,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     flag_len,
                 );
             }
-            if !self.owned_is_coherent() {
+            if self.owned_needs_cpu_maint() {
                 arm64_clean_dcache_range(sub_ptr, flag_len);
                 self.cpu_clean_count += 1;
             }
@@ -2176,7 +2234,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         } else if !is_compressed && prep.req.layout == native_metal_schema::ImageLayout::Linear as u16 {
             eff_vis_flags |= visibility_flags::SCANOUT_COMPATIBLE;
         }
-        if !coherent {
+        if !coherent && !self.owned_cpu_uncached {
             eff_vis_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                 | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
         }
@@ -2307,13 +2365,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
         }
         let want_gpu_ro = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
-        let allow_coherent_iosurface = req.kind
-            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && self.import_rw_coherent_supported();
+        let is_iosurface_import =
+            req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let want_rw_coherent_import = !want_gpu_ro
             && self.owned_is_coherent()
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
-                || allow_coherent_iosurface);
+                || (is_iosurface_import && self.import_rw_coherent_supported()));
         Ok(PreparedHostImport {
             req: *req,
             host_addr,
@@ -2324,7 +2381,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             owned_is_coherent: self.owned_is_coherent(),
             want_gpu_ro,
             want_rw_coherent_import,
-            import_uncached_probe: self.import_uncached_probe_supported(),
+            import_uncached_probe: is_iosurface_import && self.import_uncached_probe_supported(),
             base_vis_flags: imp_flags,
             import_ubwc_layout,
         })
@@ -2662,30 +2719,25 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
         // transient kernel error can be retried and never drops the handle silently.
-        let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
-            let bo = self
-                .bos
-                .get(&token.id)
-                .filter(|b| b.token == token)
-                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-            (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
-        };
-        if let Some(tok) = cpu_token {
-            if let Some(ptr) = cpu_ptr {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
+        let bo = self
+            .bos
+            .get_mut(&token.id)
+            .filter(|b| b.token == token)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let (handle, iova, size_bytes) = (bo.handle, bo.iova, bo.size_bytes);
+        if let Some(tok) = bo.cpu_token {
+            if let Some(ptr) = bo.cpu_ptr {
+                self.transport.unmap_cpu_view(tok, ptr)?;
+                bo.cpu_ptr = None;
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle,
                 token: tok,
                 reserved: 0,
             };
-            let _ = self
-                .transport
-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
-            if let Some(bo) = self.bos.get_mut(&token.id) {
-                bo.cpu_ptr = None;
-                bo.cpu_token = None;
-            }
+            self.transport
+                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
+            bo.cpu_token = None;
         }
         let free_req = NativeAdrenoAbiBoFree { handle };
         let free_res = self
@@ -3080,6 +3132,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
             Vec::with_capacity(segments.len());
         let coherent = self.owned_is_coherent();
+        // IB bytes need a `dc cvac` sweep only on cached non-coherent BOs; write-combined ones a store drain.
+        let ib_cpu_maint = self.owned_needs_cpu_maint();
         let rollback_gen = self.address_space_generation;
 
         // Pre-validate every segment & IB2 patch layout BEFORE touching either the PM4 ring or IB pool.
@@ -3352,11 +3406,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     };
                     cur_off += prep.aligned_64;
                 }
-                if coherent {
-                    arm64_release_store_barrier();
-                } else {
+                if ib_cpu_maint {
                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                     self.cpu_clean_count += 1;
+                } else if coherent {
+                    arm64_release_store_barrier();
+                } else {
+                    arm64_wc_drain_barrier();
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
             } else {
@@ -3540,10 +3596,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                 }
             }
-            if !coherent {
+            if ib_cpu_maint {
                 // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
                 arm64_clean_dcache_range(ptr, total_bytes);
                 self.cpu_clean_count += 1;
+            } else if !coherent {
+                arm64_wc_drain_barrier();
             }
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
@@ -3833,6 +3891,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
             Vec::with_capacity(segments.len());
         let coherent = self.owned_is_coherent();
+        // IB bytes need a `dc cvac` sweep only on cached non-coherent BOs; write-combined ones a store drain.
+        let ib_cpu_maint = self.owned_needs_cpu_maint();
         let rollback_gen = self.address_space_generation;
 
         struct PreparedSeg {
@@ -4105,11 +4165,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     };
                     cur_off += prep.aligned_64;
                 }
-                if coherent {
-                    arm64_release_store_barrier();
-                } else {
+                if ib_cpu_maint {
                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                     self.cpu_clean_count += 1;
+                } else if coherent {
+                    arm64_release_store_barrier();
+                } else {
+                    arm64_wc_drain_barrier();
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
                 self.pm4_ring_submit_pinned = true;
@@ -4289,9 +4351,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                     }
                 }
-                if !coherent {
+                if ib_cpu_maint {
                     arm64_clean_dcache_range(ptr, total_bytes);
                     self.cpu_clean_count += 1;
+                } else if !coherent {
+                    arm64_wc_drain_barrier();
                 }
                 sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                     handle,
@@ -4901,43 +4965,42 @@ pub fn execute_prepared_free_bo_tunnel_raw(
     selector: u32,
     prep: &PreparedBoFree,
 ) -> PreparedBoFreeOutcome {
+    execute_bo_release(
+        prep,
+        |tok, ptr| crate::transport::iokit::unmap_cpu_view_raw(connect, tok, ptr),
+        |method, input| {
+            crate::transport::iokit::call_tunnel_raw(connect, selector, method, input, &mut [])
+                .map(|_| ())
+        },
+    )
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn execute_bo_release(
+    prep: &PreparedBoFree,
+    unmap: impl FnOnce(u32, *mut u8) -> Result<(), XnuAdrenoError>,
+    mut call: impl FnMut(u32, &[u8]) -> Result<(), XnuAdrenoError>,
+) -> PreparedBoFreeOutcome {
     let mut rem_tok = prep.cpu_token.unwrap_or(0);
     let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
-    if rem_tok != 0 {
-        if !rem_ptr.is_null() {
-            let _ = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr);
-            rem_ptr = core::ptr::null_mut();
+    // Commit each step separately: a retry must neither unmap a stale address nor lose a lease.
+    let result = (|| {
+        if rem_tok != 0 {
+            if !rem_ptr.is_null() {
+                unmap(rem_tok, rem_ptr)?;
+                rem_ptr = core::ptr::null_mut();
+            }
+            let req = NativeAdrenoAbiBoCpuUnmap {
+                handle: prep.handle,
+                token: rem_tok,
+                reserved: 0,
+            };
+            call(method::BO_CPU_UNMAP, as_bytes(&req))?;
+            rem_tok = 0;
         }
-        let unmap_req = NativeAdrenoAbiBoCpuUnmap {
-            handle: prep.handle,
-            token: rem_tok,
-            reserved: 0,
-        };
-        let _ = crate::transport::iokit::call_tunnel_raw(
-            connect,
-            selector,
-            method::BO_CPU_UNMAP,
-            as_bytes(&unmap_req),
-            &mut [],
-        );
-        rem_tok = 0;
-    }
-    let free_req = NativeAdrenoAbiBoFree {
-        handle: prep.handle,
-    };
-    let result = crate::transport::iokit::call_tunnel_raw(
-        connect,
-        selector,
-        method::BO_FREE,
-        as_bytes(&free_req),
-        &mut [],
-    )
-    .map(|_| ());
-    PreparedBoFreeOutcome {
-        result,
-        rem_cpu_token: rem_tok,
-        rem_cpu_ptr: rem_ptr,
-    }
+        call(method::BO_FREE, as_bytes(&NativeAdrenoAbiBoFree { handle: prep.handle }))
+    })();
+    PreparedBoFreeOutcome { result, rem_cpu_token: rem_tok, rem_cpu_ptr: rem_ptr }
 }
 
 /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
@@ -5602,7 +5665,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
                     flags |= visibility_flags::SCANOUT_COMPATIBLE;
                 }
-                if !coherent {
+                if !coherent && !self.owned_cpu_uncached {
                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
                 }
@@ -5624,14 +5687,13 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         // `IMPORT_RW_COHERENT` (eliminating per-frame 6-20 MiB kernel `dc civac` on client
         // drawables while keeping WindowServer / DPU scanout and WC surfaces non-coherent
         // with automatic `K_IORETURN_BAD_ARGUMENT` fallback to `writeback=0, shareability=2`).
-        let allow_coherent_iosurface = req.kind
-            == native_metal_schema::ResourceKind::ExternalIoSurface as u16
-            && self.import_rw_coherent_supported();
+        let is_iosurface_import =
+            req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let want_rw_coherent_import = is_imported
             && !want_gpu_ro
             && self.owned_is_coherent()
             && (req.kind == native_metal_schema::ResourceKind::Buffer as u16
-                || allow_coherent_iosurface);
+                || (is_iosurface_import && self.import_rw_coherent_supported()));
         let owned_coherent_req = !is_imported && coherency == CoherencyMode::OwnedCoherent;
         let writeback = u32::from(owned_coherent_req || want_rw_coherent_import);
         let shareability = if writeback != 0 {
@@ -5644,8 +5706,10 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         } else {
             map_perm::READ | map_perm::WRITE
         };
-        let probe_uncached_first =
-            is_imported && !want_gpu_ro && !want_rw_coherent_import && self.import_uncached_probe_supported();
+        let probe_uncached_first = is_iosurface_import
+            && !want_gpu_ro
+            && !want_rw_coherent_import
+            && self.import_uncached_probe_supported();
         let mut map_req = NativeAdrenoAbiBoMap {
             handle,
             iova,
@@ -5694,7 +5758,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             effective_rw_coherent_import = false;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if is_iosurface_import && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
@@ -5736,7 +5800,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             map_req.permissions = mapped_permissions;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if is_iosurface_import && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
@@ -6172,26 +6236,35 @@ mod tests {
         );
         assert_eq!((kr, n), (0, 2));
         assert_eq!(slept, vec![Duration::from_micros(50), Duration::from_micros(100)]);
-        // Always Busy: gives up once the sleep budget is spent, backoff capped at 2 ms.
+        // Each refused call also consumes budget. Never start another call after expiry.
         let mut calls = 0u32;
-        let mut total = Duration::ZERO;
+        let total = std::cell::Cell::new(Duration::ZERO);
         let mut max_step = Duration::ZERO;
-        let (kr, n) = retry_direct_submit_busy(
-            method::SUBMIT,
-            Duration::from_millis(20),
+        let (kr, n) = crate::transport::retry_submit_until(
+            Duration::from_secs(2),
             || {
                 calls += 1;
+                total.set(total.get() + Duration::from_millis(200));
                 K_IORETURN_BUSY
             },
             |d| {
-                total += d;
+                total.set(total.get() + d);
                 max_step = max_step.max(d);
             },
+            || total.get(),
         );
-        assert_eq!(kr, K_IORETURN_BUSY);
-        assert_eq!(n + 1, calls);
-        assert!(total >= Duration::from_millis(20) && total < Duration::from_millis(23));
+        assert_eq!((kr, n, calls), (K_IORETURN_BUSY, 9, 10));
         assert_eq!(max_step, Duration::from_millis(2));
+        total.set(Duration::ZERO);
+        let mut calls = 0;
+        let result = crate::transport::retry_submit_until(
+            Duration::from_millis(1),
+            || { calls += 1; K_IORETURN_BUSY },
+            |_| total.set(Duration::from_millis(2)),
+            || total.get(),
+        );
+        assert_eq!(result, (K_IORETURN_BUSY, 0));
+        assert_eq!(calls, 1);
         // Other methods and other errors are never retried.
         let mut calls = 0u32;
         let (kr, n) = retry_direct_submit_busy(method::BO_FREE, Duration::from_secs(2), || {
@@ -6267,7 +6340,9 @@ mod tests {
         assert!(!backend.manifest_submit_active());
         assert!(!backend.has_memory_pressure().unwrap(), "GPU_PRIVATE must not read as MEMORY_PRESSURE");
 
-        // Owned BO: non-coherent, so the CPU cleans (dc cvac + dsb sy) before GPU use.
+        // Owned BO: not I/O coherent, but write-combined for the CPU on the direct kernel, so it
+        // carries no CPU maintenance flags and nothing sweeps it with `dc cvac` before GPU use.
+        assert!(!backend.owned_needs_cpu_maint());
         let req = ResourceAllocRequest {
             kind: ResourceKind::Buffer as u16,
             size_bytes: 8192,
@@ -6286,9 +6361,13 @@ mod tests {
             external_handle: None,
         };
         let owned = backend.allocate_or_import(&req).unwrap();
+        let maint = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+        assert_eq!(owned.visibility.capability_flags & maint, 0);
         backend.write_bo(owned.token, 0, b"A830").unwrap();
+        let cleans = backend.cpu_clean_count;
         backend.make_gpu_visible(owned.token).unwrap();
-        assert!(backend.cpu_clean_count >= 1);
+        assert_eq!(backend.cpu_clean_count, cleans);
         assert_eq!(&backend.read_bo(owned.token, 0, 4).unwrap(), b"A830");
 
         // Host import, then a scoped submit naming it: the 3872-byte scoped record is refused
@@ -6306,6 +6385,8 @@ mod tests {
                 ..req
             })
             .unwrap();
+        // Imported pages stay the owner's (cacheable), so they keep explicit maintenance.
+        assert_ne!(imp.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
         let nop_ib = [0x7010_0001u32, 0u32];
         let f1 = backend.submit_ibs_scoped(&[&nop_ib], &[(imp.token, true)], None, 1_000_000).unwrap();
         assert!(!backend.scoped_submit_supported);
@@ -6597,6 +6678,16 @@ mod tests {
         let free_after_alloc = backend.free_iova_bytes();
         assert_eq!(free_after_alloc, 60 * 1024);
 
+        let cpu_token = backend.bos[&a.token.id].cpu_token.unwrap();
+        backend.transport_mut().fail_method = Some(method::BO_CPU_UNMAP);
+        assert!(matches!(backend.free_bo(a.token), Err(XnuAdrenoError::IoKitError {
+            method: method::BO_CPU_UNMAP, ..
+        })));
+        assert_eq!(backend.bos[&a.token.id].cpu_ptr, None);
+        assert_eq!(backend.bos[&a.token.id].cpu_token, Some(cpu_token));
+        assert_eq!(backend.transport().live_cpu_token_count(), 1);
+        assert_eq!(backend.free_iova_bytes(), free_after_alloc);
+
         // Simulate kernel BO_FREE failure: IOVA MUST remain quarantined (never recycled)!
         backend.transport_mut().fail_method = Some(method::BO_FREE);
         assert!(backend.free_bo(a.token).is_err());
@@ -6609,6 +6700,48 @@ mod tests {
         assert_eq!(backend.free_iova_bytes(), 56 * 1024);
         backend.free_bo(b.token).unwrap();
         assert_eq!(backend.free_iova_bytes(), 60 * 1024);
+        backend.free_bo(a.token).unwrap();
+        assert_eq!(backend.free_iova_bytes(), 64 * 1024);
+        assert_eq!(backend.transport().live_cpu_token_count(), 0);
+    }
+
+    #[test]
+    fn unlocked_release_retries_only_the_failed_step() {
+        let mut byte = 0u8;
+        let ptr = &mut byte as *mut u8;
+        let mut prep = PreparedBoFree {
+            token: NmResourceToken {
+                id: 1,
+                generation: 1,
+                kind: ResourceKind::Buffer as u16,
+                flags: 0,
+            },
+            handle: 12,
+            cpu_token: Some(7),
+            cpu_ptr: Some(ptr),
+            iova_range: None,
+        };
+        let err = XnuAdrenoError::InvalidBoHandle;
+        let mut calls = Vec::new();
+        for step in 0..4 {
+            let out = execute_bo_release(&prep, |tok, addr| {
+                assert!(step < 2);
+                assert_eq!((tok, addr), (7, ptr));
+                if step == 0 { Err(err.clone()) } else { Ok(()) }
+            }, |op, _| {
+                calls.push(op);
+                if step == 1 || (step == 2 && op == method::BO_FREE) {
+                    return Err(err.clone());
+                }
+                Ok(())
+            });
+            assert_eq!(out.result, if step < 3 { Err(err.clone()) } else { Ok(()) });
+            prep.cpu_token = (out.rem_cpu_token != 0).then_some(out.rem_cpu_token);
+            prep.cpu_ptr = (!out.rem_cpu_ptr.is_null()).then_some(out.rem_cpu_ptr);
+            assert_eq!(prep.cpu_ptr, (step == 0).then_some(ptr));
+            assert_eq!(prep.cpu_token, (step < 2).then_some(7));
+        }
+        assert_eq!(calls, [method::BO_CPU_UNMAP, method::BO_CPU_UNMAP, method::BO_FREE, method::BO_FREE]);
     }
 
     #[test]

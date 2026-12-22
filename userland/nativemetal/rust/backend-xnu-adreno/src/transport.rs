@@ -91,25 +91,39 @@ pub fn direct_submit_busy_stats() -> (u64, u64) {
 }
 
 /// Runs `call` and, for `Submit` only, runs it again while it answers `kIOReturnBusy`, sleeping
-/// 50 us doubling to 2 ms between tries until `limit` of sleep has passed. Returns the last
-/// status and the number of retries.
-pub fn retry_direct_submit_busy<C, S>(abi_method: u32, limit: std::time::Duration, mut call: C, mut sleep: S) -> (i32, u32)
+/// 50 us doubling to 2 ms. The retry deadline includes time spent inside IOKit;
+/// a call already in progress cannot be interrupted or presumed not submitted.
+pub fn retry_direct_submit_busy<C, S>(abi_method: u32, limit: std::time::Duration, mut call: C, sleep: S) -> (i32, u32)
 where
     C: FnMut() -> i32,
     S: FnMut(std::time::Duration),
 {
+    if abi_method != method::SUBMIT {
+        return (call(), 0);
+    }
+    let start = std::time::Instant::now();
+    retry_submit_until(limit, call, sleep, || start.elapsed())
+}
+
+pub(super) fn retry_submit_until(
+    limit: std::time::Duration,
+    mut call: impl FnMut() -> i32,
+    mut sleep: impl FnMut(std::time::Duration),
+    elapsed: impl Fn() -> std::time::Duration,
+) -> (i32, u32) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     let mut kr = call();
-    if abi_method != method::SUBMIT || kr != K_IORETURN_BUSY {
+    if kr != K_IORETURN_BUSY {
         return (kr, 0);
     }
     let mut backoff = Duration::from_micros(50);
-    let mut slept = Duration::ZERO;
     let mut retries = 0u32;
-    while kr == K_IORETURN_BUSY && slept < limit {
+    while kr == K_IORETURN_BUSY && elapsed().saturating_add(backoff) < limit {
         sleep(backoff);
-        slept += backoff;
+        if elapsed() >= limit {
+            break;
+        }
         backoff = (backoff * 2).min(Duration::from_millis(2));
         retries += 1;
         kr = call();
@@ -136,10 +150,8 @@ pub fn direct_translate_reply(abi_method: u32, output: &mut [u8]) {
 /// Which channels `IoKitAdrenoTransport::open` may use (`NATIVE_METAL_XNU_TRANSPORT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelPolicy {
-    /// Tunnel selector probe, then the mailbox, then the direct table (default). The kernels
-    /// that serve a tunnel answer first, so their behaviour does not change; the direct kernel
-    /// refuses every probe (`kIOReturnBadArgument` for the two selectors whose record is 8
-    /// bytes, `BoFree` and `CloseQueue`, as the probe names no live object) and has no mailbox.
+    /// Try the read-only direct Query before the tunnel and mailbox. The 8-byte tunnel
+    /// probe would otherwise dispatch as BoFree and CloseQueue on a direct kernel.
     Auto,
     /// Tunnel or mailbox only.
     Tunnel,
@@ -148,6 +160,19 @@ pub enum ChannelPolicy {
 }
 
 impl ChannelPolicy {
+    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    fn select<T>(
+        self,
+        direct: impl FnOnce() -> Result<T, XnuAdrenoError>,
+        tunnel: impl FnOnce() -> Result<T, XnuAdrenoError>,
+    ) -> Result<T, XnuAdrenoError> {
+        match self {
+            Self::Auto => direct().or_else(|_| tunnel()),
+            Self::Direct => direct(),
+            Self::Tunnel => tunnel(),
+        }
+    }
+
     pub fn from_env() -> Self {
         Self::parse(std::env::var("NATIVE_METAL_XNU_TRANSPORT").ok().as_deref())
     }
@@ -158,6 +183,30 @@ impl ChannelPolicy {
             Some(t) if t.eq_ignore_ascii_case("tunnel") => Self::Tunnel,
             _ => Self::Auto,
         }
+    }
+}
+
+#[test]
+fn auto_direct_query_avoids_destructive_tunnel_probes() {
+    let selected = ChannelPolicy::Auto.select(
+        || Ok(direct::SELECTOR),
+        || panic!("a direct kernel would dispatch the probe as BoFree and CloseQueue"),
+    );
+    assert_eq!(selected.unwrap(), direct::SELECTOR);
+}
+
+#[test]
+fn channel_fallback_preserves_sandbox_selectors_and_forced_modes() {
+    let rejected = || Err(XnuAdrenoError::UnsupportedMethod(method::QUERY));
+    for allowed in [method::BO_FREE, method::CLOSE_QUEUE] {
+        let tunnel = || {
+            discover_tunnel_selector(|s| if s == allowed { 0 } else { -1 })
+                .ok_or(XnuAdrenoError::UnsupportedMethod(NATIVE_ADRENO_PROBE_METHOD))
+        };
+        assert_eq!(ChannelPolicy::Auto.select(rejected, tunnel).unwrap(), allowed);
+        assert_eq!(ChannelPolicy::Tunnel.select(|| panic!("forced tunnel"), tunnel).unwrap(), allowed);
+        assert!(matches!(ChannelPolicy::Direct.select(rejected, tunnel),
+            Err(XnuAdrenoError::UnsupportedMethod(method::QUERY))));
     }
 }
 
@@ -181,6 +230,14 @@ pub trait XnuAdrenoTransport: Send {
     /// The single-page `0xC0DE` mailbox is capped at `0x700` (1792 B) and cannot submit IBs (`C2-P0.1`).
     fn supports_submit(&self) -> bool {
         true
+    }
+
+    /// Whether owned BOs' CPU views are uncached (write-combined): the CPU then holds none of
+    /// their lines, so they need no cache maintenance around GPU use, only a store drain before
+    /// submit. The direct `Sm8750Gpu` kext makes every user BO write-combined (the pages' pmap
+    /// attribute), and `IOConnectMapMemory64` with the default cache mode inherits it.
+    fn owned_cpu_view_uncached(&self) -> bool {
+        false
     }
 
     /// Maps the read-only shared fence/status page (`NativeAdrenoStatusPageType = 'STAT'`) when
@@ -472,10 +529,8 @@ pub mod iokit {
     }
 
     impl IoKitAdrenoTransport {
-        /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
-        /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
-        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3),
-        /// then to the direct table (`abi::direct`) -- see `ChannelPolicy`.
+        /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`) and
+        /// negotiates the channel on that connection according to `ChannelPolicy`.
         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
             Self::open_with_policy(accelerator_service, ChannelPolicy::from_env())
         }
@@ -513,24 +568,22 @@ pub mod iokit {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
 
-            if policy == ChannelPolicy::Direct {
-                return match Self::probe_direct(connect) {
-                    Ok(()) => Ok(Self {
-                        connect,
-                        channel: TransportChannel::Direct,
-                    }),
-                    Err(status) => {
-                        unsafe {
-                            let _ = IOServiceClose(connect);
-                        }
-                        Err(XnuAdrenoError::IoKitError {
-                            method: method::QUERY,
-                            status,
-                        })
-                    }
-                };
+            let channel = policy.select(
+                || Self::probe_direct(connect)
+                    .map(|()| TransportChannel::Direct)
+                    .map_err(|status| XnuAdrenoError::IoKitError { method: method::QUERY, status }),
+                || Self::probe_tunnel(connect),
+            );
+            match channel {
+                Ok(channel) => Ok(Self { connect, channel }),
+                Err(error) => {
+                    unsafe { IOServiceClose(connect); }
+                    Err(error)
+                }
             }
+        }
 
+        fn probe_tunnel(connect: IoConnect) -> Result<TransportChannel, XnuAdrenoError> {
             let mut probe_hdr = [0u8; 8];
             probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
             probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
@@ -550,10 +603,7 @@ pub mod iokit {
                 last_kr = st;
                 st
             }) {
-                return Ok(Self {
-                    connect,
-                    channel: TransportChannel::Tunnel { selector },
-                });
+                return Ok(TransportChannel::Tunnel { selector });
             }
 
             // No selector in 0..256 admitted by sandbox: try `0xC0DE` mailbox fallback
@@ -574,13 +624,10 @@ pub mod iokit {
                 let base = addr as *mut u32;
                 let magic = unsafe { read_volatile(base) };
                 if magic == NATIVE_ADRENO_MAILBOX_MAGIC {
-                    return Ok(Self {
-                        connect,
-                        channel: TransportChannel::Mailbox {
-                            base,
-                            seq: 0,
-                            poisoned: false,
-                        },
+                    return Ok(TransportChannel::Mailbox {
+                        base,
+                        seq: 0,
+                        poisoned: false,
                     });
                 }
                 unsafe {
@@ -593,16 +640,6 @@ pub mod iokit {
                 }
             }
 
-            if policy == ChannelPolicy::Auto && Self::probe_direct(connect).is_ok() {
-                return Ok(Self {
-                    connect,
-                    channel: TransportChannel::Direct,
-                });
-            }
-
-            unsafe {
-                let _ = IOServiceClose(connect);
-            }
             Err(XnuAdrenoError::IoKitError {
                 method: NATIVE_ADRENO_PROBE_METHOD,
                 status: if mkr != KERN_SUCCESS { mkr } else { last_kr },
@@ -730,6 +767,10 @@ pub mod iokit {
     impl XnuAdrenoTransport for IoKitAdrenoTransport {
         fn supports_submit(&self) -> bool {
             !self.is_mailbox()
+        }
+
+        fn owned_cpu_view_uncached(&self) -> bool {
+            self.is_direct()
         }
 
         fn call_tunnel(
@@ -1788,6 +1829,10 @@ impl MockXnuTransport {
 }
 
 impl XnuAdrenoTransport for MockXnuTransport {
+    fn owned_cpu_view_uncached(&self) -> bool {
+        self.direct_abi
+    }
+
     fn call_tunnel(
         &mut self,
         abi_method: u32,

@@ -1350,21 +1350,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         for (const auto &rel : rspan) {
             if ((rel.access_flags & 2u) != 0u &&
                 rel.resource_index < hdr.resource_count &&
-                (resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4 ||
-                 (limits.chip_id == NM_ADRENO750_CHIP_ID &&
-                  resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
-                  resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY))) {
-                return true;
-            }
-        }
-        return false;
-    };
-    auto cs_cmd_reads_or_writes_tex = [&](uint32_t idx) -> bool {
-        const auto rspan = relocs_by_cmd[idx];
-        for (const auto &rel : rspan) {
-            if (rel.resource_index < hdr.resource_count &&
-                resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
-                resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY) {
+                resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4) {
                 return true;
             }
         }
@@ -1388,7 +1374,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
                     if ((rh & 64u) != 0u) return false;
                     if (!a740_ubwc_uche_ok && (rh & 2u) != 0u) return false;
-                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 1u) != 0u) return false;
+                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 8u) != 0u) return false;
                     continue;
                 }
                 case NM_CMD_SIGNAL_FENCE:
@@ -1398,9 +1384,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     }
                     return false;
                 case NM_CMD_DISPATCH_COMPUTE:
-                    return a740_ubwc_uche_ok ||
-                           (!cs_cmd_touches_ubwc(j) &&
-                            (limits.chip_id != NM_ADRENO750_CHIP_ID || !cs_cmd_reads_or_writes_tex(j)));
+                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
                 default:
                     return false;
             }
@@ -1493,6 +1477,11 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
         uint64_t oq_offset = 0ULL;
         int32_t oq_slot_idx = -1;
         bool oq_hw_open = false;
+        // Draw barriers cannot order two overlapping primitives within one draw.
+        // A830 needs raster order for framebuffer reads even without UBWC flags.
+        bool needs_primitive_flush(bool reads_fb) const {
+            return pass_raster_order_feedback || (reads_fb && (CHIP >= A8XX || pass_has_ubwc_color));
+        }
         bool pass_has_ubwc_color = false;
         bool pass_raster_order_feedback = false;
         bool single_prim_flush_active = false;
@@ -2549,8 +2538,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             }
                         }
                         if (!record_only) {
-                            const bool want_flush =
-                                pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                            const bool want_flush = pstate.needs_primitive_flush(reads_fb);
                             if (want_flush != pstate.single_prim_flush_active) {
                                 const auto gras_sc = GRAS_SC_CNTL(
                                     CHIP,
@@ -2820,12 +2808,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     }
                 }
                 if (!record_only && !pstate.binning_only) {
-                    // SYSMEM passes emit explicit FB-fetch barriers before every FB-fetch draw.
-                    // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
-                    // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
-                    // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
-                    const bool want_flush =
-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
+                    const bool want_flush = pstate.needs_primitive_flush(reads_fb);
                     if (want_flush != pstate.single_prim_flush_active) {
                         // A830 keeps FLUSH_PER_OVERLAP_AND_OVERWRITE, as validated on hardware.
                         const auto fb_prim_mode = (dst_writer.is_a750() || dst_writer.is_a8xx())
@@ -6959,12 +6942,10 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                 st = writer.emit_a750_bv_wait_for_br(false);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            // Mesa Turnip tu_pipeline.cc:3823-3835: FLUSH_PER_OVERLAP_AND_OVERWRITE is
-                            // only needed in GMEM for explicit raster-order feedback (raster_order_group),
-                            // NOT for subpass FB-fetch separated by explicit emit_a740_gmem_fb_fetch_barrier()!
-                            // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
-                            // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
-                            const bool gmem_fb_order = raster_order_feedback;
+                            // GMEM replays a recorded body without SYSMEM's per-bind mode toggles.
+                            // Use the merged fetch mask, not barriers alone, to order A830 fetches.
+                            const bool gmem_fb_order = raster_order_feedback ||
+                                (CHIP >= A8XX && gmem_fb_fetch_mask != 0u);
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
@@ -7737,11 +7718,15 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     // depth, or stencil attachment, emit an empty-body GMEM Clear+Store pre-pass
                     // (using hardware BLIT_EVENT_CLEAR + BLIT_EVENT_STORE to DDR) and switch the
                     // cleared attachments to LOAD for the Sysmem pass.
-                    NmMsaaSysmemClearPrepassPlan pre_plan{};
-                    g_pm4_last_tag = "clear_prepass_plan";
-                    st = plan_msaa_sysmem_clear_prepass(rp, &pre_plan);
-                    if (st != NM_EMIT_OK) {
-                        return st;
+                    NmMsaaSysmemClearPrepassPlan pre_plan;
+                    pre_plan.needed = false;
+                    pre_plan.est_dwords = 0u;
+                    if ((rp.sample_count ? rp.sample_count : 1u) > 1u) {
+                        g_pm4_last_tag = "clear_prepass_plan";
+                        st = plan_msaa_sysmem_clear_prepass(rp, &pre_plan);
+                        if (st != NM_EMIT_OK) {
+                            return st;
+                        }
                     }
                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
                     const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
@@ -10404,6 +10389,15 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 uint16_t dst_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16) & 0xFFFFu);
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
+                const uint32_t rot_mode =
+                    (static_cast<uint32_t>(cmd.flags) >> NM_CMD_FLAG_BLIT_ROTATE_SHIFT) & 3u;
+                enum a6xx_rotation hw_rot = ROTATE_0;
+                switch (rot_mode) {
+                    case 1u: hw_rot = ROTATE_90; break;
+                    case 2u: hw_rot = ROTATE_180; break;
+                    case 3u: hw_rot = ROTATE_270; break;
+                    default: hw_rot = ROTATE_0; break;
+                }
 
                 if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
                      src_layout != NM_LAYOUT_UBWC_4) ||
@@ -10423,6 +10417,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     if (src_bc_alias == NM_FMT_NONE || dst_bc_alias == NM_FMT_NONE ||
                         src_bc_alias != dst_bc_alias ||
                         src_bc_bw != dst_bc_bw || src_bc_bh != dst_bc_bh ||
+                        rot_mode != 0u ||
                         src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                     }
@@ -10448,6 +10443,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                 }
+                const uint32_t dst_w = (rot_mode == 1u || rot_mode == 3u) ? height : width;
+                const uint32_t dst_h = (rot_mode == 1u || rot_mode == 3u) ? width : height;
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
@@ -10533,7 +10530,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                                                             .array_pitch = ex_cu.dst_flag_layer_size >> 2u).value);
                     } else {
                         st = nm_a740_validate_ubwc4_surface(
-                            dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
+                            dst_va, 0u, 0u, dst_w, dst_h, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
                         if (st != NM_EMIT_OK) return st;
                         for (uint32_t r = 0; r < cmd.resource_count; ++r) {
                             const auto &res = resources[cmd.resource_start + r];
@@ -10566,7 +10563,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 if (st != NM_EMIT_OK) return st;
 
                 const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(
-                    .rotate = ROTATE_0,
+                    .rotate = hw_rot,
                     .color_format = hw_dst_fmt,
                     .mask = 0xFu,
                     .ifmt = dst_ifmt,
@@ -10577,7 +10574,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
 
                 const auto gras_blt = GRAS_A2D_BLT_CNTL(
                     CHIP,
-                    .rotate = ROTATE_0,
+                    .rotate = hw_rot,
                     .color_format = hw_dst_fmt,
                     .mask = 0xFu,
                     .ifmt = dst_ifmt,
@@ -10669,7 +10666,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 if (st != NM_EMIT_OK) return st;
 
                 const auto tl = GRAS_A2D_DEST_TL(CHIP, .x = 0, .y = 0);
-                const auto br = GRAS_A2D_DEST_BR(CHIP, .x = width - 1, .y = height - 1);
+                const auto br = GRAS_A2D_DEST_BR(CHIP, .x = dst_w - 1, .y = dst_h - 1);
                 const uint32_t rect[2] = {
                     static_cast<uint32_t>(tl.value),
                     static_cast<uint32_t>(br.value),
@@ -10688,7 +10685,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                 if (st != NM_EMIT_OK) return st;
 
                 const auto sc_tl = GRAS_A2D_SCISSOR_TL(CHIP, .x = 0, .y = 0);
-                const auto sc_br = GRAS_A2D_SCISSOR_BR(CHIP, .x = width - 1, .y = height - 1);
+                const auto sc_br = GRAS_A2D_SCISSOR_BR(CHIP, .x = dst_w - 1, .y = dst_h - 1);
                 const uint32_t scissor[2] = {
                     static_cast<uint32_t>(sc_tl.value),
                     static_cast<uint32_t>(sc_br.value),
@@ -10958,7 +10955,7 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                     !writer.in_pass() &&
                     dst_is_sp_only_or_generic &&
                     (res_hints & 64u) == 0u &&
-                    (!writer.is_a750() || (res_hints & 1u) == 0u) &&
+                    (!writer.is_a750() || (res_hints & 8u) == 0u) &&
                     (a740_ubwc_uche_ok || (res_hints & 2u) == 0u) &&
                     (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                     next_work_is_direct_compute(ci)) {
