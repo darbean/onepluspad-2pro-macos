@@ -11,6 +11,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 BOARD = runpy.run_path(str(REPO / 'tools/board.py'))['CONFIG']
 CFG = BOARD['installer']
+DEFAULT_ANDROID_GIB = CFG.get('android_gib_default', CFG['android_gib'])
 VARIANTS = {v['name']: v for v in BOARD['variants']}
 DEFAULT_MODEL = BOARD['variants'][0]['name']
 SECTOR = CFG['sector_bytes']
@@ -182,7 +183,7 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
     nvram_bytes = CFG['macos_nvram_mib'] * MIB
     need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
-    android_gib = CFG['android_gib'] if android_gib is None else android_gib
+    android_gib = (DEFAULT_ANDROID_GIB if layout == 'android-macos' else CFG['android_gib']) if android_gib is None else android_gib
     need(isinstance(android_gib, int) and android_gib >= CFG['android_gib'],
          f'android-gib must be at least {CFG["android_gib"]} GiB')
     user_last = table.part('userdata').first + android_gib * GIB // SECTOR - 1

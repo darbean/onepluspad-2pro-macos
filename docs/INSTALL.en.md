@@ -87,12 +87,12 @@ The installed system logs in to the account of step 3 automatically, in the lang
 
 ### Layouts
 
-The installer shrinks Android's `userdata` to 16 GiB; layouts with Linux split the remaining space evenly between Linux and macOS.
+This fork's `android-macos` install defaults Android's `userdata` to 128 GiB (the old 16 GiB remains available explicitly); other layouts still default to 16 GiB, and layouts with Linux split the remaining space evenly between Linux and macOS.
 
 | Layout | Systems | 512 GB model | 256 GB model |
 | --- | --- | --- | --- |
 | macOS | macOS only (`userdata` kept as a 16 GiB placeholder) | macOS about 443 GiB | macOS about 201 GiB |
-| Android + macOS | Stock Android and macOS | Android 16 GiB, macOS about 443 GiB | Android 16 GiB, macOS about 201 GiB |
+| Android + macOS | Stock Android and macOS | Android 128 GiB, macOS about 331 GiB | Android 128 GiB, macOS about 89 GiB |
 | Ubuntu + macOS | macOS, with partitions reserved for Ubuntu | Linux system 60 GiB, data about 162 GiB, macOS about 221 GiB | Linux system 60 GiB, data about 41 GiB, macOS about 100 GiB |
 | Android + Ubuntu + macOS | Stock Android and macOS, with partitions reserved for Ubuntu | Android 16 GiB, Linux as above, macOS about 221 GiB | Android 16 GiB, Linux as above, macOS about 100 GiB |
 
@@ -103,7 +103,7 @@ The macOS column is the size of the system disk; there is also a 1 GiB `macos_es
 | Partition | On a fresh installation |
 | --- | --- |
 | Partition table | The space after `userdata` is laid out again: `linux_rootfs` (60 GiB) and `linux_data` with Linux, then `macos_esp` (1 GiB), `macos_nvram` (8 MiB) and `macos` |
-| `userdata`, `metadata` | Erased. `userdata` shrinks to 16 GiB |
+| `userdata`, `metadata` | Erased. `userdata` shrinks to the default (128 GiB for `android-macos`, 16 GiB for the other layouts) |
 | `macos_esp` | Formatted FAT32; receives the boot files, the device identity, the sensor calibration pack, the installation environment and the installer's backup (see [Recovery](#recovery)) |
 | `macos_nvram` | Zeroed |
 | `macos` | The system disk is assembled directly on the partition |

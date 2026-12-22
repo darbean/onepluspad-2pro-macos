@@ -74,12 +74,12 @@ cat VERSION
 
 ## 构建安装包
 
-先选布局（`--layout`）。安装器默认把 Android 的 `userdata` 缩到 16 GiB；含 Linux 的布局把剩下的空间在 Linux 和 macOS 之间对半分。
+先选布局（`--layout`）。本 fork 的 `android-macos` 布局默认把 Android 的 `userdata` 设为 128 GiB（原来的 16 GiB 仍可显式传入）；其他布局仍默认 16 GiB，含 Linux 的布局把剩下的空间在 Linux 和 macOS 之间对半分。
 
 | `--layout` | 装的系统 | 512 GB 机型 | 256 GB 机型 |
 | --- | --- | --- | --- |
 | `macos` | 只有 macOS（`userdata` 留 16 GiB 占位） | macOS 约 443 GiB | macOS 约 201 GiB |
-| `android-macos` | 原厂 Android 和 macOS | Android 16 GiB，macOS 约 443 GiB | Android 16 GiB，macOS 约 201 GiB |
+| `android-macos` | 原厂 Android 和 macOS | Android 128 GiB，macOS 约 331 GiB | Android 128 GiB，macOS 约 89 GiB |
 | `linux-macos` | Ubuntu 和 macOS | Linux 系统 60 GiB、数据约 162 GiB，macOS 约 221 GiB | Linux 系统 60 GiB、数据约 41 GiB，macOS 约 100 GiB |
 | `android-linux-macos` | 原厂 Android、Ubuntu 和 macOS | Android 16 GiB，Linux 同上一行，macOS 约 221 GiB | Android 16 GiB，Linux 同上一行，macOS 约 100 GiB |
 
@@ -165,7 +165,7 @@ Preview the installation (read-only), then add --erase-android to install:
 
 - `--model`：`opd2413`（默认，OnePlus Pad 2 Pro）、`opd2409`（OPPO Pad 4 Pro）或 `opd2415`（OnePlus Pad 3）。型号决定 macOS 分区的大小和型号专用的原厂文件，安装器从平板的分区表认出型号，和安装包不符时拒绝；
 - `--disk-gib 256` 或 `512`（默认 512）选标准容量，分别是 60817408 和 124196864 个扇区（4096 字节一扇区）；平板的扇区数与此不同时，用 `--disk-sectors` 给出，它优先于 `--disk-gib`。有的 256 GB 平板是 61716480 个扇区。从 Release 下载 `installer.img`，平板[进入 fastboot](INSTALL.md#进入-fastboot) 后运行 `python3 tools/install inspect --serial SERIAL --installer-image installer.img`（只读），输出里的 `Disk: N sectors` 就是扇区数；
-- `--android-gib`：Android `userdata` 的大小，至少 16，默认 16；
+- `--android-gib`：Android `userdata` 的大小，至少 16；本 fork 的 `android-macos` 布局默认 128，其他布局默认 16；
 - `--linux-gib`：Linux 两个分区的总大小，大于 60，其中 `linux_rootfs` 固定 60，全新安装建议至少 68；升级已装的系统时传平板上两个 Linux 分区的实际总大小（例如旧版本的 64 + 1 GiB 传 65）；默认把 `userdata` 之后的空间在 Linux 和 macOS 之间对半分（相差不超过 8 MiB）。
 
 安装器从平板读取实际容量，不接受 `--disk-gib` 和 `--disk-sectors`；用了 `--android-gib`、`--linux-gib` 的，安装时要传同样的值。各布局的分区大小见[构建安装包](#构建安装包)。
@@ -380,7 +380,7 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos 
 
 | 分区 | 全新安装时 |
 | --- | --- |
-| `userdata`、`metadata` | 擦除。`userdata` 缩到 16 GiB 或 `--android-gib` 指定的大小 |
+| `userdata`、`metadata` | 擦除。`userdata` 缩到默认大小（`android-macos` 为 128 GiB，其他布局为 16 GiB）或 `--android-gib` 指定的大小 |
 | `userdata` 之后的空间 | 重新划分：含 Linux 时建 `linux_rootfs`（60 GiB）和 `linux_data`；然后是 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）和 `macos` |
 | `boot_a` | 先放 RAM 安装环境，试启动通过后写入最终的启动镜像，整分区读回核对，再[标记为“启动成功”](INSTALL.md#会写哪些分区) |
 | `init_boot_a`、`vendor_boot_a` | 不写。含 Android 的布局要求它们是原厂内容，否则拒绝安装 |

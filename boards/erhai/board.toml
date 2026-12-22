@@ -671,6 +671,9 @@ other_disk_sectors = [60817408]   # the 256 GB models
 last_usable_lba = 124196858
 alignment_bytes = 8388608
 android_gib = 16
+# This fork defaults android-macos builds and fresh installs to a 128 GiB Android userdata partition;
+# android_gib above remains the minimum accepted size and the default for the other layouts.
+android_gib_default = 128
 linux_root_gib = 60
 # Dedicated macOS NVRAM partition after macos_esp; sized to alignment_bytes (8 MiB),
 # the minimum aligned GPT allocation on this layout.

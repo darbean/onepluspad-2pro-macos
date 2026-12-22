@@ -69,7 +69,7 @@ def main():
     p.add_argument('--disk-sectors', type=int,
                    help='Exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
     p.add_argument('--android-gib', type=int,
-                   help='Android userdata allocation in GiB (default: board minimum)')
+                   help='Android userdata allocation in GiB (default: 128 GiB for android-macos, 16 GiB otherwise)')
     p.add_argument('--linux-gib', type=int,
                    help='Total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
     p.add_argument('--print-disk-size-mib', action='store_true',

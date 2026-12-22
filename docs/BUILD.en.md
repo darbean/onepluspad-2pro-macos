@@ -74,12 +74,12 @@ Run every command below in the source directory. The examples on this page keep 
 
 ## Building the bundle
 
-Choose a layout (`--layout`) first. The installer shrinks Android's `userdata` to 16 GiB by default; layouts with Linux split the remaining space evenly between Linux and macOS.
+Choose a layout (`--layout`) first. This fork defaults the `android-macos` layout to a 128 GiB Android `userdata` partition (the old 16 GiB remains available explicitly); other layouts still default to 16 GiB, and layouts with Linux split the remaining space evenly between Linux and macOS.
 
 | `--layout` | Systems | 512 GB model | 256 GB model |
 | --- | --- | --- | --- |
 | `macos` | macOS only (`userdata` keeps a 16 GiB placeholder) | macOS about 443 GiB | macOS about 201 GiB |
-| `android-macos` | Stock Android and macOS | Android 16 GiB, macOS about 443 GiB | Android 16 GiB, macOS about 201 GiB |
+| `android-macos` | Stock Android and macOS | Android 128 GiB, macOS about 331 GiB | Android 128 GiB, macOS about 89 GiB |
 | `linux-macos` | Ubuntu and macOS | Linux system 60 GiB and data about 162 GiB, macOS about 221 GiB | Linux system 60 GiB and data about 41 GiB, macOS about 100 GiB |
 | `android-linux-macos` | Stock Android, Ubuntu and macOS | Android 16 GiB, Linux as in the row above, macOS about 221 GiB | Android 16 GiB, Linux as in the row above, macOS about 100 GiB |
 
@@ -165,7 +165,7 @@ The system disk's size follows from the layout and the target tablet's partition
 
 - `--model`: `opd2413` (default, OnePlus Pad 2 Pro), `opd2409` (OPPO Pad 4 Pro) or `opd2415` (OnePlus Pad 3). The model decides the size of the macOS partition and the model's own stock files; the installer identifies the model from the tablet's partition table and refuses a bundle for another;
 - `--disk-gib 256` or `512` (default 512) picks a standard capacity, 60817408 or 124196864 sectors of 4096 bytes; when the tablet has another number, give it with `--disk-sectors`, which takes precedence over `--disk-gib`. Some 256 GB tablets have 61716480 sectors. To read it, download `installer.img` from the Release, [enter fastboot](INSTALL.en.md#entering-fastboot) and run `python3 tools/install inspect --serial SERIAL --installer-image installer.img` (read-only): the number is in the line `Disk: N sectors`;
-- `--android-gib`: the size of Android's `userdata`, at least 16, default 16;
+- `--android-gib`: the size of Android's `userdata`, at least 16; default 128 for `android-macos` in this fork and 16 for the other layouts;
 - `--linux-gib`: the total size of the two Linux partitions, more than 60, of which `linux_rootfs` takes a fixed 60; at least 68 is recommended for a fresh installation. To upgrade an installed system, pass the actual total of the tablet's two Linux partitions (65 for the 64 + 1 GiB of older versions); by default the space after `userdata` is split evenly between Linux and macOS (within 8 MiB).
 
 The installer reads the actual capacity from the tablet and accepts neither `--disk-gib` nor `--disk-sectors`; `--android-gib` and `--linux-gib`, when used, must be passed to it with the same values. The partition sizes of each layout are listed in [Building the bundle](#building-the-bundle).
@@ -380,7 +380,7 @@ On an error the output ends with a Python error; the useful part is the last lin
 
 | Partition | On a fresh installation |
 | --- | --- |
-| `userdata`, `metadata` | Erased. `userdata` shrinks to 16 GiB or the size given with `--android-gib` |
+| `userdata`, `metadata` | Erased. `userdata` shrinks to the default (128 GiB for `android-macos`, 16 GiB for the other layouts) or the size given with `--android-gib` |
 | The space after `userdata` | Repartitioned: with Linux, `linux_rootfs` (60 GiB) and `linux_data`; then `macos_esp` (1 GiB), `macos_nvram` (8 MiB) and `macos` |
 | `boot_a` | First the RAM installer environment; after the trial boot passes, the final boot image, read back in full, then [marked as started successfully](INSTALL.en.md#partitions-written) |
 | `init_boot_a`, `vendor_boot_a` | Not written. Layouts with Android require them to be stock and refuse otherwise |
