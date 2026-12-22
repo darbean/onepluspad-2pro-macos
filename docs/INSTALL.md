@@ -86,12 +86,12 @@ fastboot -s SERIAL boot installer.img
 
 ### 布局
 
-安装器默认把 Android 的 `userdata` 缩到 16 GiB；含 Linux 的布局把剩下的空间在 Linux 和 macOS 之间对半分。
+本 fork 的 `android-macos` 安装默认把 Android 的 `userdata` 设为 128 GiB（原来的 16 GiB 仍可显式传入）；其他布局仍默认 16 GiB，含 Linux 的布局把剩下的空间在 Linux 和 macOS 之间对半分。
 
 | 布局 | 装的系统 | 512 GB 机型 | 256 GB 机型 |
 | --- | --- | --- | --- |
 | macOS | 只有 macOS（`userdata` 留 16 GiB 占位） | macOS 约 443 GiB | macOS 约 201 GiB |
-| Android + macOS | 原厂 Android 和 macOS | Android 16 GiB，macOS 约 443 GiB | Android 16 GiB，macOS 约 201 GiB |
+| Android + macOS | 原厂 Android 和 macOS | Android 128 GiB，macOS 约 331 GiB | Android 128 GiB，macOS 约 89 GiB |
 | Ubuntu + macOS | macOS，为 Ubuntu 预留分区 | Linux 系统 60 GiB、数据约 162 GiB，macOS 约 221 GiB | Linux 系统 60 GiB、数据约 41 GiB，macOS 约 100 GiB |
 | Android + Ubuntu + macOS | 原厂 Android 和 macOS，为 Ubuntu 预留分区 | Android 16 GiB，Linux 同上一行，macOS 约 221 GiB | Android 16 GiB，Linux 同上一行，macOS 约 100 GiB |
 
@@ -102,7 +102,7 @@ macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `
 | 分区 | 全新安装时 |
 | --- | --- |
 | 分区表 | `userdata` 之后的空间重新划分：含 Linux 时建 `linux_rootfs`（60 GiB）和 `linux_data`；然后是 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）和 `macos` |
-| `userdata`、`metadata` | 擦除。`userdata` 缩到 16 GiB |
+| `userdata`、`metadata` | 擦除。`userdata` 缩到默认大小（`android-macos` 为 128 GiB，其他布局为 16 GiB） |
 | `macos_esp` | 格式化为 FAT32，写入启动文件、本机身份、传感器校准包、安装环境和安装器的备份（见[恢复](#恢复)） |
 | `macos_nvram` | 清零 |
 | `macos` | 在分区上直接组装系统盘 |

@@ -1298,7 +1298,7 @@ def cli(argv=None):
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
     p.add_argument('--layout', choices=LAYOUTS, default='macos')
-    p.add_argument('--android-gib', type=int, help='install: Android userdata size in GiB (default: board minimum)')
+    p.add_argument('--android-gib', type=int, help='install: Android userdata size in GiB (default: 128 GiB for android-macos, 16 GiB otherwise)')
     p.add_argument('--linux-gib', type=int, help='install: total Linux (rootfs + data) size in GiB (default: 50/50 split)')
     p.add_argument('--keep-android-linux', action='store_true',
                    help='install: keep every partition before macOS (Android userdata, Linux) and its data; replace '

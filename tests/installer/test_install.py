@@ -34,6 +34,7 @@ import sensors  # noqa: E402
 from layout import (  # noqa: E402
     ALIGN,
     CFG,
+    DEFAULT_ANDROID_GIB,
     DEFAULT_MODEL,
     GIB,
     LAYOUT_SYSTEMS,
@@ -825,7 +826,8 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(result.part('userdata').first, table.part('userdata').first)
             self.assertEqual(result.part('userdata').guid, table.part('userdata').guid)
             self.assertEqual(result.parts[:14], table.parts[:14])
-            self.assertEqual(result.part('userdata').size, 16 * GIB)
+            expected_android = DEFAULT_ANDROID_GIB if layout == 'android-macos' else CFG['android_gib']
+            self.assertEqual(result.part('userdata').size, expected_android * GIB)
             for a, b in zip(result.parts, result.parts[1:]):
                 self.assertLess(a.last, b.first)
             self.assertTrue(all(p.first % ALIGN == 0 for p in result.parts[15:]))
