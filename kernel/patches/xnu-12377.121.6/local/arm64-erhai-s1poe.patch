@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenAI Codex <noreply@openai.com>
+Date: Tue, 22 Dec 2026 08:10:03 +0800
+Subject: [PATCH] arm64: sample S1POE per CPU when erhai-s1poe=1
+
+Read only the four-bit permission overlay feature field at first CPU initialization. No change to permissions or advertised JIT capabilities.
+---
+ bsd/dev/arm64/sysctl.c | 22 ++++++++++++++++++++++
+ osfmk/arm64/cpu.c      | 13 +++++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index b20cf47..5e781c6 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -594,6 +594,28 @@ SYSCTL_PROC(_machdep_cpu, OID_AUTO, sysreg_##name,                      \
+     #name " register on the current CPU");
+ 
+ 
++extern uint8_t erhai_s1poe[MAX_CPUS];
++
++static int
++sysctl_erhai_s1poe SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char slots[MAX_CPUS + 1];
++	int last = ml_get_max_cpu_number();
++	if (last < 0 || last >= (int)MAX_CPUS) {
++		return EINVAL;
++	}
++	for (int cpu = 0; cpu <= last; cpu++) {
++		uint8_t value = __atomic_load_n(&erhai_s1poe[cpu], __ATOMIC_RELAXED);
++		slots[cpu] = value ? "0123456789abcdef"[value - 1] : '-';
++	}
++	slots[last + 1] = 0;
++	return SYSCTL_OUT(req, slots, (size_t)last + 2);
++}
++SYSCTL_PROC(_machdep_cpu, OID_AUTO, erhai_s1poe,
++    CTLFLAG_RD | CTLTYPE_STRING | CTLFLAG_LOCKED,
++    0, 0, sysctl_erhai_s1poe, "A", "S1POE by logical CPU, dash if not sampled");
++
+ // CPU system registers
+ // ARM64: AArch64 Vector Base Address Register
+ SYSCTL_PROC_MACHDEP_CPU_SYSREG(VBAR_EL1);
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 8d0a0ec..b057958 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -58,6 +58,7 @@
+ #include <vm/vm_map.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ #include <arm/machine_routines.h>
+ #include <machine/atomic.h>
+@@ -756,6 +757,9 @@ cpu_idle_exit(boolean_t from_reset)
+ 	Idle_load_context();
+ }
+ 
++/* Zero means unsampled. Store only ID_AA64MMFR3_EL1.S1POE plus one. */
++uint8_t erhai_s1poe[MAX_CPUS];
++
+ void
+ cpu_init(void)
+ {
+@@ -783,6 +787,15 @@ cpu_init(void)
+ 
+ 		do_cacheid();
+ 
++		unsigned int sample = 0;
++		unsigned int cpu = cdp->cpu_number;
++		if (cpu < MAX_CPUS && PE_parse_boot_argn("erhai-s1poe", &sample, sizeof(sample)) && sample == 1) {
++			uint64_t mmfr3;
++			__asm__ volatile ("mrs %0, S3_0_C0_C7_3" : "=r" (mmfr3));
++			uint8_t field = (uint8_t)((mmfr3 >> 16) & 0xf);
++			__atomic_store_n(&erhai_s1poe[cpu], field + 1, __ATOMIC_RELAXED);
++		}
++
+ 		/* ARM_SMP: Assuming identical cpu */
+ 		do_debugid();
+ 
