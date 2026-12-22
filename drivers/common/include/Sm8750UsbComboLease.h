@@ -47,6 +47,6 @@ class Sm8750UsbComboLease {
   uint32_t state_ = 0;
 };
 
-// Defined by ErhaiPower, with one boot-lifetime instance for the board port.
+// Defined once in the board port's owning kext (Sm8750Dp in this tree), with one boot-lifetime instance.
 // The owner retains its USB3 claim while the firmware/driver owns QMP.
 extern "C" Sm8750UsbComboLease sm8750_usbc_combo_lease;

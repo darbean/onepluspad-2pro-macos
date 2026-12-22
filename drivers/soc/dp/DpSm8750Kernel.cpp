@@ -20,7 +20,7 @@ int erhai_usbss_set_dp_mode(bool dp, bool usb, uint8_t orientation);
 }
 
 // Defined here: the DP service is the first user of the connector combo lease in this tree (Sm8750UsbHost is inert by default).
-extern "C" Sm8750UsbComboLease sm8750_usbc_combo_lease;
+extern "C" Sm8750UsbComboLease sm8750_usbc_combo_lease{};
 
 namespace sm8750dp {
 namespace {
