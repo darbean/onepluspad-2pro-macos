@@ -2713,3 +2713,8 @@ paths = [
   "tests/adt/test_cpu_topology.py",
 ]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
+
+[[test]]
+name = "native-metal-spill-pages"
+paths = ["tools/native-metal/ir3-spill-oom.patch", "tests/metal/check_spill_pages.py"]
+run = "python3 tests/metal/check_spill_pages.py"
