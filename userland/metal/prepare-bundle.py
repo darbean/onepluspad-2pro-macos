@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 
-def prepare(template, plugin, turnip, output, signer):
+def prepare(template, plugin, output, signer, turnip=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         work = Path(scratch)
@@ -20,7 +20,10 @@ def prepare(template, plugin, turnip, output, signer):
         contents = assembled / 'Contents'
         info = plistlib.loads((contents / 'Info.plist').read_bytes())
         build = hashlib.sha256()
-        for src, name in [(plugin, info['CFBundleExecutable']), (turnip, 'libvulkan_freedreno.dylib')]:
+        members = [(plugin, info['CFBundleExecutable'])]
+        if turnip is not None:
+            members.append((turnip, 'libvulkan_freedreno.dylib'))
+        for src, name in members:
             dest = contents / 'MacOS' / name
             shutil.copy2(src, dest)
             build.update(dest.read_bytes())
@@ -56,8 +59,9 @@ def prepare(template, plugin, turnip, output, signer):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    for arg in ('template', 'plugin', 'turnip', 'output'):
+    for arg in ('template', 'plugin', 'output'):
         p.add_argument(arg, type=Path)
+    p.add_argument('--turnip', type=Path, help='legacy Turnip dylib to place beside the plugin')
     p.add_argument('--signer', default='rcodesign')
     args = p.parse_args()
-    prepare(args.template, args.plugin, args.turnip, args.output, args.signer)
+    prepare(args.template, args.plugin, args.output, args.signer, turnip=args.turnip)

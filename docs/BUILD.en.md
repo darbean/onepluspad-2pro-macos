@@ -844,27 +844,26 @@ Products: `volumes/disk.img` (the system disk), `volumes/disk.json` (where the t
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal` compiles the in-tree Metal front end and bridge sources (`userland/metal/NativeMetal`) and the plug-in entry (`userland/metal/macOS-DroidVM`), patches the pinned metal2vulkan with `userland/metal/patches/series`, and produces the front end, the plug-in entry, the error-report module and the arm64e Rust static bridge library. An online build takes a fixed-date nightly from the official Rust sources and fetches crates by Cargo.lock; offline, provide `git/metal2vulkan` and standard `rustup/` and `cargo/` caches.
+`native-metal` compiles the imported BapiGso NativeMetal A830 tree (`userland/nativemetal`; source and commit in `pins/native-metal.lock.toml`): `cpp/air-to-nir` against the Mesa `85fda3b3` compiler archives pinned there, `cpp/pm4-a740` with `NM_PM4_ENABLE_A8XX=1`, `native-metal-v2-ffi` with the nightly Rust toolchain and arm64e target spec, and `objc/NativeAdrenoMetalV2`, linked into `native-metal/NativeAdrenoMetal`. `graphics` seals that executable with the firmware loader and probe into `NativeAdrenoMetal.bundle` and signs it; `desktop` also installs the sibling `NativeAdrenoMetal.publish` marker. Offline builds provide `git/mesa-native` and standard `rustup/` and `cargo/` caches.
 
-`turnip-source` takes the pinned upstream Mesa (`[mesa]` in `pins/kernel-build.lock.toml`), applies `userland/turnip/patches/series` in order and prepares the native driver's ABI headers, writing `turnip/mesa` and `turnip/abi`; `git/mesa` can serve as a local mirror. `turnip`, `graphics`, `utilities` and `rotate` all link arm64e Mach-O in the build container with `ld64` and `apple-libtapi` and sign it with `rcodesign`.
+The legacy `metal` target still builds the metal2vulkan bridge stack (`userland/metal`). `turnip-source` takes the pinned upstream Mesa (`[mesa]` in `pins/kernel-build.lock.toml`), applies `userland/turnip/patches/series` in order and prepares the native driver's ABI headers, writing `turnip/mesa` and `turnip/abi`; `git/mesa` can serve as a local mirror. `native-metal`, `graphics`, `turnip`, `utilities` and `rotate` all link arm64e Mach-O in the build container with `ld64` and `apple-libtapi` and sign it with `rcodesign`.
 
 #### Export an A830 builtin shader pack
 
-Run the commands below on the build host. The tablet must be in macOS with a Python 3 that can load arm64e drivers. Build `turnip` first for the source identifier, then take the signed dynamic library from `graphics`; these two steps and the final rebuild use the same source, inputs and build image.
+The default NativeMetal A830 driver contains no Turnip; the steps below apply only to the retained `turnip` target. Run them on the build host. The tablet must be in macOS with a Python 3 that can load arm64e drivers. Build `turnip` first for the source identifier, export the shader pack, then rebuild `turnip` with the same source, inputs and build image.
 
 ```sh
 unset TU_BUILTIN_PACK
 out=/path/to/build
 inputs=/path/to/inputs
 tools/build turnip --inputs "$inputs" --output "$out"
-tools/build graphics --inputs "$inputs" --output "$out"
 ssh user@tablet 'mkdir -p turnip-export'
 scp tools/erhai-turnip-export "$out/turnip/tu-builtin-source-id" \
-    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
+    "$out/turnip/libvulkan_freedreno.dylib" \
     user@tablet:turnip-export/
 ssh user@tablet 'cd turnip-export && python3 erhai-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
 scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
-TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
+TU_BUILTIN_PACK="$out/builtins.pack" tools/build turnip --inputs "$inputs" --output "$out"
 ```
 
 The export tool creates a Vulkan device with the given driver, has the driver export and verify the shader pack, then compares the source identifier in the pack with the `tu-builtin-source-id` beside the library, and writes the file only if they match. Exit codes: 0 on success, 2 for argument errors, 1 for other failures. `TU_BUILTIN_PACK` cannot be combined with prebuilt mode.

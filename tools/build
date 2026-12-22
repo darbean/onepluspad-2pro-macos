@@ -1369,6 +1369,38 @@ def compile_metal(output, inputs, image):
         image, 'python3', '/project/tools/build-support/metal.py')
 
 
+
+def _native_metal_cache_items(output):
+    return [('NativeAdrenoMetal', output / 'native-metal/NativeAdrenoMetal')]
+
+
+def native_metal(output, inputs, *, image=None):
+    graphics_product(output, inputs, 'native-metal', _native_metal_cache_items(output), None, image,
+                     lambda image: compile_native_metal(output, inputs, image))
+
+
+def compile_native_metal(output, inputs, image):
+    directory = output / 'native-metal'
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / 'NativeAdrenoMetal').unlink(missing_ok=True)
+    pin = tomllib.loads((REPO / 'pins/native-metal.lock.toml').read_text())
+    reset_checkout('mesa-native', pin['mesa'], inputs, directory / 'mesa')
+    sdk = ensure_mac_sdk(output, inputs)
+    # Mount the pinned SDK and optional offline Rust toolchain read-only instead of copying them on every rebuild.
+    mounts = ['-v', f'{sdk}:/macos-sdk:ro']
+    offline = all((inputs / name).is_dir() for name in ('rustup', 'cargo'))
+    if offline:
+        mounts += ['-v', f"{(inputs / 'rustup').resolve()}:/rustup:ro",
+                   '-v', f"{(inputs / 'cargo').resolve()}:/cargo-ro:ro"]
+    jobs = build_jobs()
+    network = ['--network', 'none', '-e', 'CARGO_NET_OFFLINE=true'] if offline else []
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64', *network, '--user', f'{os.getuid()}:{os.getgid()}',
+        '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
+        '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build',
+        '-e', 'HOME=/build/native-metal', '-e', 'MACOS_SDK=/macos-sdk', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+        image, 'python3', '/project/tools/build-support/native-metal.py')
+
 def turnip_sources(output, inputs):
     directory = output / 'turnip'
     directory.mkdir(parents=True, exist_ok=True)
@@ -1417,7 +1449,7 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
     docker = ['docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
               '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
               '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{sdk}:/macos-sdk:ro',
-              *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
+              *compile_cache_args(inputs), '-w', '/build', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
               '-e', 'MACOS_SDK=/macos-sdk', '-e', 'PYTHONDONTWRITEBYTECODE=1',
               '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
               '-e', f'TU_BUILTIN_IMAGE_ID={image}']
@@ -1437,8 +1469,8 @@ def read_builtin_pack():
 
 
 def graphics_versions(builtin_pack=None, *, image=''):
-    """What the Metal bridge, Turnip and the signed graphics products are built from. A product
-    whose stamp differs is rebuilt; an existing file alone does not make it current."""
+    """What the Metal bridge, Turnip, NativeMetal A830 and the signed graphics products are built from. A
+    product whose stamp differs is rebuilt; an existing file alone does not make it current."""
     def update(state, paths):
         for path in paths:
             for file in [path] if path.is_file() else sources(path):
@@ -1450,6 +1482,11 @@ def graphics_versions(builtin_pack=None, *, image=''):
     update(metal, [REPO / 'pins/metal2vulkan.lock.toml', REPO / 'tools/build-support/metal.py',
                    REPO / 'userland/metal/Cargo.lock', REPO / 'userland/metal/NativeMetal',
                    REPO / 'userland/metal/macOS-DroidVM', REPO / 'userland/metal/patches'])
+    native_metal = hashlib.sha256(common)
+    if image:
+        native_metal.update(image.encode())
+    update(native_metal, [REPO / 'pins/native-metal.lock.toml', REPO / 'tools/build-support/native-metal.py',
+                          REPO / 'userland/nativemetal'])
     panel_active = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']['active']
     turnip = hashlib.sha256(common + json.dumps(panel_active, sort_keys=True).encode())
     update(turnip, [REPO / 'userland/turnip/patches', REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h',
@@ -1459,11 +1496,13 @@ def graphics_versions(builtin_pack=None, *, image=''):
     if builtin_pack is not None:
         turnip.update(b'\0builtin-pack\0')
         turnip.update(builtin_pack)
-    signed = hashlib.sha256((metal.hexdigest() + turnip.hexdigest()).encode())
-    update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'userland/metal',
+    signed = hashlib.sha256(native_metal.hexdigest().encode())
+    if image:
+        signed.update(image.encode())
+    update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'userland/metal/prepare-bundle.py',
                     REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe'])
-    return {'metal': metal.hexdigest(), 'turnip': turnip.hexdigest(), 'graphics': signed.hexdigest()}
-
+    return {'metal': metal.hexdigest(), 'turnip': turnip.hexdigest(),
+            'native-metal': native_metal.hexdigest(), 'graphics': signed.hexdigest()}
 
 def graphics_product(output, inputs, name, items, builtin_pack, image, build, *, hardlink_items=()):
     stamp = output / f'{name}.inputs.sha256'
@@ -1554,8 +1593,7 @@ def graphics(output, inputs):
     builtin_pack = read_builtin_pack()
 
     def build(image):
-        metal(output, inputs, image=image)
-        turnip(output, inputs, builtin_pack, image=image)
+        native_metal(output, inputs, image=image)
         shutil.rmtree(output / 'graphics', ignore_errors=True)
         graphics_compile(output, inputs, 'graphics.py', image)
 
@@ -1714,7 +1752,7 @@ def main():
     layouts = layout_mod['LAYOUTS']
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'metal', 'turnip-source', 'turnip', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt'])
+    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'metal', 'native-metal', 'turnip-source', 'turnip', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt'])
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
@@ -1907,6 +1945,9 @@ def _dispatch(args, output, inputs, mode, data_size):
         return
     if args.target == 'metal':
         metal(output, inputs)
+        return
+    if args.target == 'native-metal':
+        native_metal(output, inputs)
         return
     if args.target == 'volumes':
         builder = runpy.run_path(str(REPO / 'tools/build-support/volumes.py'))

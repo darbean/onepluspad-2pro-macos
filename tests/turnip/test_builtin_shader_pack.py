@@ -217,7 +217,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
                 self.assertEqual(len(BUILD.read_builtin_pack()), TURNIP.BUILTIN_PACK_MAX_BYTES + 1)
             self.assertNotEqual(BUILD.graphics_versions()['turnip'], BUILD.graphics_versions(b'')['turnip'])
 
-    def test_graphics_keeps_snapshot_after_input_replacement(self):
+    def test_turnip_keeps_snapshot_after_input_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             pack_path = output / 'pack'
@@ -226,38 +226,33 @@ class BuiltinShaderPackTest(unittest.TestCase):
             pack_path.write_bytes(pack)
             expected = BUILD.graphics_versions(pack, image=IMAGE_ID)
             self.assertNotEqual(expected['turnip'], BUILD.graphics_versions(replacement, image=IMAGE_ID)['turnip'])
-            self.assertNotEqual(expected['graphics'], BUILD.graphics_versions(replacement, image=IMAGE_ID)['graphics'])
+            self.assertEqual(expected['graphics'], BUILD.graphics_versions(replacement, image=IMAGE_ID)['graphics'])
+            self.assertEqual(expected['native-metal'], BUILD.graphics_versions(replacement, image=IMAGE_ID)['native-metal'])
             header = output / 'embedded.h'
 
             def restore_tree(_cache, name, key, _items, *, hardlink_items):
                 self.assertEqual(key, expected[name])
-                if name == 'graphics':
+                if name == 'turnip':
                     updated = output / 'replacement'
                     updated.write_bytes(replacement)
                     updated.replace(pack_path)
                 return None
 
-            def compile_graphics(_out, _inputs, script, image, *, builtin_pack=None):
+            def compile_turnip(_out, _inputs, script, image, *, builtin_pack=None):
                 self.assertEqual(image, IMAGE_ID)
-                if script == 'turnip.py':
-                    TURNIP.generate_builtin_pack_header(builtin_pack, SOURCE_ID, header)
-                else:
-                    self.assertIsNone(builtin_pack)
+                self.assertEqual(script, 'turnip.py')
+                TURNIP.generate_builtin_pack_header(builtin_pack, SOURCE_ID, header)
 
             cache = {'resolve': lambda _: output, 'restore_tree': restore_tree, 'store_tree': mock.Mock()}
-            with (mock.patch.dict(os.environ, {'TU_BUILTIN_PACK': str(pack_path)}),
-                  mock.patch.object(BUILD, 'read_builtin_pack', wraps=BUILD.read_builtin_pack) as read,
-                  mock.patch.multiple(BUILD, product_cache_tools=mock.Mock(return_value=cache), metal=mock.Mock(),
-                                      turnip_sources=mock.Mock(),
-                                      graphics_image=mock.Mock(return_value=IMAGE_ID),
-                                      graphics_compile=mock.Mock(side_effect=compile_graphics))):
-                BUILD.graphics(output, output)
-            read.assert_called_once_with()
+            with (mock.patch.object(BUILD, 'product_cache_tools', mock.Mock(return_value=cache)),
+                  mock.patch.object(BUILD, 'turnip_sources', mock.Mock()),
+                  mock.patch.object(BUILD, 'graphics_image', return_value=IMAGE_ID),
+                  mock.patch.object(BUILD, 'graphics_compile', side_effect=compile_turnip)):
+                BUILD.turnip(output, output, pack)
             self.assertEqual(pack_path.read_bytes(), replacement)
             self.assertEqual(embedded_bytes(header), pack)
-            for name in ('turnip', 'graphics'):
-                self.assertEqual((output / f'{name}.inputs.sha256').read_text(),
-                                 f'{expected[name]}\n{IMAGE_ID}')
+            self.assertEqual((output / 'turnip.inputs.sha256').read_text(),
+                             f'{expected["turnip"]}\n{IMAGE_ID}')
 
     def test_same_docker_tag_with_new_image_id_changes_product_keys(self):
         image_ids = [IMAGE_ID, 'sha256:' + '22' * 32]
@@ -287,7 +282,10 @@ class BuiltinShaderPackTest(unittest.TestCase):
                     path.mkdir(parents=True)
                 else:
                     path.write_bytes(b'cached')
-            for name in ('turnip', 'graphics'):
+            native = output / 'native-metal'
+            native.mkdir(parents=True)
+            (native / 'NativeAdrenoMetal').write_bytes(b'cached native metal')
+            for name in ('turnip', 'native-metal', 'graphics'):
                 (output / f'{name}.inputs.sha256').write_text(f'{versions[name]}\n{IMAGE_ID}')
 
             for error in (FileNotFoundError('docker'), subprocess.CalledProcessError(1, 'docker')):
@@ -355,10 +353,15 @@ class BuiltinShaderPackTest(unittest.TestCase):
                     path.unlink(missing_ok=True)
                     path.write_text(image)
 
+        def compile_native_metal(output, _inputs, image):
+            for _name, path in BUILD._native_metal_cache_items(output):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(image)
+
         def compile_product(output, _inputs, script, image, *, builtin_pack=None):
             if script == 'turnip.py':
                 directory = output / 'turnip'
-                directory.mkdir(exist_ok=True)
+                directory.mkdir(parents=True, exist_ok=True)
                 (directory / 'libvulkan_freedreno.dylib').write_text(image)
                 (directory / 'tu-builtin-source-id').write_text(SOURCE_ID + '\n')
             else:
@@ -370,7 +373,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
                         path.write_text(image)
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             inputs = root / 'inputs'
             original = root / 'original'
             original.mkdir()
@@ -378,21 +381,26 @@ class BuiltinShaderPackTest(unittest.TestCase):
                   mock.patch.multiple(BUILD, container_image=mock.Mock(return_value='fixed:tag'),
                                       graphics_compile=mock.Mock(side_effect=compile_product),
                                       compile_metal=mock.Mock(side_effect=compile_metal),
+                                      compile_native_metal=mock.Mock(side_effect=compile_native_metal),
                                       turnip_sources=mock.Mock(),
                                       read_builtin_pack=mock.Mock(return_value=None))):
                 standalone = root / 'standalone-metal'
                 run_target('metal', standalone, inputs)
+                standalone_native = root / 'standalone-native-metal'
+                run_target('native-metal', standalone_native, inputs)
+                standalone_turnip = root / 'standalone-turnip'
+                BUILD.turnip(standalone_turnip, inputs, None)
                 run_target('graphics', original, inputs)
                 BUILD.compile_metal.assert_called_once_with(standalone, inputs, IMAGE_ID)
-                self.assertEqual((original / 'metal.inputs.sha256').read_text(),
-                                 (standalone / 'metal.inputs.sha256').read_text())
-                archive = 'metal/bridge/libnative_metal_bridge.a'
-                self.assertTrue((original / archive).samefile(standalone / archive))
+                BUILD.compile_native_metal.assert_any_call(standalone_native, inputs, IMAGE_ID)
+                self.assertFalse((original / 'metal.inputs.sha256').exists())
+                self.assertEqual((original / 'native-metal.inputs.sha256').read_text(),
+                                 (standalone_native / 'native-metal.inputs.sha256').read_text())
                 BUILD.graphics_compile.reset_mock()
 
                 docker.side_effect = FileNotFoundError('docker')
                 offline_versions = BUILD.graphics_versions(image=IMAGE_ID)
-                for name in ('metal', 'turnip', 'graphics'):
+                for name in ('metal', 'turnip', 'native-metal', 'graphics'):
                     with self.subTest(product=name):
                         fresh = root / f'offline-{name}'
                         fresh.mkdir()
@@ -403,6 +411,9 @@ class BuiltinShaderPackTest(unittest.TestCase):
                             BUILD.turnip(fresh, inputs, None)
                             self.assertEqual((fresh / 'turnip/libvulkan_freedreno.dylib').read_text(), IMAGE_ID)
                             self.assertEqual((fresh / 'turnip/tu-builtin-source-id').read_text(), SOURCE_ID + '\n')
+                        elif name == 'native-metal':
+                            run_target('native-metal', fresh, inputs)
+                            self.assertEqual((fresh / 'native-metal/NativeAdrenoMetal').read_text(), IMAGE_ID)
                         else:
                             BUILD.graphics(fresh, inputs)
                             for rel, path in BUILD._graphics_cache_items(fresh):
@@ -411,6 +422,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
                         self.assertEqual((fresh / f'{name}.inputs.sha256').read_text(),
                                          f'{offline_versions[name]}\n{IMAGE_ID}')
                 BUILD.compile_metal.assert_called_once_with(standalone, inputs, IMAGE_ID)
+                BUILD.compile_native_metal.assert_called_once_with(standalone_native, inputs, IMAGE_ID)
                 BUILD.container_image.assert_not_called()
                 BUILD.graphics_compile.assert_not_called()
 
@@ -422,10 +434,10 @@ class BuiltinShaderPackTest(unittest.TestCase):
                         BUILD.graphics_compile.reset_mock()
                         BUILD.graphics(output, inputs)
                         self.assertEqual([call.args[2:4] for call in BUILD.graphics_compile.call_args_list],
-                                         [('turnip.py', image), ('graphics.py', image)])
-                        BUILD.compile_metal.assert_called_with(output, inputs, image)
+                                         [('graphics.py', image)])
+                        BUILD.compile_native_metal.assert_called_with(output, inputs, image)
                         versions = BUILD.graphics_versions(image=image)
-                        for name in ('metal', 'turnip', 'graphics'):
+                        for name in ('native-metal', 'graphics'):
                             self.assertEqual((output / f'{name}.inputs.sha256').read_text(),
                                              f'{versions[name]}\n{image}')
                 BUILD.container_image.assert_called_once_with(inputs, output)

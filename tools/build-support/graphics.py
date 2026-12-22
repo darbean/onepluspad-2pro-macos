@@ -10,23 +10,12 @@ import sys
 PROJECT = Path('/project')
 USERLAND = PROJECT / 'userland'
 BASE = Path('/build')
-METAL = BASE / 'metal'
+NATIVE_METAL = BASE / 'native-metal'
 GFX = BASE / 'graphics'
 SDK = Path(os.environ['MACOS_SDK'])
 CC = Path('/usr/lib/llvm-21/bin/clang')
 LD = Path('/opt/apple-toolchain/bin/aarch64-apple-darwin-ld')
 SIGNER = Path('/usr/local/bin/rcodesign')
-
-IOGPU_TBD = """--- !tapi-tbd
-tbd-version:     4
-targets:         [ arm64e-macos ]
-install-name:    '/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU'
-current-version: 162.11
-exports:
-  - targets:         [ arm64e-macos ]
-    objc-classes:    [ IOGPUMetalDevice ]
-...
-"""
 
 
 def run(*args):
@@ -40,10 +29,6 @@ def link(target, objects, flags):
 
 def main():
     GFX.mkdir(exist_ok=True)
-    frameworks_dir = GFX / 'frameworks'
-    iogpu_dir = frameworks_dir / 'IOGPU.framework'
-    iogpu_dir.mkdir(parents=True, exist_ok=True)
-    (iogpu_dir / 'IOGPU.tbd').write_text(IOGPU_TBD)
     template = GFX / 'template/NativeAdrenoMetal.bundle/Contents'
     (template / 'MacOS').mkdir(parents=True, exist_ok=True)
     info = dict(CFBundleIdentifier='org.erhai.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal',
@@ -51,16 +36,11 @@ def main():
                 NSPrincipalClass='NativeAdrenoMetalDevice', CFBundleSupportedPlatforms=['MacOSX'],
                 LSMinimumSystemVersion='14.0')
     (template / 'Info.plist').write_bytes(plistlib.dumps(info))
-    plugin = GFX / 'NativeAdrenoMetal'
-    objects = [METAL / n for n in ('plugin.o', 'frontend.o', 'reporter.o')]
-    objects += [METAL / 'bridge/libnative_metal_bridge.a']
-    flags = ['-F' + str(frameworks_dir), '-bundle', '-dead_strip', '-S']
-    frameworks = ['Foundation', 'Metal', 'IOSurface', 'IOKit', 'CoreFoundation', 'IOGPU']
-    link(plugin, [*objects, *(v for f in frameworks for v in ('-framework', f)),
-                  '-lobjc', '-lc++', '-lSystem', '-liconv'], flags)
+    plugin = NATIVE_METAL / 'NativeAdrenoMetal'
+    if not plugin.is_file():
+        raise FileNotFoundError(plugin)
     run(sys.executable, USERLAND / 'metal/prepare-bundle.py', template.parent, plugin,
-        BASE / 'turnip/libvulkan_freedreno.dylib', GFX / 'NativeAdrenoMetal.bundle',
-        '--signer', SIGNER)
+        GFX / 'NativeAdrenoMetal.bundle', '--signer', SIGNER)
 
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', SDK, '-O2', '-Wall', '-Wextra', '-Werror']
     run('/usr/bin/ccache', CC, *flags, '-c', USERLAND / 'firmware-loader/main.c', '-o', GFX / 'firmware.o')

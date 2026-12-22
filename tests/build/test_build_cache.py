@@ -414,6 +414,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             return {
                 'turnip': build_mod['graphics_versions']()['turnip'],
                 'metal': build_mod['graphics_versions']()['metal'],
+                'native-metal': build_mod['graphics_versions']()['native-metal'],
                 'graphics': build_mod['graphics_versions']()['graphics'],
                 'torch': build_mod['extra_version']('torch'),
                 'dp': build_mod['extra_version']('dp'),
@@ -429,30 +430,29 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         board_path.write_text(original.replace('settle_us = 200', 'settle_us = 250'))
         s = snap()
         self.assertNotEqual(s['thermal'], base['thermal'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'backlight', 'touch'):
+        for k in ('turnip', 'metal', 'native-metal', 'graphics', 'torch', 'dp', 'camera', 'backlight', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [thermal] edit')
 
         # 2. Changing [display.backlight] affects backlight, NOT turnip or touch.
         board_path.write_text(original.replace('default_level = 913', 'default_level = 900'))
         s = snap()
         self.assertNotEqual(s['backlight'], base['backlight'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'touch'):
+        for k in ('turnip', 'metal', 'native-metal', 'graphics', 'torch', 'dp', 'camera', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.backlight] edit')
 
-        # 3. Changing [display.panel] active affects turnip, graphics and touch, not metal/torch/dp/camera.
+        # 3. Changing [display.panel] active affects turnip and touch, not the native Metal bundle or metal/torch/dp/camera.
         board_path.write_text(original.replace('active = [3392, 2400]', 'active = [3200, 2000]'))
         s = snap()
         self.assertNotEqual(s['turnip'], base['turnip'])
-        self.assertNotEqual(s['graphics'], base['graphics'])
         self.assertNotEqual(s['touch'], base['touch'])
-        for k in ('metal', 'torch', 'dp', 'camera'):
+        for k in ('metal', 'native-metal', 'graphics', 'torch', 'dp', 'camera'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.panel] active edit')
 
         # 4. Changing [camera] affects camera only, not turnip/torch/dp/touch.
         board_path.write_text(original.replace('rear_link_hz = 600000000', 'rear_link_hz = 500000000'))
         s = snap()
         self.assertNotEqual(s['camera'], base['camera'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'thermal', 'touch'):
+        for k in ('turnip', 'metal', 'native-metal', 'graphics', 'torch', 'dp', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [camera] edit')
 
         # 5. Changing [desktop] keyboard types rebuilds the Data seed, which carries them.
@@ -486,10 +486,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(s['backlight'], base['backlight'])
         self.assertNotEqual(digests['Project'], base_digests['Project'])
         self.assertEqual(digests['Data'], base_digests['Data'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
+        for k in ('turnip', 'metal', 'native-metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
-    def test_metal2vulkan_pin_invalidates_metal_and_graphics_only(self):
+    def test_metal2vulkan_pin_invalidates_only_legacy_metal(self):
         repo = cloned_repo(self.root, ['pins', 'tools', 'userland'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         base = build_mod['graphics_versions']()
@@ -497,14 +497,26 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         pin.write_text(pin.read_text() + '\n# bump\n')
         after_pin = build_mod['graphics_versions']()
         self.assertNotEqual(after_pin['metal'], base['metal'])
-        self.assertNotEqual(after_pin['graphics'], base['graphics'])
-        self.assertEqual(after_pin['turnip'], base['turnip'])
+        for key in ('turnip', 'native-metal', 'graphics'):
+            self.assertEqual(after_pin[key], base[key])
         lock = repo / 'userland/metal/Cargo.lock'
         lock.write_text(lock.read_text() + '\n# bump\n')
         after_lock = build_mod['graphics_versions']()
         self.assertNotEqual(after_lock['metal'], after_pin['metal'])
-        self.assertNotEqual(after_lock['graphics'], after_pin['graphics'])
-        self.assertEqual(after_lock['turnip'], base['turnip'])
+        for key in ('turnip', 'native-metal', 'graphics'):
+            self.assertEqual(after_lock[key], base[key])
+
+    def test_native_metal_pin_invalidates_native_metal_and_graphics_only(self):
+        repo = cloned_repo(self.root, ['pins', 'tools', 'userland'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        base = build_mod['graphics_versions']()
+        pin = repo / 'pins/native-metal.lock.toml'
+        pin.write_text(pin.read_text() + '\n# bump\n')
+        after_pin = build_mod['graphics_versions']()
+        self.assertNotEqual(after_pin['native-metal'], base['native-metal'])
+        self.assertNotEqual(after_pin['graphics'], base['graphics'])
+        for key in ('metal', 'turnip'):
+            self.assertEqual(after_pin[key], base[key])
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])

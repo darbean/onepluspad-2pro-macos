@@ -57,7 +57,6 @@ def _populate_synthetic_output(output, build):
     for rel, content, mode in (
         ('graphics/NativeAdrenoMetal.bundle/Contents/Info.plist', b'<plist/>', 0o644),
         ('graphics/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal', b'METAL', 0o755),
-        ('graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib', b'TURNIP', 0o755),
         ('graphics/adreno-firmware', b'FWLOADER', 0o755),
         ('graphics/erhai-metal-probe', b'PROBE', 0o755),
     ):

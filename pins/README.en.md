@@ -15,12 +15,13 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
 - [metal2vulkan.lock.toml](metal2vulkan.lock.toml)
+- [native-metal.lock.toml](native-metal.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 
-The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies; metal2vulkan and the Rust nightly toolchain are pinned independently in metal2vulkan.lock.toml.
+The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies; metal2vulkan and the Rust nightly toolchain are pinned independently in metal2vulkan.lock.toml. native-metal.lock.toml pins the source tree of the default `NativeAdrenoMetal.bundle` (UniXNU/NativeMetal PR #93) and the Mesa compiler commit it uses.
 
 stock-license-status.lock.toml lists every bundled stock member, including the panel brightness XML, with its redistribution status. Unknown permission is not a license grant.
 

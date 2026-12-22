@@ -191,6 +191,11 @@ def desktop_recipe(output, recipe, work, development=False):
         add(src, str(target), mode=src.stat().st_mode & 0o777)
     for name in ('adreno-firmware', 'erhai-metal-probe'):
         add(graphics / name, 'Library/PrivilegedHelperTools/' + name, mode=0o755)
+    # NativeAdrenoMetalV2 publishes a device only when this marker sits beside its bundle; the installed
+    # system keeps the Metal plugin in System/Library/Extensions rather than /Library/GPUBundles.
+    publish = work / 'NativeAdrenoMetal.publish'
+    publish.write_text('NativeMetal A830\n')
+    add(publish, 'System/Library/Extensions/NativeAdrenoMetal.publish')
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',
         'Library/LaunchDaemons/org.unixnu.adreno-firmware.plist')
     add(PROJECT / 'image/project-links.sh', 'opt/erhai/libexec/erhai-project-links', mode=0o755)

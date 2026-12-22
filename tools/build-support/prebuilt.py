@@ -621,7 +621,6 @@ def verify_clean_prebuilt(dist):
                                    *('org.erhai.' + name for name in (*wifi_mod['BIN'][1:], 'sm8750-airportd-kick'))]
                     required = {
                         'graphics/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal',
-                        'graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib',
                         'graphics/adreno-firmware',
                         'graphics/erhai-metal-probe',
                         *(f'utilities/install/{rel}' for rel in utilities_mod['REQUIRED_RELEASE']),
