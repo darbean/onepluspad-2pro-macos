@@ -1642,7 +1642,7 @@ def main():
     parser.add_argument('--disk-sectors', type=int,
                         help='exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
     parser.add_argument('--android-gib', type=int,
-                        help='Android userdata allocation in GiB (default: board minimum)')
+                        help='Android userdata allocation in GiB (default: 128 GiB for android-macos, 16 GiB otherwise)')
     parser.add_argument('--linux-gib', type=int,
                         help='total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
