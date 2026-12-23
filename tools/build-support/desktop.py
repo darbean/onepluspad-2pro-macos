@@ -10,6 +10,7 @@ import re
 import runpy
 import struct
 import sys
+import tempfile
 import tomllib
 
 DEFAULT_USER = 'erhai'
