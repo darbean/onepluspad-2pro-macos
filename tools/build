@@ -7,7 +7,7 @@ import functools
 import hashlib
 import json
 import os
-import plistlib
+import platform
 import re
 import runpy
 from pathlib import Path
@@ -1379,17 +1379,13 @@ def native_metal(output, inputs, *, image=None):
                      lambda image: compile_native_metal(output, inputs, image))
 
 
-def prepare_native_mesa(inputs, source):
-    pin = tomllib.loads((REPO / 'pins/native-metal.lock.toml').read_text())
-    reset_checkout('mesa-native', pin['mesa'], inputs, source)
-    run('git', '-C', source, 'apply', REPO / 'tools/native-metal/ir3-spill-oom.patch')
-
-
 def compile_native_metal(output, inputs, image):
     directory = output / 'native-metal'
     directory.mkdir(parents=True, exist_ok=True)
     (directory / 'NativeAdrenoMetal').unlink(missing_ok=True)
-    prepare_native_mesa(inputs, directory / 'mesa')
+    pin = tomllib.loads((REPO / 'pins/native-metal.lock.toml').read_text())
+    reset_checkout('mesa-native', pin['mesa'], inputs, directory / 'mesa')
+    run('git', '-C', directory / 'mesa', 'apply', REPO / 'tools/native-metal/ir3-spill-oom.patch')
     sdk = ensure_mac_sdk(output, inputs)
     # Mount the pinned SDK and optional offline Rust toolchain read-only instead of copying them on every rebuild.
     mounts = ['-v', f'{sdk}:/macos-sdk:ro']
@@ -1445,7 +1441,7 @@ def graphics_image(tag, *, required=False):
     return image
 
 
-def graphics_compile(output, inputs, script, image, *, builtin_pack=None, air_work=None):
+def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
     (output / 'turnip').mkdir(parents=True, exist_ok=True)
     sdk = ensure_mac_sdk(output, inputs)
     shared_tmp = output / 'graphics-tmp'
@@ -1466,8 +1462,6 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None, air_wo
         partial.write_bytes(builtin_pack)
         partial.replace(staged)
         command.append('--builtin-pack=/build/turnip/' + name)
-    if air_work is not None:
-        docker += ['-e', f'ERHAI_AIR_WORK=/build/{air_work.name}']
     run(*docker, image, *command)
 
 
@@ -1475,7 +1469,7 @@ def read_builtin_pack():
     return runpy.run_path(str(REPO / 'tools/build-support/turnip.py'))['read_builtin_pack']()
 
 
-def graphics_versions(builtin_pack=None, *, image=''):
+def graphics_versions(builtin_pack=None, *, image='', air_cache=None):
     """What the Metal bridge, Turnip, NativeMetal A830 and the signed graphics products are built from. A
     product whose stamp differs is rebuilt; an existing file alone does not make it current."""
     def update(state, paths):
@@ -1506,15 +1500,18 @@ def graphics_versions(builtin_pack=None, *, image=''):
     signed = hashlib.sha256(native_metal.hexdigest().encode())
     if image:
         signed.update(image.encode())
-    update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'userland/metal/prepare-bundle.py',
+    update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'tools/build-support/air-cache.py',
+                    REPO / 'userland/metal/prepare-bundle.py',
                     REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe'])
+    if air_cache:
+        signed.update(b'\0air-cache\0' + str(air_cache).encode() + b'\0')
     return {'metal': metal.hexdigest(), 'turnip': turnip.hexdigest(),
             'native-metal': native_metal.hexdigest(), 'graphics': signed.hexdigest()}
 
-def graphics_product(output, inputs, name, items, builtin_pack, image, build, *, hardlink_items=()):
+def graphics_product(output, inputs, name, items, builtin_pack, image, build, *, hardlink_items=(), air_cache=None):
     stamp = output / f'{name}.inputs.sha256'
     saved = stamp.read_text() if stamp.is_file() else ''
-    base_key = graphics_versions(builtin_pack)[name]
+    base_key = graphics_versions(builtin_pack, air_cache=air_cache)[name]
     if (saved == f'{base_key}\nprebuilt'
             and all(p.is_dir() if rel == 'frameworks' or rel.endswith('.bundle') else p.is_file()
                     for rel, p in items)):
@@ -1528,7 +1525,7 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
         local_image = saved.partition('\n')[2]
         if local_image:
             yield local_image
-        base_key = graphics_versions(builtin_pack)[name]
+        base_key = graphics_versions(builtin_pack, air_cache=air_cache)[name]
         candidates = []
         for marker in (cache_root / name).glob('[0-9a-f]*/.complete'):
             try:
@@ -1544,7 +1541,7 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
             yield cached_image
 
     def check(candidate):
-        key = graphics_versions(builtin_pack, image=candidate)[name]
+        key = graphics_versions(builtin_pack, image=candidate, air_cache=air_cache)[name]
         version = f'{key}\n{candidate}'
         if saved == version and all(p.is_dir() if rel == 'frameworks' or rel.endswith('.bundle') else p.is_file()
                                     for rel, p in items):
@@ -1568,7 +1565,7 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
 
     build(image)
     pc['store_tree'](cache_root, name, key, items, hardlink_items=hardlink_items,
-                     metadata={'base_key': graphics_versions(builtin_pack)[name], 'image_id': image})
+                     metadata={'base_key': graphics_versions(builtin_pack, air_cache=air_cache)[name], 'image_id': image})
     stamp.write_text(version)
 
 
@@ -1596,82 +1593,38 @@ def _graphics_cache_items(output):
     ]
 
 
-def quartz_library(root):
-    library = root / 'System/Library'
-    version = plistlib.loads((library / 'CoreServices/SystemVersion.plist').read_bytes())
-    if version['ProductBuildVersion'] != PIN['desktop_collection']['build']:
-        raise ValueError('AIR input must match the pinned macOS build')
-    path = (library / 'Frameworks/QuartzCore.framework/Resources/default.metallib').resolve(strict=True)
-    if not path.is_relative_to(root.resolve()) or not path.is_file():
-        raise ValueError('QuartzCore metallib must be inside the selected system root')
-    return path
-
-
-def private_graphics_digest(output):
-    """Bind the local stamp to every signed bundle member, both helpers and file modes."""
-    items = _graphics_cache_items(output)
-    bundle = items[0][1] / 'Contents'
-    required = ['MacOS/NativeAdrenoMetal', 'Info.plist', 'Resources/gpu-build.json', '_CodeSignature/CodeResources']
-    if not all((bundle / rel).is_file() for rel in required) or not any((bundle / 'Resources/air-cache').rglob('*.nmir3')):
-        return None
-    state = hashlib.sha256()
-    for path in [p for _, p in items[1:]] + sorted(items[0][1].rglob('*')):
-        if path.is_symlink():
-            return None
-        if path.is_dir() and (bundle in path.parents or path == bundle):
-            continue
-        if not path.is_file() or not path.stat().st_size:
-            return None
-        state.update(path.relative_to(output).as_posix().encode() + b'\0')
-        state.update(f'{path.stat().st_mode}:{digest(path)}'.encode())
-    return state.hexdigest()
-
-
-def private_graphics(output, inputs, root):
-    # Never restore or publish a seeded bundle via graphics_product. Reuse only the unseeded native binary.
-    library = quartz_library(root)
-    image = graphics_image(container_image(inputs, output), required=True)
-    native_metal(output, inputs, image=image)
-    stamp = output / 'graphics.inputs.sha256'
-    key = graphics_versions(image=image)['graphics']
-    identity = f"private-air:{key}:{PIN['desktop_collection']['build']}:{digest(library)}"
-    if stamp.is_file():
-        previous, _, saved = stamp.read_text().partition('\n')
-        if previous == identity and saved == private_graphics_digest(output):
-            return
-    stamp.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix='air-', dir=output) as tmp:
-        work = Path(tmp)
-        staged = work / 'default.metallib'
-        shutil.copyfile(library, staged)
-        if not identity.endswith(':' + digest(staged)):
-            raise ValueError('QuartzCore changed while staging AIR inputs')
-        prepare_native_mesa(inputs, work / 'mesa')
-        if (output / 'graphics').exists():
-            shutil.rmtree(output / 'graphics')
-        graphics_compile(output, inputs, 'graphics.py', image, air_work=work)
-    sealed = private_graphics_digest(output)
-    if not sealed:
-        raise ValueError('incomplete private graphics output')
-    stamp.write_text(identity + '\n' + sealed)
-
-
 def graphics(output, inputs):
-    if root := os.environ.get('ERHAI_AIR_OS_ROOT'):
-        return private_graphics(output, inputs, Path(root))
-    stamp = output / 'graphics.inputs.sha256'
-    if stamp.is_file() and stamp.read_text().startswith('private-air:'):
-        stamp.unlink()
-        if (output / 'graphics').exists():
-            shutil.rmtree(output / 'graphics')
     builtin_pack = read_builtin_pack()
+    items = _graphics_cache_items(output)
+    stamp = output / 'graphics.inputs.sha256'
+    saved = stamp.read_text() if stamp.is_file() else ''
+    prebuilt_key = graphics_versions(builtin_pack)['graphics']
+    prebuilt = (saved == f'{prebuilt_key}\nprebuilt'
+                and all(p.is_dir() if rel == 'frameworks' or rel.endswith('.bundle') else p.is_file()
+                        for rel, p in items))
+    air_cache = None
+    if not prebuilt:
+        if sys.platform == 'darwin' and platform.machine() == 'arm64':
+            # The AIR seed cache compiles against the NativeMetal A830 target's host Mesa archives.
+            native_metal(output, inputs)
+            try:
+                run(sys.executable, REPO / 'tools/build-support/air-cache.py', '--output', output,
+                    '--inputs', inputs, '--jobs', build_jobs())
+                pack = output / 'air-cache/air-cache.nmpack'
+                if pack.is_file():
+                    air_cache = digest(pack)
+            except subprocess.CalledProcessError as error:
+                print(f'WARNING: AIR seed cache generation failed; building without it: {error}',
+                      file=sys.stderr, flush=True)
+        else:
+            print('AIR cache: skipped (requires an arm64 macOS host)', flush=True)
 
     def build(image):
         native_metal(output, inputs, image=image)
         shutil.rmtree(output / 'graphics', ignore_errors=True)
         graphics_compile(output, inputs, 'graphics.py', image)
 
-    graphics_product(output, inputs, 'graphics', _graphics_cache_items(output), builtin_pack, None, build)
+    graphics_product(output, inputs, 'graphics', items, builtin_pack, None, build, air_cache=air_cache)
 
 
 def stage0_version():
@@ -1918,8 +1871,6 @@ def main():
         parser.error('--prebuilt cannot be combined with --development (prebuilt archives exclude development probes; use --from-source --development)')
     if (args.prebuilt is not None or args.target == 'prebuilt') and os.environ.get('TU_BUILTIN_PACK'):
         parser.error('TU_BUILTIN_PACK cannot be combined with prebuilt releases; unset it or use --from-source')
-    if (args.prebuilt is not None or args.target == 'prebuilt') and os.environ.get('ERHAI_AIR_OS_ROOT'):
-        parser.error('private AIR inputs require a source build and cannot be distributed')
     if args.dist is not None and args.target != 'prebuilt':
         parser.error('--dist requires prebuilt')
     if args.target == 'prebuilt' and args.dist is None:

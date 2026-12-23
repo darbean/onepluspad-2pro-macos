@@ -377,9 +377,6 @@ def pack(output, inputs, dist, build, *, build_missing=True):
         *(('boot-inputs/' + part.name, part, 0o644) for part in parts),
     ]
 
-    resources = output / 'graphics/NativeAdrenoMetal.bundle/Contents/Resources'
-    if any((resources / name).exists() for name in ('air-cache', 'air-cache.nmpack')):
-        raise ValueError('private AIR cache cannot be included in prebuilt archives')
     # 2. Userland archive: graphics, release-only utilities (no DEV_BINARIES), wifi binaries/plists (no WCN7860 blobs), rotate.
     utilities_mod = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
     wifi_mod = runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))

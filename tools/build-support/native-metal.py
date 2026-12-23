@@ -158,14 +158,8 @@ def build_mesa(pin, jobs):
     key = pin['commit'] + '\n' + hashlib.sha256(overlay.read_bytes()).hexdigest() + '\n' + cross.read_text()
     if meson_build.exists() and (not stamp.is_file() or stamp.read_text() != key):
         shutil.rmtree(meson_build)
-    compile_mesa(source, meson_build, jobs, '--cross-file', str(cross))
-    stamp.write_text(key)
-    return meson_build
-
-
-def compile_mesa(source, meson_build, jobs, *options):
     if not (meson_build / 'build.ninja').is_file():
-        run('meson', 'setup', str(meson_build), str(source), *options,
+        run('meson', 'setup', str(meson_build), str(source), '--cross-file', str(cross),
             '--wrap-mode=nodownload',
             '-Dbuildtype=release', '-Dgallium-drivers=', '-Dvulkan-drivers=freedreno',
             '-Dfreedreno-kmds=', '-Dplatforms=', '-Dglx=disabled', '-Degl=disabled', '-Dgbm=disabled',
@@ -174,10 +168,12 @@ def compile_mesa(source, meson_build, jobs, *options):
             '-Dbuild-tests=false', '-Dvideo-codecs=', '-Dvulkan-layers=', '-Dlibunwind=disabled',
             '-Dlmsensors=disabled', '-Dvalgrind=disabled', '-Dexpat=disabled', '-Dzstd=disabled',
             '-Db_ndebug=true')
+        stamp.write_text(key)
     run('ninja', '-C', str(meson_build), '-j' + jobs, *MESA_TARGETS)
     for lib in MESA_LIBS:
         if not (meson_build / lib).is_file():
             raise SystemExit(f'Mesa compiler archive missing: {lib}')
+    return meson_build
 
 
 def build_rust(rust, jobs):
@@ -204,37 +200,6 @@ def build_rust(rust, jobs):
     return lib
 
 
-def air_command(air, mesa_src, mesa_build, *target):
-    air_flags = [
-        str(LLVM / 'clang++'), *target,
-        '-std=c++20', '-O2', '-g', '-fstack-protector-strong', '-Wall', '-Wextra', '-Werror',
-        '-DNM_AIR_HAS_MESA=1', '-DNDEBUG', '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
-        '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1', '-DHAVE_STRUCT_TIMESPEC=1',
-        f'-I{air / "include"}', f'-I{air / "src"}',
-    ]
-    for sub in (mesa_src / 'include', mesa_src / 'src', mesa_src / 'src/compiler',
-                mesa_src / 'src/compiler/nir', mesa_src / 'src/freedreno',
-                mesa_src / 'src/freedreno/common', mesa_src / 'src/freedreno/ir3',
-                mesa_build / 'src', mesa_build / 'src/compiler', mesa_build / 'src/compiler/nir',
-                mesa_build / 'src/freedreno/ir3', mesa_build / 'src/freedreno/isa'):
-        air_flags += ['-isystem', str(sub)]
-    return air_flags
-
-
-def seed_air(source, library, destination):
-    """Compile a Linux host worker using the same patched Mesa and AIR units as the arm64e plug-in."""
-    air = NATIVE / 'cpp/air-to-nir'
-    host = source.parent / 'host'
-    compile_mesa(source, host, os.environ['JOBS'])
-    worker = host / 'nm_air_precompile'
-    run(*air_command(air, source, host, '-DHAVE_FUNC_ATTRIBUTE_PACKED=1'),
-        '-I', NATIVE / 'schema/include', *(air / 'src' / name for name in AIR_SOURCES),
-        air / 'tools/nm_air_precompile.cpp', '-Wl,--start-group', *(host / lib for lib in MESA_LIBS),
-        '-Wl,--end-group', '-pthread', '-lz', '-ldl', '-o', worker)
-    destination.mkdir(parents=True)
-    run(worker, library, '--cache-dir', destination, '--chip', 'a830', '--fs-desc-set-1')
-
-
 def compile_cpp(sdk):
     obj = BUILD / 'obj'
     shutil.rmtree(obj, ignore_errors=True)
@@ -250,7 +215,19 @@ def compile_cpp(sdk):
         f'-I{NATIVE / "schema/include"}', f'-I{pm4 / "include"}',
         f'-I{pm4 / "third_party/mesa-registers/generated"}',
     ]
-    air_flags = air_command(air, mesa_src, mesa_build, '-target', 'arm64e-apple-macos14.0', '-isysroot', str(sdk))
+    air_flags = [
+        str(LLVM / 'clang++'), '-target', 'arm64e-apple-macos14.0', '-isysroot', str(sdk),
+        '-std=c++20', '-O2', '-g', '-fstack-protector-strong', '-Wall', '-Wextra', '-Werror',
+        '-DNM_AIR_HAS_MESA=1', '-DNDEBUG', '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
+        '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1', '-DHAVE_STRUCT_TIMESPEC=1',
+        f'-I{air / "include"}', f'-I{air / "src"}',
+    ]
+    for sub in (mesa_src / 'include', mesa_src / 'src', mesa_src / 'src/compiler',
+                mesa_src / 'src/compiler/nir', mesa_src / 'src/freedreno',
+                mesa_src / 'src/freedreno/common', mesa_src / 'src/freedreno/ir3',
+                mesa_build / 'src', mesa_build / 'src/compiler', mesa_build / 'src/compiler/nir',
+                mesa_build / 'src/freedreno/ir3', mesa_build / 'src/freedreno/isa'):
+        air_flags += ['-isystem', str(sub)]
     objc_flags = [
         str(LLVM / 'clang++'), '-target', 'arm64e-apple-macos14.0', '-isysroot', str(sdk),
         '-std=c++20', '-O2', '-g', '-fstack-protector-strong', '-fobjc-arc',

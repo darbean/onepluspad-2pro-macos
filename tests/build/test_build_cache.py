@@ -366,68 +366,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_air_headers_and_payload(self):
-        with patch.dict(os.environ, MACOS_SDK='/unused'):
-            validate = runpy.run_path(str(REPO / 'tools/build-support/graphics.py'))['validate_air']
-        with self.assertRaises(ValueError):
-            validate(self.root)
-        key = bytes(range(32))
-        entry = self.root / '00/01' / (key.hex() + '.nmir3')
-        entry.parent.mkdir(parents=True)
-        for chip in (0x44050001, 0x43050a01):
-            header = struct.pack('<5I', 0x43414D4E, 12, 6, chip, 1).ljust(64, bytes(1)) + key
-            entry.write_bytes(header + hashlib.sha256(header + b'x').digest() + b'x')
-            if chip == 0x44050001:
-                self.assertEqual(validate(self.root), 1)
-                entry.write_bytes(entry.read_bytes()[:-1] + b'y')
-            with self.assertRaises(ValueError):
-                validate(self.root)
-
-    def test_private_air_source_and_cache_boundaries(self):
-        build = runpy.run_path(str(REPO / 'tools/build'))
-        out = self.root / 'out'
-        out.mkdir()
-        library = self.root / 'System/Library'
-        version = library / 'CoreServices/SystemVersion.plist'
-        version.parent.mkdir(parents=True)
-        version.write_bytes(plistlib.dumps({'ProductBuildVersion': 'wrong'}))
-        with self.assertRaises(ValueError):
-            build['quartz_library'](self.root)
-        version.write_bytes(plistlib.dumps({'ProductBuildVersion': build['PIN']['desktop_collection']['build']}))
-        src = library / 'Frameworks/QuartzCore.framework/Resources/default.metallib'
-        src.parent.mkdir(parents=True)
-        calls = []
-        def simulate(output, inputs, script, image, *, air_work):
-            calls.append((air_work / 'default.metallib').read_bytes())
-            bundle = output / 'graphics/NativeAdrenoMetal.bundle/Contents'
-            for rel in ('_CodeSignature/CodeResources', 'Resources/air-cache/test.nmir3', 'MacOS/NativeAdrenoMetal',
-                        'Info.plist', 'Resources/gpu-build.json'):
-                (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
-                (bundle / rel).write_bytes(b'signed fixture')
-            for _, path in build['_graphics_cache_items'](output)[1:]:
-                path.write_bytes(b'helper')
-
-        def ordinary(*args):
-            self.assertFalse((out / 'graphics').exists())
-            calls.append('ordinary')
-
-        overrides = dict(container_image=lambda *_: 'tag', graphics_image=lambda *a, **k: 'image',
-                         native_metal=lambda *a, **k: None, graphics_versions=lambda **k: {'graphics': 'id'},
-                         prepare_native_mesa=lambda *_: None, graphics_compile=simulate,
-                         graphics_product=ordinary, read_builtin_pack=lambda: None)
-        with patch.dict(build['graphics'].__globals__, overrides), patch.dict(os.environ, ERHAI_AIR_OS_ROOT=str(self.root)):
-            for data in (b'first', b'first', b'second'):
-                src.write_bytes(data)
-                build['graphics'](out, self.root)
-            bundle = out / 'graphics/NativeAdrenoMetal.bundle/Contents'
-            (bundle / 'MacOS/NativeAdrenoMetal').unlink()
-            build['graphics'](out, self.root)
-            (bundle / 'Resources/air-cache/test.nmir3').write_bytes(b'corrupt')
-            build['graphics'](out, self.root)
-            del os.environ['ERHAI_AIR_OS_ROOT']
-            build['graphics'](out, self.root)
-        self.assertEqual(calls, [b'first', b'second', b'second', b'second', 'ordinary'])
-
     def test_linker_changes_invalidate_local_and_shared_graphics(self):
         repo = cloned_repo(self.root, ['tools'])
         build = runpy.run_path(str(repo / 'tools/build'))
