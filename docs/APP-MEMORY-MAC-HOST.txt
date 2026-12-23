@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Host memory snapshots collected with tools/compare-app-memory.sh
+# Machine: Apple M2 Pro (16-core GPU), 32 GiB RAM, macOS 27.2.1 (26B131), arm64, 16 KiB pages
+# Display: built-in Liquid Retina XDR 3024x1964 Retina
+# Sampling: three runs, 10 s apart, while ChatGPT/Codex, Chrome, Clash Verge and SogouInput were running
+# Note: snapshot values are non-atomic; see docs/APP-MEMORY-COMPARISON.md.
+
+===== SAMPLE 1 =====
+macOS 27.2.1 26B131 arm64
+ChatGPT 26.1218.42203
+Clash Verge 2.6.0
+Google Chrome 159.0.8154.58
+WeChat 4.2.1
+page_bytes=16384 RAM_MiB=32768.0 used_est_MiB=17607.4 (53.7%) app_est=10968.5 wired=4102.0 compressed=2536.9
+file_backed_MiB=13866.0 purgeable=195.1 compressor_logical=5241.1 swapin_pages=154674613 swapout_pages=206244649
+vm.swapusage: total = 7168.00M  used = 5937.56M  free = 1230.44M  (encrypted)
+ChatGPT                      count=18 MEM_MiB=1424.7 CMPRS_MiB=318.7 threads=348
+ChatGPT/codex                count=10 MEM_MiB=601.8 CMPRS_MiB=100.8 threads=183
+ChatGPT/other                count=5 MEM_MiB=317.9 CMPRS_MiB=119.9 threads=101
+ChatGPT/renderer             count=3 MEM_MiB=505.0 CMPRS_MiB=98.0 threads=64
+Chrome                       count=34 MEM_MiB=5594.9 CMPRS_MiB=3037.1 threads=733
+Chrome/helper                count=7 MEM_MiB=866.9 CMPRS_MiB=159.9 threads=102
+Chrome/other                 count=1 MEM_MiB=437.0 CMPRS_MiB=184.0 threads=47
+Chrome/renderer              count=26 MEM_MiB=4291.0 CMPRS_MiB=2693.1 threads=584
+Clash                        count=2 MEM_MiB=111.0 CMPRS_MiB=20.9 threads=41
+Clash/other                  count=2 MEM_MiB=111.0 CMPRS_MiB=20.9 threads=41
+SogouInput                   count=1 MEM_MiB=173.0 CMPRS_MiB=102.0 threads=15
+SogouInput/other             count=1 MEM_MiB=173.0 CMPRS_MiB=102.0 threads=15
+WebKit-unassigned            count=12 MEM_MiB=1364.4 CMPRS_MiB=735.1 threads=80
+WebKit-unassigned/gpu        count=3 MEM_MiB=83.0 CMPRS_MiB=86.7 threads=20
+WebKit-unassigned/other      count=9 MEM_MiB=1281.4 CMPRS_MiB=648.4 threads=60
+WindowServer                 count=1 MEM_MiB=1201.0 CMPRS_MiB=652.0 threads=24
+WindowServer/other           count=1 MEM_MiB=1201.0 CMPRS_MiB=652.0 threads=24
+===== SAMPLE 2 =====
+macOS 27.2.1 26B131 arm64
+ChatGPT 26.1218.42203
+Clash Verge 2.6.0
+Google Chrome 159.0.8154.58
+WeChat 4.2.1
+page_bytes=16384 RAM_MiB=32768.0 used_est_MiB=17588.7 (53.7%) app_est=11174.5 wired=3878.2 compressed=2536.0
+file_backed_MiB=13877.5 purgeable=218.9 compressor_logical=5239.1 swapin_pages=154674617 swapout_pages=206244649
+vm.swapusage: total = 7168.00M  used = 5937.56M  free = 1230.44M  (encrypted)
+ChatGPT                      count=18 MEM_MiB=1426.7 CMPRS_MiB=318.7 threads=351
+ChatGPT/codex                count=10 MEM_MiB=610.8 CMPRS_MiB=100.8 threads=184
+ChatGPT/other                count=5 MEM_MiB=317.9 CMPRS_MiB=119.9 threads=103
+ChatGPT/renderer             count=3 MEM_MiB=498.0 CMPRS_MiB=98.0 threads=64
+Chrome                       count=34 MEM_MiB=5595.9 CMPRS_MiB=3037.1 threads=733
+Chrome/helper                count=7 MEM_MiB=866.9 CMPRS_MiB=159.9 threads=102
+Chrome/other                 count=1 MEM_MiB=437.0 CMPRS_MiB=184.0 threads=47
+Chrome/renderer              count=26 MEM_MiB=4292.0 CMPRS_MiB=2693.1 threads=584
+Clash                        count=2 MEM_MiB=111.0 CMPRS_MiB=20.9 threads=44
+Clash/other                  count=2 MEM_MiB=111.0 CMPRS_MiB=20.9 threads=44
+SogouInput                   count=1 MEM_MiB=174.0 CMPRS_MiB=102.0 threads=16
+SogouInput/other             count=1 MEM_MiB=174.0 CMPRS_MiB=102.0 threads=16
+WebKit-unassigned            count=12 MEM_MiB=1365.4 CMPRS_MiB=735.1 threads=85
+WebKit-unassigned/gpu        count=3 MEM_MiB=84.0 CMPRS_MiB=86.7 threads=22
+WebKit-unassigned/other      count=9 MEM_MiB=1281.4 CMPRS_MiB=648.4 threads=63
+WindowServer                 count=1 MEM_MiB=1202.0 CMPRS_MiB=652.0 threads=24
+WindowServer/other           count=1 MEM_MiB=1202.0 CMPRS_MiB=652.0 threads=24
+===== SAMPLE 3 =====
+macOS 27.2.1 26B131 arm64
+ChatGPT 26.1218.42203
+Clash Verge 2.6.0
+Google Chrome 159.0.8154.58
+WeChat 4.2.1
+page_bytes=16384 RAM_MiB=32768.0 used_est_MiB=17599.8 (53.7%) app_est=11085.2 wired=3978.7 compressed=2535.9
+file_backed_MiB=13877.9 purgeable=209.5 compressor_logical=5239.0 swapin_pages=154674617 swapout_pages=206244649
+vm.swapusage: total = 7168.00M  used = 5937.56M  free = 1230.44M  (encrypted)
+ChatGPT                      count=18 MEM_MiB=1400.7 CMPRS_MiB=318.7 threads=348
+ChatGPT/codex                count=10 MEM_MiB=567.8 CMPRS_MiB=100.8 threads=183
+ChatGPT/other                count=5 MEM_MiB=318.9 CMPRS_MiB=119.9 threads=101
+ChatGPT/renderer             count=3 MEM_MiB=514.0 CMPRS_MiB=98.0 threads=64
+Chrome                       count=34 MEM_MiB=5596.9 CMPRS_MiB=3037.1 threads=733
+Chrome/helper                count=7 MEM_MiB=866.9 CMPRS_MiB=159.9 threads=102
+Chrome/other                 count=1 MEM_MiB=437.0 CMPRS_MiB=184.0 threads=47
+Chrome/renderer              count=26 MEM_MiB=4293.0 CMPRS_MiB=2693.1 threads=584
+Clash                        count=2 MEM_MiB=111.0 CMPRS_MiB=20.9 threads=40
+Clash/other                  count=2 MEM_MiB=111.0 CMPRS_MiB=20.9 threads=40
+SogouInput                   count=1 MEM_MiB=174.0 CMPRS_MiB=102.0 threads=14
+SogouInput/other             count=1 MEM_MiB=174.0 CMPRS_MiB=102.0 threads=14
+WebKit-unassigned            count=12 MEM_MiB=1364.4 CMPRS_MiB=735.1 threads=80
+WebKit-unassigned/gpu        count=3 MEM_MiB=83.0 CMPRS_MiB=86.7 threads=20
+WebKit-unassigned/other      count=9 MEM_MiB=1281.4 CMPRS_MiB=648.4 threads=60
+WindowServer                 count=1 MEM_MiB=1202.0 CMPRS_MiB=652.0 threads=23
+WindowServer/other           count=1 MEM_MiB=1202.0 CMPRS_MiB=652.0 threads=23

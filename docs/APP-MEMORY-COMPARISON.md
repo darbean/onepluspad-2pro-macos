@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 一加平板与原生 Mac 应用内存对照
 
-实机为 OnePlus Pad 2 Pro，截图显示 v0.14.1、a275b79、3392×2400、120 Hz。系统 macOS 27.3.1 (26C91) arm64，物理内存 15627.9 MiB，页大小 4096 字节。尚未刷入 b3e04de 的调频实验。以下为个人观察，尚无原生 Mac 对照。
+实机为 OnePlus Pad 2 Pro，截图显示 v0.14.1、a275b79、3392×2400、120 Hz。系统 macOS 27.3.1 (26C91) arm64，物理内存 15627.9 MiB，页大小 4096 字节。尚未刷入 b3e04de 的调频实验。以下为个人观察；另有一次 Apple M2 Pro 主机的当前工作状态采样，见下文。
 
 ## 已观察到的变化
 
@@ -47,3 +47,27 @@ done > ~/Desktop/memory-baseline.txt
 4. 若只有某个进程差异较大，在活动监视器核对其 PID，可用 vmmap -summary PID 在本机查看 physical footprint、MALLOC、IOSurface、IOKit。权限不足时跳过。仅共享分类数字，原始报告可能包含私人路径。
 
 脚本沿用旧版 SystemMetrics.m 的近似算法，应用为匿名页减可清除页，已用再加联动和压缩器实际占用。每台机器按自身页大小换算。文件支持页、压缩前逻辑量、CMPRS 和带斜线的子分类不要重复加总。top 的 MEM 按显示值换算，含共享记账影响，不能直接等同整机增量。交换计数从开机累计。脚本只输出选定组的汇总，不输出完整路径、参数、窗口或聊天内容。
+
+## macOS 主机当前工作状态采样
+
+2026-12-23 用 `tools/compare-app-memory.sh` 在 Apple M2 Pro / 32 GiB / macOS 27.2.1 (26B131) /
+16 KiB 页 / 3024×1964 内屏主机上间隔 10 秒采样三次，原始输出见 `APP-MEMORY-MAC-HOST.txt`。
+采样时 ChatGPT（Codex 工作中）、Chrome、Clash Verge 和搜狗输入法在运行；WeChat 已安装但未匹配到运行进程。
+这是当前工作状态的一次快照，不是退出全部应用后的严格分阶段对照。
+
+| 项目 | 平板 27.3.1 基线 | M2 Pro 主机当前值 | 差异 |
+|---|---:|---:|---:|
+| 已用估算 | 7883.0 MiB（50.4%） | 17599.8 MiB（53.7%） | 主机 RAM 为 32 GiB 且多开 Chrome/WebKit |
+| 应用估算 | 5160.7 MiB | 11085.2 MiB | 主机多出 Chrome 5595.9 MiB 等 |
+| 联动 | 2254.3 MiB | 3978.7 MiB | +1724.4 MiB |
+| 压缩物理占用 | 462 MiB | 2536.0 MiB | +2074.0 MiB |
+| ChatGPT 包内合计 | 1395.2 MiB，19 进程 | 1424.7 MiB，18 进程 | +29.5 MiB（+2.1%） |
+| Codex / Renderer / 其他 | 583.7 / 506.0 / 313.3 MiB | 601.8 / 505.0 / 317.9 MiB | 基本一致 |
+| WindowServer | 546 MiB | 1202 MiB | 主机约 2.2 倍 |
+| 未归属 WebKit | 131.1 MiB，3 进程 | 1364.4 MiB，12 进程 | 主机 WebKit 进程更多 |
+| Clash 及核心 | 82 MiB，2 进程 | 111 MiB，2 进程 | +29 MiB |
+| 搜狗输入法 | 145 MiB | 174 MiB | +29 MiB |
+| Chrome | 本次采样未出现 | 5595.9 MiB，34 进程 | 主机额外负载 |
+| ErhaiStatus / ErhaiVKeyboard | 39 / 24 MiB | 本机无 | 平板专用组件 |
+
+目前最可比的是同版本的 ChatGPT/Codex 工作场景，整包及 Renderer 数值接近；其余绝对差值受主机额外应用、39 天运行时间、压缩/交换累积和系统版本差异影响，不能直接当作平板与 Mac 的系统开销差异。
