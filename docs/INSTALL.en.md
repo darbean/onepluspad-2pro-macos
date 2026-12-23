@@ -130,7 +130,7 @@ If the welcome screen does not offer the stopped operation (it stopped right aft
 
 - **Booting**: the macOS-only layout boots straight into macOS; multi-boot layouts show the boot menu and enter macOS after 5 seconds.
 - **Account**: the account set during installation logs in automatically and is an administrator. With the default account, change the password by running `passwd` in Terminal. To move to another account later, first create an administrator in Users & Groups and check that it can log in, then delete the old one: its home folder goes with it, and automatic login, the Accessibility Keyboard and input sources have to be set up again in the new account.
-- **Checking the version**: in Terminal, `sw_vers` should show `ProductVersion` `27.3` and `BuildVersion` `26C62`; `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` shows this project's version and 12-digit commit.
+- **Checking the version**: in Terminal, `sw_vers` should show `ProductVersion` `27.3.1` and `BuildVersion` `26C91`; `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` shows this project's version and 12-digit commit.
 - **Install and update**: the boot menu has a new entry "Install and update". It starts the same installation environment from the ESP, without a computer. Its welcome screen offers these (only those this tablet can use):
 
 | Option | What it does |

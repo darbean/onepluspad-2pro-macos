@@ -1,16 +1,17 @@
 {
- "about": "AppleUSBXHCI ABI of the macOS 27.3 (26C62) mac17j kernel collection: slot numbers, PAC diversities, the introducing declarations PianoXhciHost overrides and the symbol every inherited slot must reach. Analysis data (numbers and names) only: no Apple code and no Apple bytes. data/usb-xhci/README.md.",
+ "about": "AppleUSBXHCI ABI of the macOS 27.3.1 (26C91) mac17j kernel collection: slot numbers, PAC diversities, the introducing declarations PianoXhciHost overrides and the symbol every inherited slot must reach. Analysis data (numbers and names) only: no Apple code and no Apple bytes. data/usb-xhci/README.md.",
  "provenance": {
   "class": "AppleUSBXHCI",
   "fileset": "com.apple.driver.usb.AppleUSBXHCI",
   "version": "1.2",
-  "kernelcache": "kernelcache.release.mac17j of macOS 27.3 build 26C62",
-  "kernelcache_sha256": "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e",
+  "kernelcache": "kernelcache.release.mac17j of macOS 27.3.1 build 26C91",
+  "kernelcache_sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87",
   "fixture_source": "UniXNU-sheng (unixnu-research/UniXNU-sheng, main 00ba90984e831e4c6ce30ec3d8a56e6434e9f1af): scripts/usb-xhci-26C5035r.json",
   "fixture_sha256": "c6d7ad3855b213b794b11f5a6efc4922cc957cf6285e000ad69dac7ab661946b",
   "fixture_licence": "BSD-2-Clause-Patent (UniXNU contributors)",
-  "checked": "every slot target, PAC diversity and the instance size re-derived from the 26C62 kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal to the fixture's, instance size 0xf88; only the addresses differ from 26C5035r",
-  "date": "2026-12-18"
+  "checked": "every slot target, PAC diversity and the instance size re-derived from the 26C91 kernel collection above (tooling/k27/xhci-abi.py check-kc, which reads the collection's chained fixups): 427/427 slots equal to the fixture's, instance size 0xf88; only the addresses differ from 26C5035r",
+  "date": "2026-12-18",
+  "build": "26C91"
  },
  "collection_slide": "0x1f000000000",
  "vtable": "0xfffffe0008a12018",

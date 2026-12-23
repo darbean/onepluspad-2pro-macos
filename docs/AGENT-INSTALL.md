@@ -176,4 +176,4 @@ python3 -u tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-and
 ip -o link | grep -i 02:50:49:41:4e:03
 ```
 
-然后请用户在平板的“终端”里运行 `sw_vers`，确认 `27.3` 和 `26C62`，并运行 `passwd` 改掉默认密码。提醒用户保留整个 `--work` 目录和安装包。安装或升级的日志里有 `WARNING boot_a is not marked as started successfully` 时，把警告里给出的命令转告用户，平板以后停在 fastboot 时要用。其余见[装好以后](BUILD.md#装好以后)。
+然后请用户在平板的“终端”里运行 `sw_vers`，确认 `27.3.1` 和 `26C91`，并运行 `passwd` 改掉默认密码。提醒用户保留整个 `--work` 目录和安装包。安装或升级的日志里有 `WARNING boot_a is not marked as started successfully` 时，把警告里给出的命令转告用户，平板以后停在 fastboot 时要用。其余见[装好以后](BUILD.md#装好以后)。

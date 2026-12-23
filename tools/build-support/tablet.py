@@ -43,7 +43,7 @@ import system_disk  # noqa: E402
 import trust_gate  # noqa: E402
 
 PAGE, MIB, GIB = 4096, 1 << 20, 1 << 30
-# The pages the system disk fills before finish(): macOS 27.3's (26C62) with the default account ends 22.2 GiB into the disk.
+# The pages the system disk fills before finish(): macOS 27.3.1's (26C91) with the default account ends 22.2 GiB into the disk.
 WORKSPACE = 40 * GIB
 # The scratch filesystem: Apple's encrypted OS image (10.5 GiB), the OS cryptex encrypted and plain (5.0 GiB), the rest of the
 # Apple files and the prebuilt archives unpacked (under 1 GiB), the scan's outputs and the filesystem's own.

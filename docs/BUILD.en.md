@@ -390,7 +390,7 @@ On an error the output ends with a Python error; the useful part is the last lin
 
 - **Boot**: the `macos` layout starts macOS directly; multi-boot layouts show the boot menu and start macOS after 5 seconds.
 - **Account**: logs in automatically as `erhai`, password `yzddmr6`, an administrator. Change the password by running `passwd` in Terminal.
-- **Version**: in Terminal, `sw_vers` must show `ProductVersion` `27.3` and `BuildVersion` `26C62`; `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` shows this project's version and a 12-digit commit.
+- **Version**: in Terminal, `sw_vers` must show `ProductVersion` `27.3.1` and `BuildVersion` `26C91`; `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` shows this project's version and a 12-digit commit.
 - **Sensors**: if the installation printed `WARNING No sensor pack was built`, automatic brightness and rotation are off. Running an [upgrade](#upgrading-with-update) once with the same bundle adds the pack; the warning prints that command.
 - **Backups**: keep the whole `--work` directory and this bundle. Restoring Android and resuming an installation need them.
 - **Layouts with Linux**: the Linux partitions are empty; see [Adding Ubuntu](#layouts-with-linux-adding-ubuntu).
@@ -737,7 +737,7 @@ Every other input goes into the directory given by `--inputs`; the build downloa
 | `iPhoneOS26.5.sdk/` | Source build only. The iPhoneOS SDK of Xcode 26.5, for XNU. Extract it from the `.xip` with `tools/apple-sdk` (see [below](#apple-sdks-on-linux)) |
 | `MacOSX26.1.sdk/` | Source build only. The macOS SDK of Xcode 26.1, for kernel extensions and desktop programs. Extract it with `tools/apple-sdk`; when copying from a Mac, copy the SDK directory's contents and keep its symbolic links |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | Source build only. The matching KDK from Apple Developer Downloads (sign-in required), as the unchanged `.dmg`; the build reads it directly and checks its SHA-256 |
-| `apple/<build>/<file name>` | Optional members extracted from the IPSW named in the lock file. The kernel collection uses `26C62/kernelcache.release.mac17j`. If Apple's download address stops working, put 26C62's three system images (plain names in the lock file), the static trust cache and the System and App trust caches here |
+| `apple/<build>/<file name>` | Optional members extracted from the IPSW named in the lock file. The kernel collection uses `26C91/kernelcache.release.mac17j`. If Apple's download address stops working, put 26C91's three system images (plain names in the lock file), the static trust cache and the System and App trust caches here |
 | `ubuntu-pad2pro-v1.0.2-setup-boot.img` | Optional: the pinned setup boot image of the OnePlus Ubuntu release. The installation environment uses its Linux kernel, device tree and firmware, the boot image its device tree; both are checked by SHA-256 |
 
 For an SDK, only `SDKSettings.json` is checked, against `settings_sha256` in the lock file, not the whole SDK.

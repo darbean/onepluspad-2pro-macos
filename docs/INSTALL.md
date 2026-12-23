@@ -130,7 +130,7 @@ macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `
 
 - **开机**：只装 macOS 的布局直接进 macOS；多系统布局显示启动菜单，5 秒后进 macOS。
 - **账户**：自动登录安装时设置的账户，它是管理员。用了默认账户的，请在“终端”里运行 `passwd` 改掉密码。以后想换用另一个账户，先在“用户与群组”里新建管理员并确认能登录，再删旧账户：旧账户的个人文件夹会一起删掉，自动登录、辅助功能键盘和输入法要在新账户里重新设置。
-- **核对版本**：在“终端”里运行 `sw_vers`，`ProductVersion` 应为 `27.3`，`BuildVersion` 应为 `26C62`；运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version`，显示本项目的版本号和 12 位提交号。
+- **核对版本**：在“终端”里运行 `sw_vers`，`ProductVersion` 应为 `27.3.1`，`BuildVersion` 应为 `26C91`；运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version`，显示本项目的版本号和 12 位提交号。
 - **安装与更新**：启动菜单里多了一项“安装与更新”。它从 ESP 启动同一个安装环境，不用电脑。欢迎屏上有这几项（只列出这台平板能用的）：
 
 | 选项 | 做什么 |

@@ -390,7 +390,7 @@ python3 tools/install --serial SERIAL --bundle ~/erhai-macos/build/bundle-macos 
 
 - **开机**：`macos` 布局直接进 macOS；多系统布局显示启动菜单，5 秒后进 macOS。
 - **账户**：自动登录 `erhai`，密码 `yzddmr6`，是管理员。请在“终端”里运行 `passwd` 改掉密码。
-- **核对版本**：在“终端”里运行 `sw_vers`，`ProductVersion` 应为 `27.3`，`BuildVersion` 应为 `26C62`；运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version`，显示本项目的版本号和 12 位提交号。
+- **核对版本**：在“终端”里运行 `sw_vers`，`ProductVersion` 应为 `27.3.1`，`BuildVersion` 应为 `26C91`；运行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version`，显示本项目的版本号和 12 位提交号。
 - **传感器**：安装时打印过 `WARNING No sensor pack was built` 的，自动亮度和自动旋转是关的。用同一个安装包运行一次[升级](#用-update-升级)会补上，警告里给出了这条命令。
 - **备份**：保留整个 `--work` 目录和这个安装包。恢复 Android、续跑安装都要用它们。
 - **含 Linux 的布局**：Linux 分区是空的，按[装入 Ubuntu](#含-linux-的布局装入-ubuntu)处理。
@@ -737,7 +737,7 @@ python3 tools/install restore-android --serial SERIAL \
 | `iPhoneOS26.5.sdk/` | 源码构建需要。Xcode 26.5 的 iPhoneOS SDK，供 XNU 使用。用 `tools/apple-sdk` 从 `.xip` 取出（见[下文](#在-linux-上取得-apple-sdk)） |
 | `MacOSX26.1.sdk/` | 源码构建需要。Xcode 26.1 的 macOS SDK，供内核扩展和桌面程序使用。用 `tools/apple-sdk` 取出；从 Mac 复制时复制 SDK 目录的内容并保留其中的符号链接 |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | 源码构建需要。Apple Developer Downloads 的同版 KDK（需要登录），`.dmg` 原样放在这里；构建直接读取它并核对 SHA-256 |
-| `apple/<构建号>/<文件名>` | 可选，从锁文件指定的 IPSW 提取的成员。内核集合用 `26C62/kernelcache.release.mac17j`。Apple 的下载地址失效时，在这里放 26C62 的三个系统镜像（明文名见锁文件）、静态信任缓存和 System、App 信任缓存 |
+| `apple/<构建号>/<文件名>` | 可选，从锁文件指定的 IPSW 提取的成员。内核集合用 `26C91/kernelcache.release.mac17j`。Apple 的下载地址失效时，在这里放 26C91 的三个系统镜像（明文名见锁文件）、静态信任缓存和 System、App 信任缓存 |
 | `ubuntu-pad2pro-v1.0.2-setup-boot.img` | 可选，锁定的一加 Ubuntu 发布版 setup boot 镜像。安装环境用其中的 Linux 内核、设备树和固件，启动镜像用其中的设备树；都核对 SHA-256 |
 
 SDK 只按锁文件里 `settings_sha256` 核对 `SDKSettings.json`，不核对整个 SDK。
