@@ -1,6 +1,6 @@
 # The AppleUSBXHCI ABI of one kernel collection (data only)
 
-`abi-26C62-mac17j.json` is what `Sm8750XhciHost` (`package/Sm8750XhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
+`abi-26C91-mac17j.json` is what `Sm8750XhciHost` (`package/Sm8750XhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
 order to be a direct subclass of the generic Apple xHCI driver of **one** kernel collection: the class's 427 virtual slots with the
 PAC diversity and the symbol each slot must reach, the instance size `0xf88`, synthetic declarations for the private slots, and the
 three slots the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
@@ -10,8 +10,8 @@ Nothing generated from it is committed either — the declaration header `Origin
 | Field | Value |
 |---|---|
 | Class / fileset | `AppleUSBXHCI` / `com.apple.driver.usb.AppleUSBXHCI` 1.2 |
-| Kernel collection | macOS **27.3** build **26C62**, `kernelcache.release.mac17j` (decompressed) |
-| Collection SHA-256 | `7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e` |
+| Kernel collection | macOS **27.3.1** build **26C91**, `kernelcache.release.mac17j` (decompressed) |
+| Collection SHA-256 | `0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87` |
 | Slots / instance size | 427 / `0xf88`; IOService prefix 272 slots; no pure virtual slot |
 | Overridden slots | **292** desired power state (`XHCI_DESIRED_POWER`, diversity `0x4c77`), **419** 64-bit register read (`XHCI_READ64`, `0xe26f`), **421** 64-bit register write (`XHCI_WRITE64`, `0x6089`) |
 
@@ -22,7 +22,7 @@ The slot roles, the synthetic declaration names and the original bindings come f
 `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af`, SHA-256 `c6d7ad3855b213b794b11f5a6efc4922cc957cf6285e000ad69dac7ab661946b`,
 BSD-2-Clause-Patent). That fixture pins the 27.3 beta collection (26C5035r) the data was first made for.
 
-Everything in this file was then **re-derived from the 26C62 collection** and compared with that fixture: all 427 slot targets (as symbol names), all 427 PAC
+Everything in this file was then **re-derived from the 26C91 collection** and compared with that fixture: all 427 slot targets (as symbol names), all 427 PAC
 diversities, the signing key (IA) and address diversification of every entry, and the instance size the class's `OSMetaClass`
 constructor passes are the same in both builds; only the addresses moved. `tooling/k27/xhci-abi.py check-kc` repeats the read at
 every build. The `slots` column with the symbol names is ours, from that read.
@@ -51,7 +51,7 @@ every TRB at interrupter 0, and Apple's primary handler dispatches a transfer ev
 `xhci-abi.py route-ir0 KC OUT` (run by `tools/build-support/collection.py` before the link) copies the pinned collection with those
 literals set to 0. It finds them by instruction pattern in the three functions (`MOVZ`/`MOVK #1<<6|#2<<6, LSL #16` and
 `ORR #1<<22|#1<<23` for dword 2 bits 31:22; the literal `w3` of every `addTD` call, located through `AppleUSBXHCIRequest`'s vtable
-entry for `addTD`). `interrupter_routing` records how many of each the 26C62 build has per function and the SHA-256 of
+entry for `addTD`). `interrupter_routing` records how many of each the 26C91 build has per function and the SHA-256 of
 `AppleUSBXHCI`'s `__TEXT_EXEC` after the change; any other collection, count or result is refused.
 
 **Never carry the slot numbers to another collection.** A new seed or a new macOS build needs a fixture rebuilt for it; the gate

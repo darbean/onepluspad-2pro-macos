@@ -6,7 +6,7 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoUsbHost/XhciHost.h: the 64-bit register order (wr64 high half first, rd64 low half first) and its reasoning;
     Reg64.h is the same rule written for Apple's accessor shape (a base pointer and an offset) and host-tested on its own.
   package/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp: the shape of a kext that exists only in the USB-host-stack build.
-  data/usb-xhci/abi-26C62-mac17j.json: the ABI data the generated declarations come from (its own provenance:
+  data/usb-xhci/abi-26C91-mac17j.json: the ABI data the generated declarations come from (its own provenance:
     data/usb-xhci/README.md).
 
 QcomDwc3 (unixnu-research/QcomDwc3, main e4efe95c903a737e0f5955e5b50a8fb4d2a7d718; BSD-2-Clause-Patent). QcomDwc3.cpp
@@ -26,7 +26,7 @@ base-class declarations from such a fixture, and checking the compiled object's 
 collection's symbol with a `bti c` + branch thunk (theirs over absolute addresses; ours are resolved by name by the
 collection builder).
 
-The macOS 27.3 (26C62) mac17j kernel collection: only the vtable slot numbers, PAC diversities, symbol names and the
+The macOS 27.3.1 (26C91) mac17j kernel collection: only the vtable slot numbers, PAC diversities, symbol names and the
 instance size of one class, through our data file. No Apple code was copied, no Apple binary or payload is in this
 repository, and the generated header (OriginalUsbXhciABI.h, opaque storage plus declarations) is a build output under
 out/native-kexts/PianoXhciHost, never committed. The offline analysis that established the layout, and the owner's approval

@@ -25,9 +25,9 @@ directory = "MacOSX26.1.sdk"
 settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
 
 [desktop_collection]
-build = "26C62"
+build = "26C91"
 member = "kernelcache.release.mac17j"
-sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+sha256 = "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
 
 # The released Ubuntu setup boot image (Android v2). Its Linux Image, DTB and firmware start the installer
 # environment, whose modules are built from `source` at `commit` with the configuration the Image carries; the

@@ -76,12 +76,12 @@ ls "$HOME/erhai-macos/inputs/apfs-guest-kit-6.14.0-29-generic/release"
 
 ## Apple 输入
 
-与 Linux 一样，首次构建会从 Apple CDN 下载约 13 GiB 的系统成员并校验，`inputs/apple/26C62/` 可放已解密文件以跳过下载。常用明文文件名（以 `pins/apple.lock.toml` 为准）：
+与 Linux 一样，首次构建会从 Apple CDN 下载约 13 GiB 的系统成员并校验，`inputs/apple/26C91/` 可放已解密文件以跳过下载。常用明文文件名（以 `pins/apple.lock.toml` 为准）：
 
 - `141-78526-089.dmg`、`141-78703-088.dmg`、`141-78788-086.dmg`
 - 三个信任缓存和 `kernelcache.release.mac17j`（缺失时会由 `tools/fetch-inputs.py` 自动补取）
 
-文件按原名放入 `$HOME/erhai-macos/inputs/apple/26C62/`；构建只接受 SHA-256 与锁文件一致的文件。预构建模式不需要 Apple 开发者账户。
+文件按原名放入 `$HOME/erhai-macos/inputs/apple/26C91/`；构建只接受 SHA-256 与锁文件一致的文件。预构建模式不需要 Apple 开发者账户。
 
 ## 取得预构建包并修正 v0.13.1 manifest（macOS 专有）
 
@@ -199,4 +199,4 @@ python tools/install update --serial SERIAL \
 | `neither liblzfse nor /usr/lib/libcompression.dylib is available` | 使用带 `libcompression` 的 macOS，或 `brew install lzfse` 后重试 |
 | `Python package cryptography not found` | 在已激活的 venv 中执行 `python -m pip install cryptography` |
 | 构建卡在 `sudo` / 对话框没有反应 | 在普通用户终端运行并输入管理员密码；无 TTY 时按上文设置 `SUDO_ASKPASS` |
-| Apple 下载很慢或中断 | 重试；已下载的 `.part` 可续传；也可把已解密的明文成员按原名放进 `inputs/apple/26C62/`，构建校验 SHA-256 后跳过 |
+| Apple 下载很慢或中断 | 重试；已下载的 `.part` 可续传；也可把已解密的明文成员按原名放进 `inputs/apple/26C91/`，构建校验 SHA-256 后跳过 |

@@ -175,4 +175,4 @@ The installer restarts the tablet at the end. On a Linux computer, a USB network
 ip -o link | grep -i 02:50:49:41:4e:03
 ```
 
-Then have the user run `sw_vers` in Terminal on the tablet to confirm `27.3` and `26C62`, and `passwd` to change the default password. Remind the user to keep the whole `--work` directory and the bundle. The rest is in [After installation](BUILD.en.md#after-installation).
+Then have the user run `sw_vers` in Terminal on the tablet to confirm `27.3.1` and `26C91`, and `passwd` to change the default password. Remind the user to keep the whole `--work` directory and the bundle. The rest is in [After installation](BUILD.en.md#after-installation).

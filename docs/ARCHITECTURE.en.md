@@ -11,7 +11,7 @@ Computer (any system, Google platform-tools)
                        │
                        ▼
 Installation environment (installer.img, running in the tablet's memory)
-│  Inputs: members of Apple's macOS 27.3 (26C62) restore image from Apple's servers; the Release's prebuilt archives
+│  Inputs: members of Apple's macOS 27.3.1 (26C91) restore image from Apple's servers; the Release's prebuilt archives
 └─▶ assembles the system disk in place on the macos partition, writes the ESP, then boot_a last; layouts with Linux only get the Linux partitions
                        │
                        ▼
@@ -88,7 +88,7 @@ The 12 GB and 16 GB models differ in memory size and reserved regions, and all o
 
 ## Kernel collection
 
-macOS loads its kernel and kernel extensions as one kernel collection. Here the kernel collection is based on Apple's 26C62 `kernelcache.release.mac17j`:
+macOS loads its kernel and kernel extensions as one kernel collection. Here the kernel collection is based on Apple's 26C91 `kernelcache.release.mac17j`:
 
 - closed-source Apple kernel extensions such as APFS, AMFI, sandbox, IOHIDFamily and IOUSBHostFamily are kept where they were; the list is `kernel/config/desktop-kc-keep.txt`. Their code is changed in one place only: `AppleUSBXHCI` sends transfer completion events to interrupters 1 and 2, SM8750 wires only interrupter 0 to the interrupt controller, so the build sets those interrupter numbers to 0 (`drivers/soc/usb/host/tooling/k27/xhci-abi.py route-ir0`);
 - Apple's kernel is replaced by the self-built XNU, and the rest of the base is dropped;
@@ -164,7 +164,7 @@ Both backends take the same checks, partition plan and write steps of `tools/ins
 The tablet has no room for a whole system disk image, so the disk is assembled directly on the `macos` partition. The partition holds the system disk's store (header, bitmap, pages; see [System disk](#system-disk)); the installer maps the page area after the header and bitmap as a loop device and runs the host's assembly steps on it:
 
 1. the header is written as zeros first, so a store stopped midway is never opened by the driver;
-2. the **workspace** [0, W) (W = 40 GiB; 26C62 with the default account ends at about 22.2 GiB) is zeroed: first by punching a hole with `fallocate` (which the kernel guarantees reads back as zeros), and by writing zeros with `BLKZEROOUT` where the device does not support that; the main container grows only within W;
+2. the **workspace** [0, W) (W = 40 GiB; 26C91 with the default account ends at about 22.2 GiB) is zeroed: first by punching a hole with `fallocate` (which the kernel guarantees reads back as zeros), and by writing zeros with `BLKZEROOUT` where the device does not support that; the main container grows only within W;
 3. the **scratch area** for the downloads is a temporary ext4 at the end of the partition, [W, end) (at least 24 GiB). Apple's OS image is decrypted as it is downloaded straight to the main container's place on the system disk, with no intermediate file;
 4. after the assembly the scratch area goes, the container grows to the whole partition and the end of the partition table is written, and the pages this step wrote are recorded;
 5. `apfsck` checks both containers;

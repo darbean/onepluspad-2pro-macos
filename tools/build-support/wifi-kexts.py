@@ -27,7 +27,7 @@ driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', ERHAI / 'WifiFi
 driver['compile_driver']('Sm8750WifiEthernet', [WIFI / 'Sm8750WifiEthernet.cpp'], includes,
                          descriptor=ERHAI / 'Sm8750WifiEthernet.json')
 
-# Verify pinned 26C62 IO80211Family/IOSkywalkFamily/corecapture ABI against the donor KC,
+# Verify pinned 26C91 IO80211Family/IOSkywalkFamily/corecapture ABI against the donor KC,
 # generate Sm8750AirLink base-class headers, compile, remap OSMetaClassBase::Dispatch, and verify objects.
 subprocess.run([sys.executable, AWDL_ABI, 'check-kc', BASE_KC], check=True)
 subprocess.run([sys.executable, AWDL_ABI, 'header', '--out', AIRLINK_GEN], check=True)
