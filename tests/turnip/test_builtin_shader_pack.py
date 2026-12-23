@@ -358,7 +358,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(image)
 
-        def compile_product(output, _inputs, script, image, *, builtin_pack=None):
+        def compile_product(output, _inputs, script, image, *, builtin_pack=None, air_cache=None):
             if script == 'turnip.py':
                 directory = output / 'turnip'
                 directory.mkdir(parents=True, exist_ok=True)

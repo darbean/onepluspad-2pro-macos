@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 
-def prepare(template, plugin, output, signer, turnip=None, air_cache_pack=None):
+def prepare(template, plugin, output, signer, turnip=None, air_cache_pack=None, air_cache_sha256=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         work = Path(scratch)
@@ -40,6 +40,8 @@ def prepare(template, plugin, output, signer, turnip=None, air_cache_pack=None):
             dest = resources / 'air-cache.nmpack'
             shutil.copyfile(pack, dest)
             metadata['air_cache_sha256'] = hashlib.sha256(dest.read_bytes()).hexdigest()
+            if air_cache_sha256 is not None and metadata['air_cache_sha256'] != air_cache_sha256:
+                raise ValueError('AIR pack digest mismatch before signing')
         (resources / 'gpu-build.json').write_text(json.dumps(metadata) + '\n')
         # Sign nested code first so its final CDHash and requirement enter CodeResources.
         signed = work / output.name
@@ -70,8 +72,9 @@ if __name__ == '__main__':
     for arg in ('template', 'plugin', 'output'):
         p.add_argument(arg, type=Path)
     p.add_argument('--turnip', type=Path, help='legacy Turnip dylib to place beside the plugin')
+    p.add_argument('--air-cache-sha256')
     p.add_argument('--air-cache-pack', type=Path, help='read-only AIR seed cache pack to seal in Resources')
     p.add_argument('--signer', default='rcodesign')
     args = p.parse_args()
     prepare(args.template, args.plugin, args.output, args.signer, turnip=args.turnip,
-            air_cache_pack=args.air_cache_pack)
+            air_cache_pack=args.air_cache_pack, air_cache_sha256=args.air_cache_sha256)

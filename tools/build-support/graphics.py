@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Link and sign the native Metal bundle and compile its firmware loader and probe."""
+import argparse
 import os
 from pathlib import Path
 import plistlib
@@ -28,6 +29,9 @@ def link(target, objects, flags):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--air-cache-sha256')
+    args = parser.parse_args()
     GFX.mkdir(exist_ok=True)
     template = GFX / 'template/NativeAdrenoMetal.bundle/Contents'
     (template / 'MacOS').mkdir(parents=True, exist_ok=True)
@@ -40,7 +44,9 @@ def main():
     if not plugin.is_file():
         raise FileNotFoundError(plugin)
     cache_pack = BASE / 'air-cache/air-cache.nmpack'
-    extra = ['--air-cache-pack', cache_pack] if cache_pack.is_file() else []
+    extra = []
+    if args.air_cache_sha256:
+        extra = ['--air-cache-pack', cache_pack, '--air-cache-sha256', args.air_cache_sha256]
     run(sys.executable, USERLAND / 'metal/prepare-bundle.py', template.parent, plugin,
         GFX / 'NativeAdrenoMetal.bundle', '--signer', SIGNER, *extra)
 

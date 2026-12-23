@@ -60,7 +60,7 @@ def file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def source_key(output: Path, dmg: Path | None, root: Path | None) -> str:
+def source_key(output: Path, dmg: Path | None, libraries: dict | None) -> str:
     state = hashlib.sha256()
     for path in sorted(AIR_DIR.rglob('*')):
         if path.is_file():
@@ -71,9 +71,11 @@ def source_key(output: Path, dmg: Path | None, root: Path | None) -> str:
         path = REPO / rel
         state.update(rel.encode() + b'\0' + path.read_bytes() + b'\0')
     if dmg is not None:
-        state.update(dmg.name.encode() + b'\0' + str(dmg.stat().st_size).encode())
-    if root is not None:
-        state.update(str(root.resolve()).encode())
+        state.update(b'dmg\0' + file_digest(dmg).encode())
+    else:
+        state.update(b'metallibs\0')
+        for digest, (_, rel) in sorted(libraries.items()):
+            state.update(digest.encode() + rel.encode() + b'\0')
     worker = output / 'native-metal/NativeAdrenoMetal'
     if worker.is_file():
         state.update(file_digest(worker).encode())
@@ -162,6 +164,7 @@ def build_worker(mesa_src: Path, mesa_build: Path, out_bin: Path) -> None:
 def metallibs(root: Path):
     found = {}
     for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
         if dirpath == str(root / 'System'):
             dirnames[:] = [d for d in dirnames if d != 'iOSSupport']
         for name in sorted(filenames):
@@ -177,7 +180,7 @@ def metallibs(root: Path):
                 continue
             digest = file_digest(path)
             found.setdefault(digest, (path, rel))
-    return list(found.values())
+    return found
 
 
 def compile_one(worker: Path, cache_dir: Path, item):
@@ -200,6 +203,13 @@ def compile_one(worker: Path, cache_dir: Path, item):
     return result
 
 
+def reusable(pack: Path, stamp: Path, key: str) -> bool:
+    if not stamp.is_file() or not pack.is_file() or not pack.stat().st_size:
+        return False
+    fields = stamp.read_bytes().splitlines()
+    return len(fields) == 2 and fields[0] == key.encode() and fields[1] == file_digest(pack).encode()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -214,11 +224,13 @@ def main() -> int:
     pack = directory / CACHE_NAME
     stamp = directory / 'inputs.sha256'
     dmg = None if args.metallib_root else system_dmg(args.inputs, output)
-    key = source_key(output, dmg, args.metallib_root)
-    if stamp.is_file() and stamp.read_text().strip() == key and pack.is_file() and pack.stat().st_size > 0:
+    libraries = metallibs(args.metallib_root) if args.metallib_root else None
+    key = source_key(output, dmg, libraries)
+    if reusable(pack, stamp, key):
         print(f'AIR cache: reusing {pack} ({pack.stat().st_size / 1048576:.2f} MiB)')
         return 0
 
+    stamp.unlink(missing_ok=True)
     mesa_src = output / 'native-metal/mesa'
     mesa_build = output / 'native-metal/mesa-build'
     worker = directory / 'nm_air_precompile'
@@ -233,7 +245,7 @@ def main() -> int:
         subprocess.run(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-mountpoint', str(root), str(dmg)],
                        check=True, stdout=subprocess.DEVNULL)
     try:
-        items = metallibs(root)
+        items = list((libraries if libraries is not None else metallibs(root)).values())
         print(f'AIR cache: compiling {len(items)} unique metallibs from {root}', flush=True)
         started = time.time()
         with tempfile.TemporaryDirectory(dir=directory, prefix='tree-') as tree:
@@ -255,13 +267,10 @@ def main() -> int:
                 'timeouts': [r['path'] for r in results if r.get('timeout')],
                 'errors': [r for r in results if 'stderr' in r or 'exception' in r],
             }
-            tmp_pack = pack.with_name(pack.name + f'.tmp.{os.getpid()}')
-            try:
-                count, size, sha = runpy.run_path(str(AIR_DIR / 'tools/pack_air_cache.py'))['pack_dir'](
-                    cache_dir, tmp_pack)
-                os.replace(tmp_pack, pack)
-            finally:
-                tmp_pack.unlink(missing_ok=True)
+            tmp_pack = cache_dir / CACHE_NAME
+            count, size, sha = runpy.run_path(str(AIR_DIR / 'tools/pack_air_cache.py'))['pack_dir'](
+                cache_dir, tmp_pack)
+            os.replace(tmp_pack, pack)
             report.update({'pack_entries': count, 'pack_bytes': size, 'pack_sha256': sha,
                            'metallibs': len(items)})
             (directory / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -271,7 +280,7 @@ def main() -> int:
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             mount_ctx.cleanup()
 
-    stamp.write_text(key + '\n')
+    stamp.write_text(f'{key}\n{sha}\n')
     print(f'AIR cache: {count} shaders, {len(items)} metallibs, PASS={report["pass"]}, '
           f'skipped={len(report["timeouts"]) + len(report["errors"])}, '
           f'pack={size / 1048576:.2f} MiB sha256={sha}')

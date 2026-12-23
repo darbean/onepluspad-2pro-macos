@@ -1441,7 +1441,7 @@ def graphics_image(tag, *, required=False):
     return image
 
 
-def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
+def graphics_compile(output, inputs, script, image, *, builtin_pack=None, air_cache=None):
     (output / 'turnip').mkdir(parents=True, exist_ok=True)
     sdk = ensure_mac_sdk(output, inputs)
     shared_tmp = output / 'graphics-tmp'
@@ -1462,6 +1462,8 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
         partial.write_bytes(builtin_pack)
         partial.replace(staged)
         command.append('--builtin-pack=/build/turnip/' + name)
+    if air_cache:
+        command.append('--air-cache-sha256=' + air_cache)
     run(*docker, image, *command)
 
 
@@ -1611,8 +1613,9 @@ def graphics(output, inputs):
                 run(sys.executable, REPO / 'tools/build-support/air-cache.py', '--output', output,
                     '--inputs', inputs, '--jobs', build_jobs())
                 pack = output / 'air-cache/air-cache.nmpack'
-                if pack.is_file():
-                    air_cache = digest(pack)
+                _, air_cache = (pack.parent / 'inputs.sha256').read_text().splitlines()
+                if digest(pack) != air_cache:
+                    raise ValueError('AIR pack changed after generation')
             except subprocess.CalledProcessError as error:
                 print(f'WARNING: AIR seed cache generation failed; building without it: {error}',
                       file=sys.stderr, flush=True)
@@ -1622,7 +1625,7 @@ def graphics(output, inputs):
     def build(image):
         native_metal(output, inputs, image=image)
         shutil.rmtree(output / 'graphics', ignore_errors=True)
-        graphics_compile(output, inputs, 'graphics.py', image)
+        graphics_compile(output, inputs, 'graphics.py', image, air_cache=air_cache)
 
     graphics_product(output, inputs, 'graphics', items, builtin_pack, None, build, air_cache=air_cache)
 
