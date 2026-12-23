@@ -583,6 +583,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     const uint32_t margin=(policy_>sustainLevel_ || (fast && high))?1000u:config_.downMarginPermille;
     const uint64_t lower=policy_>floor_?khz(uint8_t(policy_-1)):0;
     uint8_t policy=policy_;
+    uint64_t *reason=&downshift_.demand;
     bool raised=false;
     if(busyPermille>=config_.upBusyPermille) {
         const uint8_t jump=min8(uint8_t(level_+config_.upJump),table_.count);
@@ -600,19 +601,17 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
         if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
             --policy;down_=0;raisedLast_=false;
-        }
+            reason=&downshift_.steps;
+        } else reason=&downshift_.waiting;
     } else {
+        if(demand<=lower)reason=&downshift_.margin;
         down_=0;
     }
     if(raised) {raisedLast_=true;down_=0;}
     // Policy decisions before idle/ceiling handling. A higher applied vote is an independent observation.
     if(level_>policy_ && current>kDownshiftBoundaryKhz)
         __atomic_fetch_add(&downshift_.boosted,1u,__ATOMIC_RELAXED);
-    if(high && policy_>floor_) {
-        auto &reason=policy<policy_?downshift_.steps:down_?downshift_.waiting:
-                     demand>lower?downshift_.demand:downshift_.margin;
-        __atomic_fetch_add(&reason,1u,__ATOMIC_RELAXED);
-    }
+    if(high && policy_>floor_)__atomic_fetch_add(reason,1u,__ATOMIC_RELAXED);
     /* Sustain: a burst stops at sustainLevel_; beyond it, or beyond the level reached so far, one level per sustainWindows windows
      * saturated in a row. What is already reached stays for the down rule to take back. */
     if(busyPermille>=config_.upBusyPermille && level_>=sustainLevel_)++saturated_;
