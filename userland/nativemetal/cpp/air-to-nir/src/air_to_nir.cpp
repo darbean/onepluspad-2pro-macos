@@ -14284,10 +14284,11 @@ private:
                 return sub;
             };
 
-            static const bool s_disable_struct_tail = []() {
+            static const bool s_env_no_struct_tail = []() {
                 const char *e = std::getenv("NM_AIR_DISABLE_STRUCT_TAIL");
                 return e && e[0] != '\0' && e[0] != '0';
             }();
+            const bool s_disable_struct_tail = s_env_no_struct_tail || opts_.no_struct_tail;
 
             auto is_dup_leaf = [&](uint32_t x, uint32_t stop) -> bool {
                 if (x >= nsn || snodes[x].is_loop) return false;
