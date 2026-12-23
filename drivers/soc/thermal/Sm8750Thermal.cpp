@@ -24,6 +24,7 @@
 #include "PmicAdc.h"
 #include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] (board-header.py)
 #include "Governor.h"
+#include "../gpu/ErhaiPowerProfile.h"
 #include "ThermalEnvelope.h"
 using namespace sm8750thermal;
 
@@ -51,6 +52,13 @@ int powerProfile = 4;   // Personal A830 trial. Profile 0 restores stock Prime d
 int coolingHysteresis = 0;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
+int jointProfile SYSCTL_HANDLER_ARGS;
+int railStatus SYSCTL_HANDLER_ARGS;
+SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_power, CTLFLAG_RW, 0, "Erhai joint power presets");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, profile, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
+                  0, 0, jointProfile, "I", "0 baseline, 1 daily, 2 adaptive, 3 feedback, -1 custom or unavailable");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, startup_rails, CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,
+                  0, 0, railStatus, "I", "S10 CX/MX host request: -1 failed, 0 skipped, 1 accepted");
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_erhai_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
@@ -66,7 +74,8 @@ struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cp
     &sysctl__kern_erhai_cpu_fixed0_khz, &sysctl__kern_erhai_cpu_fixed1_khz,
     &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
     &sysctl__kern_erhai_cpu_power_profile, &sysctl__kern_erhai_cpu_cooling_hysteresis,
-    &sysctl__kern_erhai_cpu_all_clusters};
+    &sysctl__kern_erhai_cpu_all_clusters,
+    &sysctl__kern_erhai_power, &sysctl__kern_erhai_power_profile, &sysctl__kern_erhai_power_startup_rails};
 uint64_t nowUs(void *) {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -128,6 +137,34 @@ void halt(thread_call_param_t, thread_call_param_t) {
     reboot_kernel(RB_HALT, reason);
 }
 #include "SchedulerCallbacks.inc"
+int railStatus SYSCTL_HANDLER_ARGS {
+    int value = erhai_gpu_startup_rails();
+    return sysctl_handle_int(oidp, &value, 0, req);
+}
+
+int jointProfile SYSCTL_HANDLER_ARGS {
+    int value;
+    {
+        ErhaiPowerWrite guard;
+        if (!guard.acquired) return EBUSY;
+        const int mode = __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)
+            ? __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) : 0;
+        value = erhaiPowerProfile(mode, __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) & 7, erhai_gpu_profile(-1));
+    }
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 3) return EINVAL;
+    ErhaiPowerWrite guard;
+    if (!guard.acquired) return EBUSY;
+    if (__atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
+        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) return EOPNOTSUPP;
+    if (erhai_gpu_profile(value) < 0) return ENXIO;
+    const int prime = value ? 4 : 0;
+    if ((__atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) & 7) != prime)
+        governor::PrimePolicy::select(powerProfile, prime);
+    return 0;
+}
+
 int config SYSCTL_HANDLER_ARGS {
     int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
     if (arg1 == &powerProfile) value &= 7;
@@ -137,6 +174,8 @@ int config SYSCTL_HANDLER_ARGS {
     if ((arg1 == &powerProfile && value > 4) || (arg1 == &coolingHysteresis && value > 1)) return EINVAL;
     if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
         return EOPNOTSUPP;
+    ErhaiPowerWrite guard;
+    if (!guard.acquired) return EBUSY;
     if (arg1 == &powerProfile) governor::PrimePolicy::select(powerProfile, value);
     else __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
     return 0;

@@ -19,6 +19,7 @@
 #pragma clang diagnostic ignored "-Wunused-private-field"
 #include "XnuMemoryFixture.h"
 #include "Adreno830Start.h"
+#include "../../../ErhaiPowerProfile.h"
 #include "Adreno830Status.h"
 #include "A830Regs.h"
 #include "A830Votes.h"
@@ -2165,7 +2166,7 @@ int main()
             CHECK(run(&b)==kIOReturnSuccess && powerStarted);
             CHECK(powerConfig.slumber==m.want && powerConfig.touchPrewake &&
                   (m.want==A830SlumberOff || powerConfig.idleMs==1000));
-            CHECK(lastDcvs.wakeBoostMs==50u &&
+            CHECK(lastDcvs.compareWake && lastDcvs.wakeBoostMs==50u &&
                   lastDcvs.touchBoostKhz==734000u && lastDcvs.idleWindowMs==(m.mode?250u:0u) &&
                   (lastDcvsOps.idleTick!=nullptr)==m.tick);
             ++idleCases;
@@ -2176,6 +2177,7 @@ int main()
         idleEvents.clear();
         b=board13t();
         CHECK(run(&b)==kIOReturnSuccess && ddrVotes==std::vector<uint32_t>({18597656,6671875}) && lastDcvs.hostFloorKbps==6671875);
+        CHECK(erhai_gpu_startup_rails()==1);
         CHECK(position("Sm8750RpmhHostDdr")<position("Sm8750RpmhHostRailsIdle") &&
               position("Sm8750RpmhHostRailsIdle")<position("A830Dcvs::init"));
         CHECK(called("rails-idle")==1 && trace[size_t(position("A830Dcvs::init"))-1]=="Sm8750RpmhHostRailsIdle");
@@ -2201,9 +2203,15 @@ int main()
         CHECK(tick(nullptr,s+1000*ms,true,s)==0 && ddrVotes==std::vector<uint32_t>({6671875}) && called("rails-idle")==1);
         CHECK(tick(nullptr,s+2001*ms,true,s+2000*ms)==0 && ddrVotes==std::vector<uint32_t>({6671875,18597656}) && called("rails-top")==top);
         ++idleCases;
+        // An S10 rail error must stay visible even if the separate DDR request worked.
+        faults["Sm8750RpmhHostRailsIdle"]={kIOReturnTimeout,0,0,1};
+        b=board13t();
+        CHECK(run(&b)==kIOReturnSuccess && erhai_gpu_startup_rails()==-1);
+        faults.erase("Sm8750RpmhHostRailsIdle");
         /* Explicit pagani-gpu-ddr-floor and pagani-gpu-rails given: no S10 drop; the idle votes take DDR and rails down and back. */
         b=board13t();b.knobs.ddr_floor=11;b.flags|=(1u<<Adreno830KnobDdrFloor)|(1u<<Adreno830KnobRails);
         CHECK(run(&b)==kIOReturnSuccess && ddrVotes==std::vector<uint32_t>({18597656}));
+        CHECK(erhai_gpu_startup_rails()==0);
         tick=lastDcvsOps.idleTick;
         ddrVotes.clear();idleEvents.clear();
         top=called("rails-top");

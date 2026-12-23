@@ -44,3 +44,30 @@ Setting cooling_hysteresis to 1 separately delays relaxation of an existing
 Prime cooling vote by one second per level. The board already has temperature
 hysteresis. No trip changes. Test release with synthetic cooling votes in
 thermal-envelope-governor. Do not force thermal trips on the device.
+
+## Joint presets on the personal build
+
+Read `sysctl kern.erhai_power`. Switch with `sudo sysctl kern.erhai_power.profile=3`.
+CPU mode 2 and a running GPU governor are required. Save the individual values
+before switching. Restore a custom profile with the individual controls.
+
+| profile | Prime | GPU fast down | GPU deadline | Non-input wake |
+|---|---|---|---|---|
+| 0 | 0 | 0 | 0 | 660 MHz for 80 ms |
+| 1 (boot) | 4 | 1 | 1 | 660 MHz for 80 ms |
+| 2 | 4 | 1 | 2 | 660 MHz for 80 ms |
+| 3 | 4 | 1 | 3 | twice pre-idle policy for 50 ms |
+
+Readback derives from the controls. A custom combination or unavailable
+governor reads -1. The GPU deadline selector also selects the wake behavior.
+Hardware limits still apply. These are requested settings, not measured clocks.
+The common CPU estimator and symmetric SCMI rate limits come from #554.
+All presets share the S10 host rail policy from #555. Even profile 0 uses
+these changes. Compare against the previous image to isolate their effect.
+
+`kern.erhai_power.startup_rails` reports the S10 CX/MX host request. A value
+of 1 means the helper returned success (including an already-low vote),
+0 means skipped, and -1 means failure. It does not measure rail voltage.
+Explicit boot overrides stay in effect. Switching presets never rewrites rails.
+After flashing, run `sudo sh drivers/soc/thermal/tests/joint-profile.sh` on the
+device. Check host votes, suspend/resume, DPU underruns and GPU recovery separately.

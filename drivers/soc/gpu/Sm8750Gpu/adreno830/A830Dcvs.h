@@ -82,6 +82,7 @@ struct A830DcvsConfig {
     uint32_t burstGapMs=80;
     /* Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c:124, 270-292, 335-337: 2x pre-idle freq for polling_ms = 50 ms (0 disables). */
     uint32_t wakeBoostMs=50;
+    bool compareWake=false;   // Erhai: keep the old fixed wake outside feedback mode
     uint32_t touchBoostKhz=525000,touchHoldMs=300;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
@@ -193,6 +194,7 @@ public:
     uint8_t knobCeiling() const {return knobCeiling_;}   /* the ACD-off ceiling */
     uint8_t policyLevel() const {return policy_;}        /* gpu/throttle1: the governor's own level before boosts and ceilings */
     void setFastDown(bool on) {__atomic_store_n(&fastDown_,on,__ATOMIC_RELEASE);}
+    bool governorEnabled() const {return config_.governor;}
     bool fastDown() const {return __atomic_load_n(&fastDown_,__ATOMIC_ACQUIRE);}
     void readDownshift(A830DownshiftStats &out) const;
     const A830DcvsStats &stats() const {return stats_;}

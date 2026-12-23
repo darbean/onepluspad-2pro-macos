@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Dcvs.h"
+#include "../../ErhaiPowerProfile.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
@@ -128,12 +129,15 @@ IOReturn A830Dcvs::start()
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
     if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
-    __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
+    // Publish only when there is a service thread to apply the preset.
+    // Host tests without a thread drive serviceTick directly.
+    if(env_.startThread) {
+        const IOReturn result=env_.startThread(env_.context,threadBody,this);
+        if(result!=kIOReturnSuccess)return result;
+    }
     started_=true;
-    if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
-    const IOReturn result=env_.startThread(env_.context,threadBody,this);
-    if(result!=kIOReturnSuccess)started_=false;
-    return result;
+    __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
+    return kIOReturnSuccess;
 }
 
 void A830Dcvs::run()
@@ -204,6 +208,9 @@ uint8_t A830Dcvs::wakeTargetLevel() const
 {
     /* Linux drivers/gpu/drm/msm/msm_gpu_devfreq.c:270-292, 335-337: msm_devfreq_boost(gpu, 2). */
     if(!config_.wakeBoostMs)return floor_;
+    // 902ffdd Adreno830Start.cpp: preserve 660 MHz / 80 ms for the comparison profiles.
+    if(config_.compareWake && !feedbackMode())
+        return min8(max8(levelAtLeast(660000),floor_),ceiling());
     const uint8_t base=max8(preIdleLevel_,floor_);
     const uint64_t doubled=uint64_t(khz(base))*2u;
     const uint32_t targetKhz=doubled>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubled);
@@ -337,8 +344,14 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     const uint32_t control=__atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE);
     const bool recovering=recovery_ && recovery_->pending();
     if(control!=deadlineControlSeen_ || (recovering && feedbackMode())) {
+        const bool wakeChanged=feedbackMode()!=((control&DeadlineModeMask)==3);
         if(feedbackMode() || (control&DeadlineModeMask)==3)haveSample_=false;
         deadlineControlSeen_=control;
+        if(config_.compareWake && wakeChanged) {
+            wakeUntil_=0;
+            wakeBoostLevel_=0;
+            updateWakeTargets();
+        }
         allowLead_=true;
         for(auto &entry:deadlines_)entry={};
         deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
@@ -825,7 +838,7 @@ void A830Dcvs::steer(uint64_t now)
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
             if(config_.wakeBoostMs) {
                 wakeBoostLevel_=wakeTargetLevel();
-                wakeUntil_=now+ms(config_.wakeBoostMs);
+                wakeUntil_=now+ms(config_.compareWake && !feedbackMode()?80u:config_.wakeBoostMs);
                 ++stats_.wakeBoosts;
             }
             preIdleLevel_=floor_;
@@ -1030,6 +1043,31 @@ extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t mode)
 extern "C" uint32_t adreno830_dcvs_deadline_boost_mode(void)
 {
     return __atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE)&DeadlineModeMask;
+}
+
+static bool profileWriter;
+
+extern "C" bool erhai_power_try_write()
+{
+    return !__atomic_exchange_n(&profileWriter,true,__ATOMIC_ACQUIRE);
+}
+
+extern "C" void erhai_power_end_write()
+{
+    __atomic_store_n(&profileWriter,false,__ATOMIC_RELEASE);
+}
+
+// Negative request reads the actual pair. No stores until readiness is known.
+extern "C" int erhai_gpu_profile(int requested)
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs || !dcvs->governorEnabled() || requested>3)return -1;
+    if(requested>=0) {
+        dcvs->setFastDown(requested!=0);
+        adreno830_dcvs_set_deadline_boost(uint32_t(requested));
+    }
+    const int mode=int(adreno830_dcvs_deadline_boost_mode());
+    return dcvs->fastDown()==(mode!=0)?mode:-1;
 }
 
 extern "C" A830Dcvs *adreno830_dcvs_controller(void)

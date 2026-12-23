@@ -55,6 +55,7 @@ extern "C" { bool erhai_gpu_diagnostics = false; }
 #include "Sm8750GpuRows.h"
 #include "A830Idle.h"
 #include "A830Dcvs.h"
+#include "../../ErhaiPowerProfile.h"
 #include "Adreno830Status.h"
 #include "Adreno830Device.h"
 #include "A830Recovery.h"
@@ -1128,6 +1129,8 @@ int sysctlGpuFastDown(struct sysctl_oid *oid,void *,int,struct sysctl_req *req)
   const int error=sysctl_handle_int(oid,&value,0,req);
   if(error || !req->newptr)return error;
   if(value!=0 && value!=1)return EINVAL;
+  ErhaiPowerWrite write;
+  if(!write.acquired)return EBUSY;
   dcvs->setFastDown(value!=0);
   return 0;
 }
@@ -1905,6 +1908,8 @@ int sysctlGpuDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_r
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value < 0 || value > 3) return EINVAL;
+  ErhaiPowerWrite write;
+  if(!write.acquired)return EBUSY;
   adreno830_dcvs_set_deadline_boost(uint32_t(value));
   return 0;
 }

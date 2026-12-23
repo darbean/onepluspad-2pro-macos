@@ -2666,6 +2666,7 @@ IOReturn dcvsHostDdr(void *,uint32_t kbps)
 /* ===== UniXNU-piano: the idle votes (A830Idle.h, sm8750-gpu-idle=2) ============================================================ */
 A830IdleVotes gIdleVotes;
 uint32_t gIdleDdrFloorKbps;   /* the host DDR vote while the GPU is not idle: S5's floor, or in mode 2 the display's (stageDcvs) */
+int gStartupRails;  // S10 request only: 0 skipped, 1 accepted, -1 failed.
 bool gIdleRailsAtFloor;       /* mode 2: S10 dropped host CX/MX to gIdle.railVlvl (or railVlvl == 0 keeps S1's rails) */
 struct IdleReport {
     uint64_t periodStart=0,downSince=0,downNs=0;
@@ -2833,10 +2834,12 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
 #ifdef ADRENO830_MACOS
     /* Touch/keyboard input boost (ErhaiGpuInputs.h SM8750 bin-2 OPP 9 = 734 MHz); non-input wake boost uses Linux
      * msm_gpu_devfreq.c's 2x pre-idle frequency for polling_ms = 50 ms (A830DcvsConfig::wakeBoostMs). */
+    config.compareWake=true;
     config.touchBoostKhz=734000;
     if(gIdle.mode>=1)config.idleWindowMs=gIdle.windowMs;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
     gIdleDdrFloorKbps=config.hostFloorKbps;
+    __atomic_store_n(&gStartupRails,0,__ATOMIC_RELEASE);
     gIdleRailsAtFloor=false;
     /* Mode 2: drop S1/S2 boot DDR and CX/MX votes now that the GMU votes the GPU's own via the GPU RSC (sm8750.dtsi:2556-2559
      * gpucc LOW_SVS, sm8750.dtsi:4140-4143 mdss NOM_L1 on MMCX -> parent CX at rpmhpd.c:669), unless pagani-gpu-ddr-floor or
@@ -2857,6 +2860,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
                 gIdleRailsAtFloor=true;
             } else {
                 railRc=Sm8750RpmhHostRailsIdle(&d->host,gIdle.railVlvl);
+                __atomic_store_n(&gStartupRails,railRc==Sm8750RpmhOk?1:-1,__ATOMIC_RELEASE);
                 if(railRc==Sm8750RpmhOk)gIdleRailsAtFloor=true;
                 dropped=true;
             }
@@ -3117,6 +3121,11 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
     r->powerPhase=g830.power_state.phase();
     reportVotes(r,false);reportVotes(r,true);
     return r->result;
+}
+
+extern "C" int erhai_gpu_startup_rails()
+{
+    return __atomic_load_n(&gStartupRails,__ATOMIC_ACQUIRE);
 }
 
 extern "C" void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown)

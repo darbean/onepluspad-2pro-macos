@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
 #include "A830PowerFakes.h"
+#include "../ErhaiPowerProfile.h"
 #include "erhai/ErhaiGpuInputs.h"
 #include "A830Idle.h"
 #include "A830Suspend.h"
@@ -14,7 +15,7 @@ static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, 
 static uint32_t temperature = 450;
 static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 
-static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
+static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c, bool failFirst=false)
 {
     resetAll();
     gQueuePower=&power;
@@ -24,6 +25,13 @@ static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dc
     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
     static const Sm8750TsensIo sensors={nullptr,tsens};
     temperature=450;
+    if(failFirst) {
+        A830PowerEnv failed=gPowerEnv;
+        failed.startThread=[](void *,void (*)(void *),void *) -> IOReturn {return kIOReturnNotReady;};
+        CHECK(dcvs.init(c,table,gIo,failed,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+        CHECK(dcvs.start()==kIOReturnNotReady);
+        CHECK(erhai_gpu_profile(3)==-1 && adreno830_dcvs_deadline_boost_mode()==1);
+    }
     CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
     CHECK(dcvs.start()==kIOReturnSuccess);
 }
@@ -730,7 +738,7 @@ static void testDesktopIdleAndPreIdleWakeBoost()
     //      (so 4 empty cooldown windows run before 64 ms idle) preserve preIdleLevel_ and resume directly at 734 MHz
     //      (2x 342 MHz, awake idle) and 1100 MHz (2x 660 MHz clamped to ceiling, across 4500 ms P1 slumber on both
     //      A830WakeSubmit HFI M9 and steer()) for 50 ms, then reset preIdleLevel_ to 160 MHz after a single light repaint.
-    {
+    for(bool joint : {false,true}) {
         resetAll();
         CHECK(A830IdleConfig{}.idleMs==1000);
         A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
@@ -742,12 +750,14 @@ static void testDesktopIdleAndPreIdleWakeBoost()
         power.start(1,2);
         A830DcvsConfig c;
         c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+        c.compareWake=joint;
         c.touchBoostKhz=734000;c.touchHoldMs=300;c.idleWindowMs=250;
         static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
         static const Sm8750TsensIo sensors={nullptr,tsens};
         temperature=450;
         CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
         CHECK(dcvs.start()==kIOReturnSuccess);
+        if(joint)CHECK(erhai_gpu_profile(3)==3);
 
         auto advanceIdle=[&](uint64_t spanNs) {
             const uint64_t target=gEnv.now+spanNs;
@@ -855,6 +865,7 @@ static void testDesktopIdleAndPreIdleWakeBoost()
         gOps.lastSubmitted=++seq;dcvs.noteSubmit();dcvs.serviceTick(gEnv.now);
         CHECK(dcvs.khz(dcvs.level())==342000);
         gOps.retired=seq;power.release();
+        if(joint)CHECK(erhai_gpu_profile(1)==1);
     }
 
     // 2. wakeBoostMs == 0 disables wake boost and schedules the stretched 250 ms idleWindowMs without spurious wakeups.
@@ -889,8 +900,52 @@ static void testDesktopIdleAndPreIdleWakeBoost()
     }
 }
 
+static void testJointPowerProfile()
+{
+    CHECK(erhai_gpu_profile(3)==-1);  // no DCVS controller before first boot
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.compareWake=true;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    initBin2(power,recovery,dcvs,c,true);
+    {
+        ErhaiPowerWrite owner;
+        CHECK(owner.acquired);
+        ErhaiPowerWrite concurrent;
+        CHECK(!concurrent.acquired);
+    }
+    ErhaiPowerWrite owner;
+    CHECK(owner.acquired);
+    CHECK(erhai_gpu_profile(4)==-1 && !dcvs.fastDown());
+    CHECK(erhaiPowerProfile(2,4,erhai_gpu_profile(-1))==-1);
+    for(int preset : {0,1,2,3,1}) {
+        CHECK(erhai_gpu_profile(preset)==preset);
+        CHECK(erhaiPowerProfile(2,preset?4:0,erhai_gpu_profile(-1))==preset);
+        CHECK(erhaiPowerProfile(1,4,preset)==-1);
+        CHECK(erhaiPowerProfile(2,preset?0:4,preset)==-1);
+        CHECK(dcvs.fastDown()==(preset!=0));
+        dcvs.serviceTick(gEnv.now);
+        for(unsigned i=0;i<10;++i) {gEnv.now+=16000000;dcvs.serviceTick(gEnv.now);}
+        CHECK(dcvs.isIdle());
+        gOps.lastSubmitted++;
+        dcvs.noteSubmit();
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==(preset==3?342000u:660000u));
+        gOps.retired=gOps.lastSubmitted;
+        gEnv.now+=(preset==3?49ull:79ull)*1000000;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.khz(dcvs.level())==(preset==3?342000u:660000u));
+        gEnv.now+=1000000;
+        dcvs.serviceTick(gEnv.now);
+        CHECK(dcvs.level()==1);
+    }
+    dcvs.setFastDown(false);
+    CHECK(erhai_gpu_profile(-1)==-1);
+    CHECK(erhai_gpu_profile(1)==1);
+}
+
 int main()
 {
+    testJointPowerProfile();
     testDesktopIdleAndPreIdleWakeBoost();
     testOppMaxPublication();
     testFullTableAndAcd();
