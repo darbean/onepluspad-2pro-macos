@@ -3570,7 +3570,19 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
     assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == (kBaseFlags | NM_AIR_FLAG_FS_DESC_SET_1));
     unsetenv("NATIVE_METAL_TIER2_ARGBUF");
 
-    // 3. Unknown/zero chip_id falls back to Adreno 740 default (SINGLE_SAMPLE=YES, TIER2_ARGBUF=YES).
+    // A830 preserves native samples unless explicitly forced to single sampling.
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_830);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 2u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_2));
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_4));
+    id<MTLTexture> a830Ms = [dev newTextureWithDescriptor:msDesc];
+    assert(a830Ms != nil && nm_v2_host_test_texture_hw_sample_count(a830Ms) == 4u);
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
+    id<MTLTexture> a830Ss = [dev newTextureWithDescriptor:msDesc];
+    assert(a830Ss != nil && nm_v2_host_test_texture_hw_sample_count(a830Ss) == 1u);
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+
+    // 4. Unknown/zero chip_id falls back to Adreno 740 default (SINGLE_SAMPLE=YES, TIER2_ARGBUF=YES).
     (void)nm_v2_host_test_set_chip_id(dev, 0u);
     assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
     assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == kA740FsDefault);

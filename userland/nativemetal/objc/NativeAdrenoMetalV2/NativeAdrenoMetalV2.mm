@@ -1154,15 +1154,13 @@ static inline NSString *nm_v2_chip_family_name(uint32_t chipId) {
 
 // R7 Fix 1: Chip-aware single-sample MSAA lowering (2x/4x backing/PSOs/passes -> 1x).
 // Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
-// Otherwise default YES on Adreno 740 / Adreno 830 (conservative bring-up; opt-in native MSAA
-// via NATIVE_METAL_SINGLE_SAMPLE=0 once device-verified) and NO on Adreno 750 (0x43051401),
-// where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
+// Preserve requested samples on A750 and A830. A740 and unknown chips retain the conservative default.
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
     if (env != nullptr && env[0] != '\0') {
         return (strcmp(env, "0") != 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO830_CHIP_ID) ? NO : YES;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
