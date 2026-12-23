@@ -239,12 +239,17 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     if (login) {
         _hasLoginOrigin = NO;
         _hasLoginFloatingOrigin = NO;
+        [_capsulePanel orderOut:nil];
+        // Keep an open desktop panel below the login overlay while it closes.
+        if (_externalKeyboard && _silenceOnExternal) {
+            if (self.visible) [self hideManual:NO];
+            return;
+        }
         if (!_overlaySpace) _overlaySpace = [VKeyOverlaySpace new];
         NSWindowLevel level = [self panelLevel];
         _mainPanel.level = level;
         _rightPanel.level = level;
         _capsulePanel.level = level - 1;
-        [_capsulePanel orderOut:nil];
         if (self.visible) {
             [self layoutPanels];
             [self refreshLoginOverlay];
@@ -697,6 +702,7 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
 }
 
 - (void)handleEditableFocus:(BOOL)editable secure:(BOOL)secure autoPopupEnabled:(BOOL)autoPopup newFocus:(BOOL)newFocus {
+    if (_externalKeyboard && _silenceOnExternal) return;
     if (_loginPresentation) {
         if (editable) {
             _manualDismissed = NO;
@@ -708,7 +714,6 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
         return;
     }
     if (!autoPopup && !secure) return;
-    if (_externalKeyboard && _silenceOnExternal) return;
     if (editable) {
         if (newFocus) _manualDismissed = NO;
         [_autoHideTimer invalidate];
