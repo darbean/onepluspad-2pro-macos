@@ -177,7 +177,7 @@ A clear page reads as zeros, as a hole in the host route's image file does, so t
 `installer.img` is an asset of its own in the Release, holds no Apple files and fits in one piece into the 96 MiB `boot_a` (`fastboot boot` takes it sealed to `boot_a`'s size). `tools/installer-build` makes it from:
 
 - the kernel, device tree and firmware of the pinned OnePlus Ubuntu release's setup image, with the display, touch and Wi‑Fi drivers built into the kernel; `socinfo` and `apfs.ko` compiled from the kernel source at the same commit;
-- pinned Ubuntu arm64 packages for the userland: BusyBox, partitioning and filesystem tools (with mtools), GNU tar, wpa_supplicant, CA certificates, Python 3.12 with cryptography, liblzfse;
+- pinned Ubuntu arm64 packages for the userland: BusyBox, partitioning and filesystem tools, GNU tar, wpa_supplicant, CA certificates, Python 3.12 with cryptography, liblzfse;
 - the touch interface `erhai-installer-ui` (LVGL, with its own on-screen keyboard, in the boot menu's colours and font), statically linked `mkapfs`, `apfsck` and `macho-inventory`;
 - the repository sources the installer runs, under `/opt/erhai/src` at their repository paths, and the SHA-256 list of this version's prebuilt archives (`/opt/erhai/prebuilt.sha256`).
 

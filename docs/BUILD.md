@@ -107,7 +107,7 @@ tools/build bundle --prebuilt auto --layout macos \
 | `--layout` | 上表四种之一。安装时要用同一个布局 |
 | `--model` | 平板型号：`opd2413`（默认，一加平板 2 Pro）、`opd2409`（OPPO Pad 4 Pro）、`opd2415`（OnePlus Pad 3）。各型号原厂分区表里 `super` 的大小不同，macOS 分区的大小也就不同，OnePlus Pad 3 还用自己的 Wi‑Fi 板级数据，所以安装包只适用于构建时的型号 |
 | `--disk-gib 256` | **256 GB 机型必须加。** 不加时按 512 GB 构建，安装器会拒绝这个安装包 |
-| `--android-gib N`、`--linux-gib N` | 可选，自定 Android `userdata`（至少 16）和 Linux 总大小（至少 68，其中系统固定 60）的 GiB 数。用了的话，安装时要传同样的值 |
+| `--android-gib N`、`--linux-gib N` | 可选，自定 Android `userdata`（至少 16）和 Linux 总大小（大于 60，其中系统固定 60，全新安装建议至少 68）的 GiB 数。用了的话，安装时要传同样的值 |
 | `--inputs` | 可以是新建的空目录。下载的预构建包放在其中的 `prebuilt/v<版本>/`，构建产物缓存放在 `products/` |
 | `--output` | 必须在源码目录之外。最好和 `--inputs` 在同一个文件系统上，否则系统盘的缓存会再复制一份到 `--inputs` |
 | `--recipe` | 可选，设定账户、语言和区域（区域决定 Wi‑Fi 国家码），见上面的“语言与地区” |
@@ -166,7 +166,7 @@ Preview the installation (read-only), then add --erase-android to install:
 - `--model`：`opd2413`（默认，OnePlus Pad 2 Pro）、`opd2409`（OPPO Pad 4 Pro）或 `opd2415`（OnePlus Pad 3）。型号决定 macOS 分区的大小和型号专用的原厂文件，安装器从平板的分区表认出型号，和安装包不符时拒绝；
 - `--disk-gib 256` 或 `512`（默认 512）选标准容量；容量不标准时用 `--disk-sectors` 给出平板 GPT 的总扇区数（4096 字节一扇区），它优先于 `--disk-gib`；
 - `--android-gib`：Android `userdata` 的大小，至少 16；本 fork 的 `android-macos` 布局默认 128，其他布局默认 16；
-- `--linux-gib`：Linux 两个分区的总大小，至少 68，其中 `linux_rootfs` 固定 60；默认把 `userdata` 之后的空间在 Linux 和 macOS 之间对半分（相差不超过 8 MiB）。
+- `--linux-gib`：Linux 两个分区的总大小，大于 60，其中 `linux_rootfs` 固定 60，全新安装建议至少 68；升级已装的系统时传平板上两个 Linux 分区的实际总大小（例如旧版本的 64 + 1 GiB 传 65）；默认把 `userdata` 之后的空间在 Linux 和 macOS 之间对半分（相差不超过 8 MiB）。
 
 安装器从平板读取实际容量，不接受 `--disk-gib` 和 `--disk-sectors`；用了 `--android-gib`、`--linux-gib` 的，安装时要传同样的值。各布局的分区大小见[构建安装包](#构建安装包)。
 
@@ -660,7 +660,7 @@ python3 tools/install restore-android --serial SERIAL \
 | `Only supported UFS disk geometries …`、`Protected partition N differs …`、`Unrecognized partition layout`、`Unrecognized Android allocation` 等分区表检查 | 分区表被别的工具改过，安装器不认识 | 停止操作，不要自己改分区表，带完整输出提 Issue |
 | `Bundle was built for a different layout` | `--layout` 和构建时不同 | 用构建时的布局 |
 | `This bundle is for a N-byte macos partition; the plan gives M` | 安装包是按别的容量或分区大小构建的 | 按这台平板重新构建：256 GB 加 `--disk-gib 256`，用过 `--android-gib`、`--linux-gib` 的传同样的值 |
-| `android-gib must be at least 16 GiB`、`linux-gib must be at least 68 GiB`、`The macos partition needs at least 64 GiB`、`No room for …`、`The system disk store needs …` | 分区大小不合规 | 调整 `--android-gib`、`--linux-gib`，并用同样的值重新构建 |
+| `android-gib must be at least 16 GiB`、`linux-gib must be more than the 60 GiB of linux_rootfs`、`The macos partition needs at least 64 GiB`、`No room for …`、`The system disk store needs …` | 分区大小不合规 | 调整 `--android-gib`、`--linux-gib`，并用同样的值重新构建 |
 | `boot_a holds the Android kernel, and layout … would drop it`、`boot_a has no Android kernel, and layout … would add it` | 只重装 macOS 时布局和已装的不一致 | 用已装的布局；要增删 Android 就全新安装 |
 | `The ESP has no EFI/DARWIN/IDENTITY.BIN`、`The ESP holds an unreadable …` | 上一次只重装 macOS 在写回身份前停下了 | 用那次的安装包和 `--work` 运行 `resume … --execute` |
 | `Keeping Android and Linux needs partition N …` | 按这个安装包，只重装 macOS 会移动分区 | 传当初安装的 `--android-gib`、`--linux-gib`，并用同样的值重新构建；不要改成全新安装，除非你接受清空全部数据 |
@@ -846,7 +846,7 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `native-metal` 编译仓内导入的 BapiGso NativeMetal A830 树（`userland/nativemetal`，来源和提交见 `pins/native-metal.lock.toml`）：用该锁文件固定的 Mesa `85fda3b3` 编译器静态库编译 `cpp/air-to-nir`，打开 `NM_PM4_ENABLE_A8XX=1` 编译 `cpp/pm4-a740`，用 Rust nightly 和 arm64e target spec 编译 `native-metal-v2-ffi`，再与 `objc/NativeAdrenoMetalV2` 链接为 `native-metal/NativeAdrenoMetal`。`graphics` 把它和固件加载器、探测工具封成 `NativeAdrenoMetal.bundle` 并签名，`desktop` 同时放置旁边的 `NativeAdrenoMetal.publish` 标记。离线时提供 `git/mesa-native`、标准的 `rustup/` 和 `cargo/` 缓存。
 
-旧的 `metal` 目标仍编译 metal2vulkan 桥接栈（`userland/metal`），`turnip-source` 取锁定的上游 Mesa（`pins/kernel-build.lock.toml` 的 `[mesa]`），按 `userland/turnip/patches/series` 的顺序打补丁，再准备原生驱动的 ABI 头文件，输出在 `turnip/mesa` 和 `turnip/abi`；可以提供 `git/mesa` 作本地镜像。`native-metal`、`graphics`、`turnip`、`utilities` 和 `rotate` 都在构建容器里用 `ld64` 和 `apple-libtapi` 链接 arm64e Mach-O，用 `rcodesign` 签名。
+旧的 `metal` 目标仍编译 metal2vulkan 桥接栈（`userland/metal`）。`turnip-source` 取锁定的上游 Mesa（`pins/kernel-build.lock.toml` 的 `[mesa]`），按 `userland/turnip/patches/series` 的顺序打补丁，再准备原生驱动的 ABI 头文件，输出在 `turnip/mesa` 和 `turnip/abi`；可以提供 `git/mesa` 作本地镜像。`native-metal`、`graphics`、`turnip`、`utilities` 和 `rotate` 都在构建容器里用 `ld64` 和 `apple-libtapi` 链接 arm64e Mach-O（`utilities` 里的 [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus) 不在这里编译：取 `pins/erhaistatus.lock.toml` 钉住的发布包，用 `rcodesign` 加上辅助功能权限重签），用 `rcodesign` 签名。
 
 #### 导出 A830 内置着色器包
 

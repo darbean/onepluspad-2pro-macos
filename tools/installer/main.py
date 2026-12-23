@@ -267,9 +267,8 @@ class Installer:
             self.check_original_boot((current / 'boot_a.img').read_bytes())
             source = 'current-stock-layout'
             self.copy_current(current, android)
-        elif any(p.name == 'linux_rootfs' for p in self.table.parts):
+        elif any(p.name == 'linux_rootfs' for p in self.table.parts) and self.fetch_switch_archive(android, info):
             source = 'erhai-switch-android-archive'
-            self.fetch_switch_archive(android, info)
         else:
             source = self.no_android_backup(current, android)
         for name in TRIPLET if source else ():
@@ -307,8 +306,13 @@ class Installer:
                 os.fsync(dst.fileno())
 
     def fetch_switch_archive(self, android, info):
-        """The original Android triplet Ubuntu's boot switcher keeps in linux_rootfs."""
-        self.channel.run('installer-device android-archive')
+        """The original Android triplet Ubuntu's boot switcher keeps in linux_rootfs.
+        Returns False when linux_rootfs holds no valid switch archive."""
+        try:
+            self.channel.run('installer-device android-archive')
+        except RuntimeError as error:
+            print(f'linux_rootfs has no Android switch archive: {error}'.strip(), flush=True)
+            return False
         try:
             for name in TRIPLET:
                 remote = '/run/linux/var/lib/erhai/switch/android/' + name.removesuffix('_a') + '.img'
@@ -319,6 +323,7 @@ class Installer:
                      f'Incomplete original {name} backup')
         finally:
             self.channel.run('umount /run/linux')
+        return True
 
     def validate_update_bundle(self):
         manifest = self.manifest

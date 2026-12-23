@@ -42,6 +42,15 @@ Yes. Installation happens on the tablet: the computer runs `fastboot boot instal
 
 Only the computer route (a custom account and partitions, changing the macOS version while keeping the data, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
 
+## What if the tablet cannot reach GitHub or downloads slowly
+
+The tablet installer downloads by itself: this release's prebuilt archives and `installer.img` from GitHub Releases (about 120 MiB), and the system files from Apple's servers (about 13 GiB). The project provides no mirror; reaching these addresses is up to your network:
+
+- use a network that reaches GitHub, for example one with a proxy configured on the router, or a hotspot shared by a computer or phone that runs a proxy;
+- or run a proxy app on a computer or phone with LAN connections allowed, and enter its address and port (for example `192.168.1.10:7890`) under "HTTP proxy (optional)" on the installer's Wi‑Fi screen; every download of the session goes through it. Only HTTP proxies are supported; the HTTP or mixed port of most proxy apps works.
+
+When the network provides no DNS server, the Wi‑Fi screen says so. An HTTP proxy entered by IP address resolves names itself, and the tablet needs no DNS then.
+
 ## Can I use the App Store and iCloud
 
 Yes. The Apple Account, the App Store and core iCloud services (push, Calendar, Find My, iCloud Drive and others) work. The tablet has no Apple security chip, so iCloud Advanced Data Protection and FileVault, which depend on it, are not supported.

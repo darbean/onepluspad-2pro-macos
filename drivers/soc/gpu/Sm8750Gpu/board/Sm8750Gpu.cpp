@@ -1561,7 +1561,9 @@ void suspendGpu()
     return;
   }
   if (gDpu) gDpu->release();
-  gDpu = IOService::copyMatchingService(IOService::serviceMatching("Sm8750Dpu"));
+  OSDictionary *matching = IOService::serviceMatching("Sm8750Dpu");
+  gDpu = matching ? IOService::copyMatchingService(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
   A830SuspendReport r{};
   // sm8750-gpu-suspend-fail-test=N (a test hook, default 0): suspend N counts as a failed entry without touching the GPU.
   const bool failTest = gSuspendConfig.failTest && n == gSuspendConfig.failTest;

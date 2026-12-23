@@ -2038,6 +2038,8 @@ void portManager(IOService *self)
           publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
         }
         rs.done(a, ok);
+      } else {
+        rs.done(a, false);
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
       const bool stopped = liveDown(gLive);
@@ -2045,7 +2047,7 @@ void portManager(IOService *self)
       gLoan.returned(stopped, stopped, reclaimed);
       if (reclaimed) gTrace.end();
       rs.done(a, reclaimed);
-      if (loanEndBars(ended)) rs.failedThisConnection = true; // not again until the partner goes away
+      if (loanEndBars(ended) || !reclaimed) rs.failedThisConnection = true; // not again until the partner goes away
       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
     }

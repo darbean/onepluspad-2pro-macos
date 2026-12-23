@@ -20,12 +20,14 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import shutil
 import tempfile
 import uuid
 
 import main
-from layout import CFG, GIB, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, need, parse, plan, validate
+from layout import (CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, parse, plan,
+                    validate)
 from sparse import zero_image
 from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, quote
 
@@ -35,7 +37,8 @@ STATE = DIR + '/state.json'
 BACKUP = DIR + '/backup'
 SAVED = DIR + '/work'
 LOG = DIR + '/install.log'
-ESP_MOUNT = '/run/esp'
+# Not the /run/esp a host's tools/install mounts through installer-server in the same session.
+ESP_MOUNT = '/run/setup-esp'
 # The installer environment the boot menu entry starts (erhai-self-image --esp).
 ENV = ('Image', 'initramfs.img', 'erhai.dtb', 'cmdline')
 # Whatever an earlier installation left in RAM-only work that a resumed one still needs, kept beside the state.
@@ -74,6 +77,19 @@ def menu_entry():
 def assets():
     """Where this version's release assets are, as the environment records it; None leaves the published release."""
     return json.loads(RELEASE.read_text()).get('assets') if RELEASE.is_file() else None
+
+def attribute(path):
+    """A sysfs attribute's text, '' where it cannot be read: qcom_battmgr's reads fail with EAGAIN while the ADSP is
+    down, which Python's buffered reader turns into a TypeError."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            return os.read(fd, 4096).decode().strip()
+        finally:
+            os.close(fd)
+    except OSError:
+        return ''
+
 
 class Events:
     """What the setup server shows; the transactions call it as they go."""
@@ -142,12 +158,11 @@ class TabletInstaller(main.Installer):
         battery, charging = None, False
         root = self.path('/sys/class/power_supply')
         for supply in sorted(root.iterdir()) if root.is_dir() else ():
-            kind = (supply / 'type').read_text().strip() if (supply / 'type').is_file() else ''
-            if kind == 'Battery' and (supply / 'capacity').is_file():
-                battery = int((supply / 'capacity').read_text())
-                status = (supply / 'status').read_text().strip() if (supply / 'status').is_file() else ''
-                charging = charging or status in ('Charging', 'Full')
-            elif (supply / 'online').is_file() and (supply / 'online').read_text().strip() == '1':
+            if attribute(supply / 'type') == 'Battery':
+                capacity = attribute(supply / 'capacity')
+                battery = int(capacity) if capacity else battery
+                charging = charging or attribute(supply / 'status') in ('Charging', 'Full')
+            elif attribute(supply / 'online') == '1':
                 charging = True
         return battery, charging
 
@@ -165,7 +180,7 @@ class TabletInstaller(main.Installer):
 
     @contextmanager
     def esp(self, write=False, table=None):
-        """The ESP mounted at /run/esp for the duration."""
+        """The ESP mounted at ESP_MOUNT for the duration."""
         if write:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run(f'mkdir -p {ESP_MOUNT}; mount -t vfat -o {"rw" if write else "ro"} '
@@ -176,8 +191,8 @@ class TabletInstaller(main.Installer):
             self.channel.run(f'sync; umount {ESP_MOUNT}')
 
     def read_esp(self):
-        """The installer's state and backup record, the installed VERSION and identity on the ESP: {} without an ESP or
-        one that does not mount."""
+        """The installer's state and backup record, the installed VERSION and identity, and whether the boot menu turns
+        the USB debug channel on, from the ESP: {} without an ESP or one that does not mount."""
         if not self.has_esp():
             return {}
         try:
@@ -190,6 +205,8 @@ class TabletInstaller(main.Installer):
                         except json.JSONDecodeError:
                             found[key] = None
                 found['identity'] = (root / main.identity.FILE).is_file()
+                menu = root / main.MENU
+                found['debug'] = menu.is_file() and main.menu_config.debug_channel(menu.read_text())
                 # What an update rebuilds BOOT.BIN from without reading the system disk; an installation from a
                 # computer before 0.14.0 did not record it.
                 found['scan'] = (root / 'EFI/DARWIN/scan/disk.json').is_file()
@@ -300,9 +317,10 @@ class TabletInstaller(main.Installer):
             self.put(root, f'{DIR}/{name}', env / name)
 
     def write_menu(self, root, kept=None):
-        """unixnu.toml: the user's kept one or the layout's, with the installer's entry."""
-        text = kept.read_text() if kept else main.menu_config.generate_unixnu_toml(
-            LAYOUT_SYSTEMS[self.args.layout], board_config=self.board_toml)
+        """unixnu.toml: the user's kept one or the layout's, with the USB debug channel as the tablet had it and the
+        installer's entry."""
+        text = main.menu_config.set_debug_channel(kept.read_text() if kept else main.menu_config.generate_unixnu_toml(
+            LAYOUT_SYSTEMS[self.args.layout], board_config=self.board_toml), self.state.get('debug_channel', False))
         if 'id = "installer"' not in text:
             text += menu_entry()
         self.put_bytes(root, main.MENU, text.encode())
@@ -387,7 +405,8 @@ class TabletInstaller(main.Installer):
             if 'android' in LAYOUT_SYSTEMS[self.args.layout] and record['android_source']:
                 self.check_aux_boot(record['current'], record)
             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
-                              table=asdict(new), completed=[], esp=False, keep_android_linux=keep)
+                              table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
+                              debug_channel=bool(esp.get('debug')))
         actions = [('partition', 'table', 'gpt')] if cmd else []
         actions.append(('partition', 'format', 'macos_esp'))
         if not keep:
@@ -413,13 +432,12 @@ class TabletInstaller(main.Installer):
         self.finish()
 
     def format_esp(self, table, keep):
-        """A fresh ESP formatted as the host bundle's (tools/installer-pack), or the installed one, with the backup, what
+        """A fresh FAT32 ESP, or the installed one, with the backup, what
         a resumed installation needs and the state in EFI/erhai-installer/."""
         if not keep and not self.resumed:
             first = table.part('macos_esp').first
             self.channel.run('blockdev --setrw ' + CFG['disk'])
-            self.channel.run(f'MTOOLS_SKIP_CHECK=1 mformat -i {self.esp_device(table)} -F -S 5 -M 4096 '
-                             f'-T {GIB // CFG["sector_bytes"]} -h 1 -s 1 -c 1 -H {first} -v MACOS_ESP ::')
+            self.channel.run(shlex.join(mkfs_esp(first, self.esp_device(table))))
         with self.esp(write=True, table=table) as root:
             for directory in ('EFI/DARWIN', 'EFI/UniXNU', DIR):
                 (root / directory).mkdir(parents=True, exist_ok=True)

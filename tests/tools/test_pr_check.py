@@ -107,8 +107,16 @@ def make_pr_body(design_line):
 
 
 class PrCheckTests(unittest.TestCase):
-    def run_check(self, cwd, *args, env=None):
-        return subprocess.run([sys.executable, str(PR_CHECK), *args], cwd=cwd, env=env,
+    def run_check(self, cwd, *args, env=None, platform=None):
+        if platform is None:
+            cmd = [sys.executable, str(PR_CHECK), *args]
+        else:
+            code = ('import runpy, sys; '
+                    f'sys.platform = {platform!r}; '
+                    f'sys.argv = {[str(PR_CHECK), *args]!r}; '
+                    f'runpy.run_path({str(PR_CHECK)!r}, run_name="__main__")')
+            cmd = [sys.executable, '-c', code]
+        return subprocess.run(cmd, cwd=cwd, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def test_plan_passes_when_four_questions_answered(self):
@@ -675,6 +683,34 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('kept.c', res.stdout)
             self.assertNotIn('gone.c', res.stdout)
 
+    def test_removing_a_test_with_the_header_it_imports_is_not_a_deleted_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            spdx = '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+            (repo / 'drivers/soc/a/tests').mkdir(parents=True)
+            for name in ('Gone', 'Kept'):
+                (repo / f'drivers/soc/a/{name}.h').write_text(spdx + f'static inline int {name.lower()}(void) {{ return 0; }}\n',
+                                                             encoding='utf-8')
+                (repo / f'drivers/soc/a/tests/{name.lower()}.m').write_text(
+                    spdx + f'#import "{name}.h"\nint main(void) {{ return {name.lower()}(); }}\n', encoding='utf-8')
+            run_entry(repo, 'cc drivers/soc/a/tests/gone.m', 'cc drivers/soc/a/tests/kept.m')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: two headers and their Objective-C tests')
+            run_git(repo, 'checkout', '-q', '-b', 'remove')
+            run_git(repo, 'rm', '-q', 'drivers/soc/a/Gone.h', 'drivers/soc/a/tests/gone.m')
+            message = ['-m', 'a: remove gone', '-m', 'Nothing imports Gone.h.']
+            run_git(repo, 'commit', '-q', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('FAIL dead ', res.stdout)
+
+            # The test of a header that stays is still a deleted test.
+            run_git(repo, 'rm', '-q', 'drivers/soc/a/tests/kept.m')
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL dead ', res.stdout)
+            self.assertIn('kept.m', res.stdout)
+            self.assertNotIn('gone.m', res.stdout)
+
     def test_removing_the_checks_of_removed_code_keeps_the_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_sample_repo(tmp)
@@ -790,6 +826,39 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('test_kept.py', res.stdout)
             self.assertNotIn('test_gone.py', res.stdout)
 
+    def test_removing_a_module_with_its_tests_is_not_a_deleted_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            spdx = '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+            for name in ('gone', 'kept'):
+                (repo / f'drivers/soc/{name}/tests').mkdir(parents=True)
+                (repo / f'drivers/soc/{name}/View.m').write_text(spdx + 'int view(void) { return 0; }\n', encoding='utf-8')
+                # Neither test names what it checks in a form the checker follows.
+                (repo / f'drivers/soc/{name}/tests/view_test.m').write_text(
+                    spdx + '#import "View.h"\nint main(void) { return view(); }\n', encoding='utf-8')
+                (repo / f'drivers/soc/{name}/tests/strings_test.py').write_text(
+                    '# SPDX-License-Identifier: BSD-2-Clause-Patent\nfrom pathlib import Path\n'
+                    "assert list(Path(__file__).resolve().parents[1].glob('*.m'))\n", encoding='utf-8')
+            run_entry(repo, *(f'cc drivers/soc/{name}/tests/view_test.m && python3 drivers/soc/{name}/tests/strings_test.py'
+                              for name in ('gone', 'kept')))
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: two modules and their tests')
+            run_git(repo, 'checkout', '-q', '-b', 'remove')
+            run_git(repo, 'rm', '-q', '-r', 'drivers/soc/gone')
+            message = ['-m', 'gone: remove the module', '-m', 'It moved to its own repository.']
+            run_git(repo, 'commit', '-q', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('FAIL dead ', res.stdout)
+
+            # The tests of a module that stays are still deleted tests.
+            run_git(repo, 'rm', '-q', '-r', 'drivers/soc/kept/tests')
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL dead ', res.stdout)
+            self.assertIn('kept/tests/view_test.m', res.stdout)
+            self.assertIn('kept/tests/strings_test.py', res.stdout)
+            self.assertNotIn('gone/tests', res.stdout)
+
     def test_removing_a_test_nothing_runs_is_not_a_deleted_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_sample_repo(tmp)
@@ -894,8 +963,8 @@ class PrCheckTests(unittest.TestCase):
                                                   encoding='utf-8')
                 run_git(repo, 'add', '.')
                 run_git(repo, 'commit', '-q', '-m', f'drivers: value {n}')
-            self.assertIn('(3 host test runs)', self.run_check(repo, '--base', 'main').stdout)
-            res = self.run_check(repo, '--base', 'main', '--release')
+            self.assertIn('(3 host test runs)', self.run_check(repo, '--base', 'main', platform='linux').stdout)
+            res = self.run_check(repo, '--base', 'main', '--release', platform='linux')
             self.assertIn('(2 host test runs)', res.stdout)
             self.assertRegex(res.stdout, r'NOTE tests slowest: (un)?touched \d+ s, (un)?touched \d+ s')
 
@@ -941,7 +1010,7 @@ class PrCheckTests(unittest.TestCase):
             env = {**os.environ, 'XDG_CACHE_HOME': str(Path(tmp) / 'cache')}
             for name in ('METAL2VULKAN_SOURCE', 'BUILD', 'METAL_SDK'):
                 env.pop(name, None)
-            res = self.run_check(repo, '--base', 'main', env=env)
+            res = self.run_check(repo, '--base', 'main', env=env, platform='linux')
             self.assertTrue((Path(tmp) / 'cache/onepluspad-2pro-macos/METAL2VULKAN_SOURCE.git').is_dir())
             self.assertNotIn('pinned', res.stdout)
             self.assertIn('(2 host test runs)', res.stdout)
@@ -951,15 +1020,63 @@ class PrCheckTests(unittest.TestCase):
                           res.stdout)
             self.assertIn('FAIL tests undescribed: needs NONE, which tools/pr-check does not describe', res.stdout)
 
-            res = self.run_check(repo, '--base', 'main', '--release', env=env)
+            res = self.run_check(repo, '--base', 'main', '--release', env=env, platform='linux')
             self.assertIn('FAIL tests apple: skipped at', res.stdout)
             self.assertIn('NOTE tests mac: skipped at', res.stdout)
 
             pin('f' * 40, '43')
             run_git(repo, 'commit', '-q', '-a', '--amend', '--no-edit')
-            res = self.run_check(repo, '--base', 'main', env=env)
+            res = self.run_check(repo, '--base', 'main', env=env, platform='linux')
             self.assertIn(f'FAIL tests {self.head(repo)}:METAL2VULKAN_SOURCE: cannot fetch the pinned input',
                           res.stdout)
+
+    def test_macos_host_runs_only_macos_tests_and_logs_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(Path(tmp) / 'repo')
+            (repo / 'tests').mkdir()
+            (repo / 'tests/host-tests.toml').write_text(
+                '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                '[[test]]\nname = "linux_only"\npaths = ["a/"]\nrun = "false"\n'
+                '[[test]]\nname = "mac_touched"\npaths = ["a/"]\nneeds = ["METAL_SDK"]\nrun = "test -d \\"$METAL_SDK\\""\n'
+                '[[test]]\nname = "mac_untouched"\npaths = ["b/"]\nneeds = ["METAL_SDK"]\nrun = "test -d \\"$METAL_SDK\\""\n',
+                encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: host test table')
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            (repo / 'a').mkdir()
+            (repo / 'a/one.txt').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\none\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'a: touch one file')
+            c1 = self.head(repo)
+            (repo / 'c').mkdir()
+            (repo / 'c/two.txt').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\ntwo\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'c: touch unrelated file')
+            c2 = self.head(repo)
+
+            sdk = Path(tmp) / 'sdk'
+            sdk.mkdir()
+            env = {**os.environ, 'METAL_SDK': str(sdk)}
+            res = self.run_check(repo, '--base', 'main', env=env, platform='darwin')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('(3 host test runs)', res.stdout)
+            self.assertIn(f'PASS tests {c1}:mac_touched: ok', res.stdout)
+            self.assertIn(f'PASS tests {c2}:mac_touched: ok', res.stdout)
+            self.assertIn(f'PASS tests {c2}:mac_untouched: ok', res.stdout)
+            self.assertNotIn('linux_only', res.stdout)
+            self.assertNotIn('NOTE tests', res.stdout)
+
+            env_missing = dict(os.environ)
+            env_missing.pop('METAL_SDK', None)
+            res = self.run_check(repo, '--base', 'main', env=env_missing, platform='darwin')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL tests mac_touched: skipped at', res.stdout)
+            self.assertIn('FAIL tests mac_untouched: skipped at', res.stdout)
+
+            env_broken = {**os.environ, 'METAL_SDK': str(Path(tmp) / 'missing-sdk')}
+            res = self.run_check(repo, '--base', 'main', env=env_broken, platform='darwin')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(f'FAIL tests {c2}:mac_untouched: exited with 1', res.stdout)
 
     def head(self, repo):
         return subprocess.run(['git', '-C', repo, 'rev-parse', '--short=7', 'HEAD'], capture_output=True,

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# ErhaiStatus, the menu bar app, as its repository releases it (https://github.com/yzddmr6/ErhaiStatus): the universal
+# app, which the utilities build re-signs with the Accessibility entitlement.
+
+[erhaistatus]
+version = "1.0.1"
+url = "https://github.com/yzddmr6/ErhaiStatus/releases/download/v1.0.1/ErhaiStatus-1.0.1.zip"
+filename = "ErhaiStatus-1.0.1.zip"
+sha256 = "7ddfc0c5b43d9a4bf856274ad17a689ab753c1d74c100ff176d85ce57b0cb7bd"

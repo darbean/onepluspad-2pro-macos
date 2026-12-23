@@ -7,9 +7,15 @@
 
 The OnePlus Pad 2 Pro runs macOS directly, with touch, a pressure-sensitive stylus and the magnetic keyboard; the CPU performance of its Snapdragon 8 Elite sits between Apple M2 and M3.
 
+Not a virtual machine, a remote desktop or an emulator: the macOS kernel runs directly on the tablet's hardware.
+
 [![release](https://img.shields.io/github/v/release/yzddmr6/onepluspad-2pro-macos?include_prereleases&label=release&color=orange)](https://github.com/yzddmr6/onepluspad-2pro-macos/releases) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[Highlights](#highlights) · [Status](#status) · [Install](#install) · [FAQ](#faq) · [How it works](#how-it-works) · [Sponsor](#sponsor) · [中文](README.md)
+[Highlights](#highlights) · [Screenshots](#screenshots) · [Status](#status) · [Install](#install) · [FAQ](#faq) · [How it works](#how-it-works) · [Sponsor](#sponsor) · [Changelog](CHANGELOG.en.md) · [中文](README.md)
+
+<a href="docs/images/front-page/desktop.en.jpg"><img src="docs/images/front-page/tablet.en.jpg" alt="The macOS desktop on the OnePlus Pad 2 Pro" width="100%"></a>
+
+<sub>The screen is a capture from the device, the body is an illustration · <a href="docs/images/front-page/desktop.en.jpg">full size</a> (3392 × 2400)</sub>
 
 </div>
 
@@ -34,40 +40,72 @@ Technical details are in the article [“安卓平板移植 macOS：你的下一
 
 Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado).
 
+## Screenshots
+
+All captured on the tablet; click one to enlarge it.
+
+| System Settings · About | System Information · Hardware |
+| :---: | :---: |
+| <a href="docs/images/front-page/settings.en.jpg"><img src="docs/images/front-page/settings.en.jpg" alt="System Settings · About" width="400"></a><br>Model, chip and memory as the tablet has them; signing in to an Apple Account works | <a href="docs/images/front-page/system-information.en.jpg"><img src="docs/images/front-page/system-information.en.jpg" alt="System Information · Hardware" width="400"></a><br>Eight cores (2 performance + 6 efficiency); the firmware version is this project's |
+| **Menu bar · status panel** | **Installing and updating on the tablet** |
+| <a href="docs/images/front-page/menu-bar.en.jpg"><img src="docs/images/front-page/menu-bar.en.jpg" alt="Menu bar · status panel" width="340"></a><br>CPU, memory, network and charging at a glance, every hardware reading one tap away, quick controls, and switching systems in one click | <a href="docs/images/front-page/installer.en.jpg"><img src="docs/images/front-page/installer.en.jpg" alt="Installing and updating on the tablet" width="400"></a><br>The computer runs one command, the rest happens on the tablet's touch screen; updates keep your data |
+
 ## Status
 
 ✅ supported　🟡 partially supported　❌ not yet supported
+
+### System and performance
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
 | ✅ | System | macOS 27.3 (26C62), boots straight to the desktop; runs arm64 apps, including ad-hoc signed ones |
 | ✅ | Performance | All eight CPU cores enabled; about 14.8 GiB usable on the 16 GB model |
 | ✅ | Storage | Installed on the internal storage; data persists across restarts |
+| ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the bilingual EN/ZH touch UniXNU boot picker, the menu bar or `boot-switch` |
+| ✅ | Menu bar | [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus): clean icon bar; Bento popover shows CPU, memory, charging protocol/power and expandable full telemetry; quick controls for auto-rotation, keeping awake and reversing mouse and trackpad scrolling separately; restarts into Ubuntu or Android in one click; checks for updates |
+| ✅ | Apple Account and iCloud | Signing in to an Apple Account, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive) works; Advanced Data Protection requiring Apple's security chip is not supported |
+| ❌ | Online system updates, FileVault | Not yet supported |
+| ❌ | x86 apps | Only arm64 apps are supported |
+
+### Display and input
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
 | ✅ | Display and graphics | Adreno 830 hardware acceleration, 120 Hz refresh rate, hardware cursor and five HiDPI scales |
-| ✅ | Brightness and rotation | Brightness control, native auto-brightness and auto-rotation in all four orientations, with touch following; Lock Rotation in the status menu |
+| ✅ | Brightness and rotation | Brightness control, native auto-brightness and auto-rotation in all four orientations, with touch following; Auto-Rotate is a one-click switch at the top of the menu bar panel |
 | ✅ | Touchscreen | Native multi-touch: direct finger operation, scrolling with momentum, pinch zoom and multi-finger gestures; shows the on-screen keyboard automatically when the keyboard cover is detached with no external keyboard connected, hides it when reattached, and works on the lock screen and at the login window |
 | ✅ | Stylus | Writing with pressure and tilt; charges the stylus while it is attached to the tablet |
 | ✅ | Keyboard cover | Command on both sides of the space bar, Option outside it ([Left Alt+C to copy, Left Alt+V to paste](docs/FAQ.en.md#how-do-i-copy-and-paste-on-the-official-keyboard-cover)), the magnifier key as fn, media keys, Caps Lock indicator and trackpad |
 | ✅ | Trackpad | The keyboard cover's trackpad works as a native trackpad: tap, drag, secondary click, scrolling with momentum, zoom; three or four fingers switch desktops and open Mission Control; adjustable in the Trackpad pane of System Settings |
+| ❌ | External displays | Video output is not yet supported |
+
+### Network and peripherals
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
 | ✅ | Wi‑Fi | Connects to 5 GHz open, WPA2, WPA3 and enterprise (802.1X) networks from the system Wi‑Fi menu |
-| ✅ | Audio | Playback on six speakers; recording on the two built-in microphones, 48 kHz stereo |
+| ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, and keeps pairings across restarts |
+| 🟡 | AirDrop | Sends and receives files with nearby Macs and iPhones; requires signing out of the Apple Account on the tablet, and connects only in Everyone mode with a 6-digit code |
+| 🟡 | USB-C peripherals | External USB devices and docks (keyboards, mice, flash drives), including 5 V OTG power and powered docks; plugging in some docks or wired keyboards and mice can trigger a hardware reset |
+
+### Power
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
 | ✅ | Battery and charging | Battery level, with low-battery warnings and automatic sleep before the battery runs out; SUPERVOOC chargers (up to 80 W) and USB PD chargers with PPS charge directly through the two charge pumps, other USB PD and QC chargers at 9 V; charging stops when full, with the charge voltage and current following the cell temperature. A computer's USB port supplies too little power, so the battery still drains |
 | ✅ | Low Power Mode | When turned on in System Settings, both CPU clusters run at up to about 2.4 GHz (the prime cluster about 2.25 GHz) and the GPU at up to 342 MHz |
 | 🟡 | Sleep and wake | Deep sleep, with the chip's core power domain off; the display and its link are powered off in sleep; Wi‑Fi reconnects after wake; closing the cover turns the screen off. Only the power key wakes the tablet from sleep; wakes scheduled by the system do not fire yet |
 | ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
+
+### Audio and video
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| ✅ | Audio | Playback on six speakers; recording on the two built-in microphones, 48 kHz stereo |
 | 🟡 | Camera | The front camera is a system camera that FaceTime, Photo Booth, browsers and other apps can use; the rear camera takes photos only through the ErhaiCamera app; fixed focus |
 | ✅ | Flashlight | Run `erhai-torch on` or `erhai-torch off` in Terminal |
-| ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the bilingual EN/ZH touch UniXNU boot picker, the menu bar or `boot-switch` |
-| ✅ | Menu bar | Clean icon bar; Bento popover shows CPU, memory, charging protocol/power and expandable full telemetry; restarts into Ubuntu or Android in one click; checks for updates |
-| 🟡 | USB-C peripherals | External USB devices and docks (keyboards, mice, flash drives), including 5 V OTG power and powered docks; plugging in some docks or wired keyboards and mice can trigger a hardware reset |
-| ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, and keeps pairings across restarts |
-| 🟡 | AirDrop | Sends and receives files with nearby Macs and iPhones; requires signing out of the Apple Account on the tablet, and connects only in Everyone mode with a 6-digit code |
 | ✅ | Video playback | Hardware decoding for H.264, HEVC (8-bit and 10-bit), VP9 and AV1, including 4K, through VideoToolbox; used by default in Safari, and for H.264 video in Chrome 159 or later; Chrome 158 or earlier decodes in software |
 | ✅ | Video encoding | Hardware encoding for H.264 (`avc1`), HEVC 8-bit (`hvc1`) and HEVC 10-bit Main 10 (`P010`), from 640×480 up to 4K, through VideoToolbox |
-| ✅ | Apple Account and iCloud | Signing in to an Apple Account, the App Store and core iCloud services (push notifications, Calendar, Find My, iCloud Drive) works; Advanced Data Protection requiring Apple's security chip is not supported |
-| ❌ | External displays | Video output is not yet supported |
-| ❌ | Online system updates, FileVault | Not yet supported |
-| ❌ | x86 apps | Only arm64 apps are supported |
 
 **Roadmap**: scheduled wake; external displays.
 

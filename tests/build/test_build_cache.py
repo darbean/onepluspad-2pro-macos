@@ -670,6 +670,19 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertTrue(valid('erhai-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
         self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
 
+    def test_release_boot_args_leave_the_debug_channel_to_the_boot_menu(self):
+        # XNU takes the first value of an argument: one in BOOT.BIN would win over the menu's.
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
+        debug = runpy.run_path(str(REPO / 'boot/menu/config.py'))['DEBUG_ARGS'].split()
+        keys = {token.split('=', 1)[0] for token in debug}
+        with tempfile.TemporaryDirectory() as tmp:
+            for data, reset_after in ((True, 0), (True, 300), (False, 300)):
+                with self.subTest(data=data, reset_after=reset_after):
+                    release = build_mod['boot_arguments'](Path(tmp), data, False, reset_after).split()
+                    self.assertFalse([t for t in release if t.split('=', 1)[0] in keys])
+                    development = build_mod['boot_arguments'](Path(tmp), data, True, reset_after).split()
+                    self.assertEqual([t for t in development if t.split('=', 1)[0] in keys], debug)
+
     def test_drivers_py_drops_removed_legacy_cli_and_groups(self):
         source = (REPO / 'tools/build-support/drivers.py').read_text()
         for removed in ('--gpu-only', '--storage-only', '--sdk-headers-only', '--persistent-data',
@@ -816,7 +829,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
-        self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
+        self.assertNotIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-bt-probe', util['BINARIES'])
@@ -832,8 +845,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.m',
             'userland/thermald/build.py',
-            'userland/menubar/main.m',
-            'userland/menubar/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',

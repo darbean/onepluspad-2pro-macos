@@ -13,8 +13,10 @@ that may or may not be a defect, does not affect the exit status, and goes to th
 rewrite the commits and run it again until none is left. The host tests of tests/host-tests.toml that the commits
 touch run per commit in a temporary worktree; an input they need that is pinned in pins/ is fetched into
 ~/.cache/onepluspad-2pro-macos, and a NOTE line names a test skipped because this host lacks an input no public host
-can fetch. --release, for a version, adds the release gate (version, changelog, pending documentation), runs every
-host test once at HEAD instead, and fails on every skipped test except those only a macOS host can run.
+can fetch. On a macOS host, only tests whose needs carry macos in INPUTS run (all of them at HEAD and touched ones at
+earlier commits), each test's result is logged, and a missing macos input fails rather than skipping. --release, for a
+version, adds the release gate (version, changelog, pending documentation), runs every host test once at HEAD instead,
+and fails on every skipped test except those only a macOS host can run.
 
 The second form prints the prompt of the adversarial self-review: the rules of CONTRIBUTING.en.md, the prompt of
 .github/review-prompt.md, the pull request description, the CHECK lines, the commits and the diff. Give its whole
@@ -43,13 +45,14 @@ import tomllib
 
 GATES = ('merge', 'message', 'hygiene', 'docs', 'series', 'dead', 'template', 'ai', 'tests', 'arch', 'pins', 'source',
          'history', 'size', 'release', 'plan')
-LEVELS = ('FAIL', 'NOTE', 'CHECK')
+LEVELS = ('FAIL', 'PASS', 'NOTE', 'CHECK')
 CODE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm', '.py', '.sh', '.S', '.swift'}
 C_FAMILY = {'.c', '.cc', '.cpp', '.h', '.hpp'}
 HASH_COMMENT = {'.py', '.sh'}
 HOST_TEST_CODE_THRESHOLD = 40
-REVIEW_SECTIONS = ('Purpose and method', 'Design rules', 'What is not merged', 'Process')
-PLAN_SECTIONS = ('Purpose and method', 'Before writing code', 'Design rules', 'What is not merged')
+REVIEW_SECTIONS = ('Purpose and method', 'Design rules', 'What is not merged', 'Regression and performance', 'Process')
+PLAN_SECTIONS = ('Purpose and method', 'Before writing code', 'Design rules', 'What is not merged',
+                 'Regression and performance')
 EXAMPLES = 'docs/contributing-examples.en.md'
 TEST_DIRS = {'tests', 'Test', 'test'}
 
@@ -520,7 +523,7 @@ def _copy_kept(rev, path):
     return blob is not None and blob.strip() in _blobs(rev)
 
 
-QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+QUOTED_INCLUDE = re.compile(r'^\s*#\s*(?:include|import)\s*"([^"]+)"')
 
 
 def _in_tree(rev, path):
@@ -612,10 +615,22 @@ def _run_from(rev, path, seen=()):
     return False
 
 
+def _module_removed(rev, path):
+    """Whether rev removes, whole, the directory of code a test sits in or whose tests/ holds it."""
+    here = os.path.dirname(path)
+    module = os.path.dirname(here) if os.path.basename(here) in TEST_DIRS else here
+    if not module or _in_tree(rev, module):
+        return False
+    listed = git('ls-tree', '-r', '--name-only', f'{rev}^', '--', module + '/', check=False) or ''
+    return any(not is_test(other) for other in listed.splitlines())
+
+
 def _guards_live_code(rev, path):
     """A test deleted at rev that guarded code still running: something rev keeps ran it, and all it builds is still
-    there. A test nothing ran cannot fail, and one whose code goes with it has nothing left to check."""
-    return _run_from(rev, path) and all(_in_tree(rev, s) for s in _subjects(f'{rev}^', path, {path}))
+    there. A test nothing ran cannot fail, and one whose code goes with it, named or as the whole directory it tests,
+    has nothing left to check."""
+    return (not _module_removed(rev, path) and _run_from(rev, path)
+            and all(_in_tree(rev, s) for s in _subjects(f'{rev}^', path, {path})))
 
 
 IDENTIFIER = re.compile(r'\b[A-Za-z_]\w{2,}\b')
@@ -843,9 +858,10 @@ REVIEW_MARKER = re.compile(r'^\s*(?:核对|Check:)|^\s*/?[A-Za-z]+-?\d+\s*$')
 TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$')
 PINNED_RELEASE = re.compile(r'(?<![A-Za-z0-9])v0\.\d+\.\d+(?![0-9])')
 NUMBERED_RULES = {'CONTRIBUTING.en.md': ('Purpose and method', 'Before writing code', 'Design rules',
-                                         'Self-review before opening a pull request', 'Hard rules',
-                                         'Sources, data and storage'),
-                  'CONTRIBUTING.md': ('目的与方法', '动手之前', '设计规则', '提交前自审', '硬性规则', '来源、数据与存储')}
+                                         'Regression and performance', 'Self-review before opening a pull request',
+                                         'Hard rules', 'Sources, data and storage'),
+                  'CONTRIBUTING.md': ('目的与方法', '动手之前', '设计规则', '回归与性能', '提交前自审', '硬性规则',
+                                      '来源、数据与存储')}
 
 
 def slug(text):
@@ -1227,8 +1243,15 @@ def fetch_input(rev, name, pin):
     return str(store)
 
 
+def is_macos_test(test):
+    return any(INPUTS.get(need, {}).get('macos') for need in test.get('needs', []))
+
+
 def check_tests(commits, diffs, release):
     # A pull request runs what each commit touches, at that commit; a release runs every test once, at the tree it ships.
+    # On a macOS host, only tests whose needs carry macos run (every such test at HEAD, plus touched ones earlier).
+    macos_host = sys.platform == 'darwin'
+    head_rev = commits[-1][0] if commits else None
     jobs, skipped, fetched = [], defaultdict(list), {}
     for rev, short, _ in commits[-1:] if release else commits:
         text = git('show', f'{rev}:tests/host-tests.toml', check=False)
@@ -1237,7 +1260,11 @@ def check_tests(commits, diffs, release):
         table = tomllib.loads(text)
         changed = {p for f in diffs[rev] for p in (f.old, f.new)}
         for test in table.get('test', []):
-            if not release and not any(p.startswith(tuple(test['paths'])) for p in changed):
+            touched = any(p.startswith(tuple(test['paths'])) for p in changed)
+            if macos_host:
+                if not is_macos_test(test) or (not release and rev != head_rev and not touched):
+                    continue
+            elif not release and not touched:
                 continue
             env, missing = {}, []
             for need in test.get('needs', []):
@@ -1259,7 +1286,8 @@ def check_tests(commits, diffs, release):
                 continue
             if missing:
                 why = '; '.join(f'{n}: {INPUTS.get(n, {}).get("about", "not described")}' for n in missing)
-                fatal = release and not all(INPUTS.get(n, {}).get('macos') for n in missing)
+                fatal = ((macos_host and any(INPUTS.get(n, {}).get('macos') for n in missing))
+                         or (release and not all(INPUTS.get(n, {}).get('macos') for n in missing)))
                 skipped[test['name'], ', '.join(missing), why, fatal].append(short)
             else:
                 jobs.append((rev, short, test, env))
@@ -1302,6 +1330,8 @@ def check_tests(commits, diffs, release):
                     tail = '\n    '.join(output.rstrip().splitlines()[-20:])
                     report('FAIL', 'tests', f'{short}:{test["name"]}', f'exited with {code}; fix the code (not the test) '
                            f'until it passes. Last lines:\n    {tail}')
+                elif macos_host:
+                    report('PASS', 'tests', f'{short}:{test["name"]}', 'ok')
         if release:
             report('NOTE', 'tests', 'slowest', ', '.join(f'{name} {seconds:.0f} s' for seconds, name in sorted(took)[-5:][::-1]))
     finally:

@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+#include "FramePacing.h"
+
 static thread_local unsigned samples, ids, groups, drains, waits, timeouts, notes, writers;
 static thread_local unsigned cpuUs=71, threadId=42;
 static thread_local bool failSample, failWait;
@@ -74,6 +76,7 @@ static bool nmb_encoder_set_bytes(int, unsigned stage, const void *bytes, size_t
 struct Buffer {
     uint32_t createCpu=0,createTid=0,commitCpu=0,commitTid=0;
     uint64_t traceNumber=0,createdUs=0,committedUs=0;
+    NmbFramePacingCommandBuffer framePacing{};
     bool committed=false,failedLocally=false,dumpReadback=false;
     int _handle=0,_handlers=1,_schedulingHandlers=2;
     unsigned errors=0;

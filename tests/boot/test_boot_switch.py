@@ -168,6 +168,20 @@ class BootSwitchTests(unittest.TestCase):
         self.assertNotEqual(self.run_switch("default", "android", "--config", str(single), check=False).returncode, 0)
         self.assertNotEqual(self.run_switch("default", "fastboot", "--config", str(cfg), check=False).returncode, 0)
 
+    def test_debug_via_config_py(self):
+        cfg = self.work / "debug-unixnu.toml"
+        plain = menu_config.generate_unixnu_toml(("macos", "linux"), title="Pad")
+        cfg.write_text(plain, encoding="utf-8")
+        self.assertEqual(self.run_switch("debug", "status", "--config", str(cfg)).stdout, "off\n")
+        self.run_switch("debug", "on", "--config", str(cfg))
+        self.assertTrue(menu_config.debug_channel(cfg.read_text(encoding="utf-8")))
+        self.assertEqual(self.run_switch("debug", "status", "--config", str(cfg)).stdout, "on\n")
+        self.run_switch("debug", "off", "--config", str(cfg))
+        self.assertEqual(cfg.read_text(encoding="utf-8"), plain)
+        for args in (("debug", "maybe", "--config", str(cfg)), ("debug",)):
+            self.assertEqual(self.run_switch(*args, check=False).returncode, 2)
+        self.assertEqual(cfg.read_text(encoding="utf-8"), plain)
+
     @staticmethod
     def _make_sdam_blob(periph_type=SDAM_HEADER_VALUE):
         buf = bytearray(128)

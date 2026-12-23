@@ -78,6 +78,8 @@ struct Manager {
   ControllerLoan loan;
   LoanEnd ended = LoanEnd::none;
   bool fresh = false;
+  bool startOk = true;
+  bool returnOk = true;
   Manager()
   {
     rs.enabled = true;
@@ -98,13 +100,21 @@ struct Manager {
     }
     if (a == SwitchAction::toHost) {
       if (loan.begin(now, 0, false)) {
-        loan.started();
-        rs.done(a, true);
+        if (startOk) {
+          loan.started();
+          rs.done(a, true);
+        } else {
+          loan.returning();
+          loan.returned(true, true, true);
+          rs.done(a, false);
+        }
+      } else {
+        rs.done(a, false);
       }
     } else if (a == SwitchAction::toDevice && loan.returning()) {
-      loan.returned(true, true, true);
-      rs.done(a, true);
-      if (loanEndBars(ended)) rs.failedThisConnection = true;
+      loan.returned(returnOk, returnOk, returnOk);
+      rs.done(a, returnOk);
+      if (loanEndBars(ended) || !returnOk) rs.failedThisConnection = true;
     }
     if (!connected) loan.disconnected();
     return a;
@@ -200,20 +210,95 @@ void testRole()
   p.link(true);
   p.status(kUfp);
   enter(p, m, "a UFP: host mode");
+
+  // Same connection: UFP -> DFP (LoanEnd::role) -> UFP resumes host mode after the debounce.
   p.status(kDfp);
-  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::role && m.rs.failedThisConnection,
-        "the partner a DFP by a committed status: device mode, the connection done with host mode");
+  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::role && !m.rs.failedThisConnection &&
+            m.loan.phase == LoanPhase::device && !m.loan.latched,
+        "the partner a DFP by a committed status: device mode, clean return unlatches for the same connection");
   p.status(kUfp);
-  m.pass(p);
+  check(m.pass(p) == SwitchAction::none && m.rs.deadline() == p.now + m.rs.debounceMs,
+        "swapped back to UFP on the same connection: waits the debounce");
   p.now += m.rs.debounceMs;
-  check(m.pass(p) == SwitchAction::none && m.rs.current == Role::device, "the same connection a UFP again: device mode stays");
+  check(m.pass(p) == SwitchAction::toHost && m.hosting() && m.rs.toHost == 2,
+        "after the debounce on the same connection: step() returns toHost and begin() succeeds");
+
+  // Timeout still bars another session until unplug.
+  m.loan.deadline = p.now + 500;
+  p.now += 500;
+  check(m.pass(p) == SwitchAction::toDevice && m.ended == LoanEnd::timeout && m.rs.failedThisConnection && m.loan.latched,
+        "a timed-out session bars the connection and stays latched");
+  p.now += m.rs.debounceMs;
+  check(m.pass(p) == SwitchAction::none && !m.hosting() && m.rs.deadline() == 0,
+        "after a timeout on the same connection: no new session and no past deadline");
   p.status(0);
   m.pass(p);
   p.status(kUfp);
-  enter(p, m, "after the detach, the next plug: host mode");
+  enter(p, m, "after detach following a timeout, the next plug: host mode");
 
-  check(loanEndBars(LoanEnd::timeout) && loanEndBars(LoanEnd::role) && !loanEndBars(LoanEnd::unplug),
-        "an expired budget or a role bars the connection, an unplug does not");
+  // Startup failure still bars another session until unplug.
+  p.status(0);
+  m.pass(p);
+  m.startOk = false;
+  p.status(kUfp);
+  m.pass(p);
+  p.now += m.rs.debounceMs;
+  check(m.pass(p) == SwitchAction::toHost && !m.hosting() && m.rs.failedThisConnection && m.rs.deadline() == 0,
+        "a failed host start bars the connection and leaves no past deadline");
+  p.now += m.rs.debounceMs;
+  check(m.pass(p) == SwitchAction::none && !m.hosting() && m.rs.deadline() == 0,
+        "after a failed start on the same connection: stays in device mode");
+  p.status(0);
+  m.pass(p);
+  m.startOk = true;
+  p.status(kUfp);
+  enter(p, m, "after detach following a failure, the next plug: host mode");
+
+  // When begin() refuses, RoleSwitch::deadline() must not return a timestamp in the past (no 1 ms spin).
+  {
+    Power rp;
+    Manager rm;
+    rp.link(true);
+    rp.status(kUfp);
+    rm.loan.latched = true;
+    check(rm.pass(rp) == SwitchAction::none && rm.rs.deadline() == rp.now + rm.rs.debounceMs,
+          "before debounce with a latched loan: normal debounce deadline");
+    rp.now += rm.rs.debounceMs;
+    check(rm.pass(rp) == SwitchAction::toHost && !rm.hosting() && rm.rs.failedThisConnection && rm.rs.deadline() == 0,
+          "when begin() refuses: connection barred and deadline is 0 (not in the past)");
+    rp.now += 1;
+    check(rm.pass(rp) == SwitchAction::none && rm.rs.deadline() == 0,
+          "next pass after begin() refusal: no retry and no 1 ms spin");
+  }
+
+  // Failed reclaim after a role swap holds the controller and bars the connection without a past deadline.
+  {
+    Power fp;
+    Manager fm;
+    fp.link(true);
+    fp.status(kUfp);
+    enter(fp, fm, "a UFP before a failed role return: host mode");
+    fm.returnOk = false;
+    fp.status(kDfp);
+    check(fm.pass(fp) == SwitchAction::toDevice && fm.ended == LoanEnd::role && fm.loan.phase == LoanPhase::held &&
+              fm.loan.latched && fm.rs.failedThisConnection && fm.rs.deadline() == 0,
+          "role swap with failed reclaim: controller held, connection barred, deadline 0");
+    fp.status(kUfp);
+    fp.now += fm.rs.debounceMs;
+    check(fm.pass(fp) == SwitchAction::none && !fm.hosting() && fm.rs.deadline() == 0,
+          "same connection after failed role return: no host retry and no past deadline");
+    fp.status(0);
+    fm.pass(fp);
+    fp.status(kUfp);
+    fm.pass(fp);
+    fp.now += fm.rs.debounceMs;
+    check(fm.pass(fp) == SwitchAction::toHost && !fm.hosting() && fm.loan.phase == LoanPhase::held &&
+              fm.rs.failedThisConnection && fm.rs.deadline() == 0,
+          "next plug while controller stays held: begin() refuses and deadline is 0");
+  }
+
+  check(loanEndBars(LoanEnd::timeout) && loanEndBars(LoanEnd::failure) && !loanEndBars(LoanEnd::unplug) && !loanEndBars(LoanEnd::role),
+        "timeout and failure bar the connection; unplug and data-role swap do not");
 }
 
 void testNoUcsi()

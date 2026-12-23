@@ -9,7 +9,6 @@
 //     scratchpads handed over, no interrupt enabled, a No-Op completing with code 1 and its TRB's address, the command ring's link
 //     after a wrap, event ring wrap and ERDP, a wrong completion code and a silent controller reported;
 //   - the ports: power switched on, a connection seen, a USB 2 port reset to enabled + high speed, PED never stored as 1.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../Sm8750Dwc3 xhcihost_host.cpp -o /tmp/xhcihost_host && /tmp/xhcihost_host
 #include "XhciHost.h"
 #include "AppleDmaReadback.h"
 #include <cstdio>

@@ -55,7 +55,9 @@ def kext_version():
                  *(p for p in sources(KEXT) if 'tests' not in p.relative_to(KEXT).parts),
                  *(p for p in sources(shared) if 'tests' not in p.relative_to(shared).parts)]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
-    digest.update(json.dumps(board(), sort_keys=True).encode())
+    own = [f for v in tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['variants']
+           for f in v.get('wifi_firmware', [])]
+    digest.update(json.dumps([board(), own], sort_keys=True).encode())
     return digest.hexdigest()
 
 

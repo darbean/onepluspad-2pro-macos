@@ -54,6 +54,8 @@ SUMS = Path('/opt/erhai/prebuilt.sha256')  # the release's prebuilt archives: SH
 APPLE = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')
 SCAN = 'EFI/DARWIN/scan'   # on the ESP: what an update needs of the installed system's trust (root-inventory.json, ...)
 MARKER = 'scratch.json'   # in the scratch filesystem: the geometry and macOS build it was made for
+# Each read reports progress: at 25 KB/s (#428) 256 KiB takes about 10 s, setup_server's rate window.
+READ = 256 << 10
 BLKZEROOUT = 0x127f
 PUNCH_HOLE = 0x01 | 0x02   # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
 
@@ -157,7 +159,7 @@ def _get(url, destination, progress, sha256=None):
     digest = hashlib.sha256()
     with (open(url, 'rb') if not re.match(r'https?://', str(url)) else urllib.request.urlopen(url, timeout=120)) as stream, \
             open(destination, 'wb') as out:
-        while block := stream.read(4 * MIB):
+        while block := stream.read(READ):
             out.write(block)
             digest.update(block)
             progress.add(len(block))

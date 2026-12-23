@@ -37,6 +37,7 @@
 #include <mach-o/loader.h>
 #include <execinfo.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <thread>
 #include <fcntl.h>
@@ -53,6 +54,7 @@
 #include "OopCompilerHelpers.h"
 #include "AppCompatHelpers.h"
 #include "CommandBufferContract.h"
+#include "FramePacing.h"
 #include <notify.h>
 #include "SurfaceImportCache.h"
 #include "bridge/NativeMetalObjects.h"
@@ -187,6 +189,14 @@ static std::atomic<uint64_t> gBigPassesEnded,gBigPassesWhole,gBigPassesEmpty,gBi
 // Where the time goes on the CPU side of the bridge: pipeline, library and function creation (count, total and slowest, in microseconds), and the
 // last commits with what each held and how long the GPU took (commit to completion).
 static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
+static uint64_t framePacingMachTicks(double seconds) {
+ static const mach_timebase_info_data_t info=[] {mach_timebase_info_data_t value{};mach_timebase_info(&value);return value;}();
+ return nmb_frame_pacing_mach_ticks(seconds,info.numer,info.denom);
+}
+static const NmbFramePacingHooks *framePacingHooks() {
+ static const NmbFramePacingHooks hooks={FPCommandBufferCreated,FPCommandBufferCommitted,FPCommandBufferScheduled,FPCommandBufferCompleted};
+ return &hooks;
+}
 struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
  void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
 static Timed gTimePipeline,gTimeLibrary,gTimeFunction,gTimeEncodeToCommit;
@@ -3303,6 +3313,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
  uint64_t traceNumber;
+ NmbFramePacingCommandBuffer framePacing;
  uint32_t createCpu,createTid,commitCpu,commitTid;
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
  std::vector<WatchedSource> watched;
@@ -5114,16 +5125,18 @@ static char kUserDictionaryKey;
 // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
+ const uint64_t creationTime=mach_absolute_time();
  if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
  if(self){
   traceNumber=++gFrameNumber;createdUs=nowUs();traceCommandThread(createCpu,createTid);
   earlyEligible=onRenderServerThread();
   if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}
   FRONT_STAGE(traceNumber,0,1);
+  framePacing.hooks=framePacingHooks();framePacing.token=(__bridge void *)self;framePacing.completed=false;framePacing.created(creationTime);
  }
  return self;
 }
-- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
+- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);framePacing.complete(0,0);[self disown];nmb_command_buffer_release(_handle);}
 - (void)own:(id)resource {
  const NSUInteger before=_resourceOwners.count;
  [_resourceOwners addObject:resource];
@@ -5447,6 +5460,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
 // The runtime has submitted the work: its scheduling, now or once enough of the queue's earlier work completed (schedpace).
 - (void)didSchedule {
+ framePacing.scheduled(0,0);
  displayhold::end(holdTicket);
  {
   const uint64_t took=nowUs()-self.committedUs;
@@ -5471,6 +5485,10 @@ static void noteSampleBuffers(id attachments,const char *what) {
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
+ if(!self.failedLocally){
+  const double gpuStart=nmb_command_buffer_gpu_time(_handle,false),gpuEnd=nmb_command_buffer_gpu_time(_handle,true);
+  framePacing.complete(framePacingMachTicks(gpuStart),framePacingMachTicks(gpuEnd));
+ }else framePacing.complete(0,0);
  displayhold::abandon(holdTicket);   // a command buffer that never scheduled (a refusal) releases without binding seqno
  schedpace::completed(self);   // its own held scheduling before its completed handlers; the queue's next ones through
  surfacesync::end(surfaceTicket);   // its GPU work is done: a lock of its surfaces waits for it no more
@@ -5570,6 +5588,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
  self.committed=YES;
  self.committedUs=nowUs();
  traceCommandThread(commitCpu,commitTid);
+ framePacing.committed();
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.

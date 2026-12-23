@@ -14,6 +14,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoSession.h"
 #include "VideoLoad.h"
+#include "ZeroPages.h"
 using namespace sm8750video;
 using namespace sm8750video::session;
 static unsigned failures;
@@ -48,7 +49,7 @@ struct Peer {
   struct {uint32_t fsr=0;} rep;
   unsigned watchdogSamples=0,watchdogSeen=0,rxEvents=0;
   std::vector<uint32_t> uc;
-  std::vector<uint8_t> arena;
+  ZeroPages arena;
   std::array<Words,2> inputs;
   std::array<bool,2> inputPending={};
   std::array<Words,64> raws;

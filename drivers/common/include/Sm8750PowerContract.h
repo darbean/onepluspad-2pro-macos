@@ -134,7 +134,9 @@ displayScanout(IOService *dpu)
 inline bool
 llccIslandReady()
 {
-	IOService *a830 = IOService::copyMatchingService(IOService::serviceMatching("Sm8750Gpu"));
+	OSDictionary *matching = IOService::serviceMatching("Sm8750Gpu");
+	IOService *a830 = matching ? IOService::copyMatchingService(matching) : nullptr;
+	OSSafeReleaseNULL(matching);
 	if (a830 == nullptr) {
 		return false;
 	}

@@ -4,14 +4,17 @@
 
   erhai-net scan                           one JSON object per network: ssid, signal (0-4), secure
   erhai-net connect SSID [PSK]
-                                           exit 0 once associated with an address; otherwise print the reason
-                                           (auth, dhcp or timeout) and exit 1
+                                           exit 0 once associated with an address and able to resolve names, by
+                                           the lease's DNS servers or through an HTTP proxy given by address in the
+                                           environment; otherwise print the reason (auth, dhcp, dns or timeout)
+                                           and exit 1
   erhai-net status                         one JSON object: state, ssid, ip
 The radio keeps the firmware's own regulatory domain, as Ubuntu leaves it: on this WCN7860, setting CN cut 5 GHz
 traffic on channel 149 after the join, while the firmware's domain carried it at 80 MHz HE."""
 import argparse
 import email.utils
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -20,9 +23,12 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 CTRL = Path('/run/wpa_supplicant')
 CONF = Path('/run/erhai/wpa_supplicant.conf')
+RESOLV = Path('/run/resolv.conf')   # written by udhcpc.script from the lease
 
 
 def interface():
@@ -130,16 +136,36 @@ def connect(wpa, ssid, psk):
     if subprocess.run(['udhcpc', '-i', wpa.ifname, '-n', '-q', '-f', '-t', '6', '-T', '3', '-s', '/etc/udhcpc.script'],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         sys.exit('dhcp')
+    check_names()
     set_clock()
+
+
+def by_address(url):
+    try:
+        ipaddress.ip_address(urllib.parse.urlsplit(url).hostname or '')
+    except ValueError:
+        return False
+    return True
+
+
+def check_names():
+    """Exit with dns when no name can resolve: the lease named no DNS server, and the requests do not all go to a
+    proxy given by address, which resolves names for them."""
+    proxies = urllib.request.getproxies()
+    if all(by_address(proxies.get(scheme, '')) for scheme in ('http', 'https')):
+        return
+    if not re.search(r'^nameserver\s', RESOLV.read_text() if RESOLV.is_file() else '', re.M):
+        sys.exit('dns')
 
 
 def set_clock():
     """TLS needs the real date, and the PMIC clock without Android's offset may be far behind: take it from an
-    HTTP Date header. It only moves the clock; downloads are still checked by TLS and SHA-256."""
+    HTTP Date header, through the session's proxy if there is one. It only moves the clock; downloads are still
+    checked by TLS and SHA-256."""
+    request = urllib.request.Request('http://connectivitycheck.gstatic.com/generate_204', method='HEAD')
     try:
-        connection = http.client.HTTPConnection('connectivitycheck.gstatic.com', timeout=10)
-        connection.request('HEAD', '/generate_204')
-        stamp = email.utils.parsedate_to_datetime(connection.getresponse().getheader('Date'))
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            stamp = email.utils.parsedate_to_datetime(reply.headers['Date'])
     except (OSError, TypeError, ValueError, http.client.HTTPException):
         return
     if abs(stamp.timestamp() - time.time()) > 60:

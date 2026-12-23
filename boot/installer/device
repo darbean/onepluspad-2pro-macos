@@ -68,11 +68,13 @@ android-archive)
     n=$(sgdisk --print "$DISK" | awk '$NF == "linux_rootfs" {print $1}')
     test -n "$n"
     mount -t ext4 -o ro,noload "$DISK$n" /run/linux
+    trap 'cd /; umount /run/linux 2>/dev/null || :' EXIT
     cd /run/linux/var/lib/erhai/switch/android
     sha256sum -c SHA256SUMS
     for name in boot init_boot vendor_boot; do
         test "$(stat -c %s "$name.img")" = "$(blockdev --getsize64 /dev/disk/by-partlabel/${name}_a)"
     done
+    trap - EXIT
     ;;
 sensors)
     # This tablet's sensor registry and SoC identity, for its sensor pack. persist is mounted

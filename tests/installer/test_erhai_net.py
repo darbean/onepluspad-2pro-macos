@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""erhai-net against a stand-in for wpa_supplicant's control socket, which answers each request at its sender's address."""
+"""erhai-net against a stand-in for wpa_supplicant's control socket, which answers each request at its sender's address,
+and its check that names resolve after the lease."""
 import importlib.machinery
 import importlib.util
+import os
 from pathlib import Path
 import socket
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -39,6 +42,25 @@ class ControlSocket(unittest.TestCase):
             self.assertEqual(wpa.status(), {'wpa_state': 'COMPLETED', 'ssid': 'home', 'ip_address': '10.0.0.2'})
             thread.join(5)
             server.close()
+
+
+class Names(unittest.TestCase):
+    def test_a_lease_without_dns_needs_a_proxy_given_by_address(self):
+        net = load()
+        cases = [('', None, 'dns'), ('', 'http://proxy.lan:7890', 'dns'), ('', 'http://192.168.1.2:7890', None),
+                 ('', 'http://[fd00::2]:7890', None), ('nameserver 192.168.1.1\n', None, None)]
+        with tempfile.TemporaryDirectory() as tmp:
+            net.RESOLV = Path(tmp) / 'resolv.conf'
+            for resolv, proxy, reason in cases:
+                net.RESOLV.write_text(resolv)
+                proxies = {'http_proxy': proxy, 'https_proxy': proxy} if proxy else {}
+                with mock.patch.dict(os.environ, proxies, clear=True):
+                    if reason:
+                        with self.assertRaises(SystemExit, msg=proxy) as stop:
+                            net.check_names()
+                        self.assertEqual(stop.exception.code, reason)
+                    else:
+                        net.check_names()
 
 
 if __name__ == '__main__':

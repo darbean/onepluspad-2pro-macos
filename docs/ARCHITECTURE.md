@@ -177,7 +177,7 @@ macOS 的 AMFI 按信任缓存认定哪些程序属于系统。Mac 上，信任�
 `installer.img` 是 Release 的单独附件，不含 Apple 文件，一段放进 96 MiB 的 `boot_a`（`fastboot boot` 也按 `boot_a` 的大小封装）。由 `tools/installer-build` 生成：
 
 - 内核、设备树和固件取自锁定的一加 Ubuntu 发布版 setup 镜像，显示、触控和 Wi‑Fi 驱动编在内核里；`socinfo` 和 `apfs.ko` 按同一提交的内核源码编译；
-- 用户态是锁定的 Ubuntu arm64 包：BusyBox、分区和文件系统工具（含 mtools）、GNU tar、wpa_supplicant、CA 证书、Python 3.12 和 cryptography、liblzfse；
+- 用户态是锁定的 Ubuntu arm64 包：BusyBox、分区和文件系统工具、GNU tar、wpa_supplicant、CA 证书、Python 3.12 和 cryptography、liblzfse；
 - 触控界面 `erhai-installer-ui`（LVGL，自带屏幕键盘，配色和字体与启动菜单相同）、静态链接的 `mkapfs`、`apfsck`、`macho-inventory`；
 - 安装器要用的本仓源码，放在 `/opt/erhai/src`，路径和仓库相同；本版预构建包的 SHA-256 清单（`/opt/erhai/prebuilt.sha256`）。
 

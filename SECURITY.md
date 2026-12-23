@@ -14,7 +14,7 @@
 - 原生 802.1X 企业 Wi-Fi（WPA2-Enterprise / WPA2-Enterprise-SHA256）在内核 `SET CIPHER_KEY`（`IOC 3`）入口校验调用方为有效平台签名的 `com.apple.eapolclient` 且具备 `com.apple.wlan.authentication` 授权，并将 PMK 交接绑定到其查询过的当前关联代际；驱动仅截取 64 字节 EAP MSK 的前 32 字节（IEEE 802.11 PMK），经 root 独占单客户端内核控制套接字 `org.erhai.driver.Sm8750Wifi.8021x` 单次转发给 `sm8750-wifi-supplicant` 后立即清零内核副本。
 - FileVault 不受支持。系统分区只读和专用分区写入规则是防误写措施，不提供静态数据加密。USB 调试通道及内核日志会暴露系统信息；仅连接可信主机。
 
-`tools/build boot`、`tools/build desktop` 和 `tools/build bundle` 默认保留 USB NCM 网络与内核诊断控制台，并传入 `sm8750-usb-shell=0 sm8750-usb-hid=0` 关闭 USB root shell 和远程 HID 注入（`sm8750-usb-shell` 位于项目映像内，受该启动参数门控）。开发时使用 `--development` 开启 `sm8750-usb-shell=1`、`sm8750-usb-hid=1`、`erhai-touch-inject=1`、`erhai-keyboard-sim=1`，并额外包含 `/usr/local/bin/erhai-bt-probe`；root shell 无认证，仅连接可信主机。
+`tools/build boot`、`tools/build desktop` 和 `tools/build bundle` 默认保留 USB NCM 网络与内核诊断控制台，USB root shell 和远程 HID 注入默认关闭（`sm8750-usb-shell` 位于项目映像内，受启动参数门控）；设备可在 Ubuntu 下用 `boot-switch debug on` 把这组参数写进 ESP 启动菜单的 macOS 项，此后在这台设备上常开，平板上的安装器重装时沿用。开发时使用 `--development` 开启 `sm8750-usb-shell=1`、`sm8750-usb-hid=1`、`erhai-touch-inject=1`、`erhai-keyboard-sim=1`，并额外包含 `/usr/local/bin/erhai-bt-probe`；root shell 无认证，仅连接可信主机。
 
 ## 报告问题
 

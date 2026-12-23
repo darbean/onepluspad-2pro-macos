@@ -399,6 +399,12 @@ Ubuntu kernel
   splash_region. Multi-boot entries are launched by UniXNU.efi from
   linux_rootfs without rewriting boot_a.
 
+ErhaiStatus
+  The menu bar app is ErhaiStatus-1.0.1.zip, a release asset of
+  yzddmr6/ErhaiStatus (BSD-2-Clause-Patent). The build downloads it from the
+  URL and hash in pins/erhaistatus.lock.toml and re-signs the app to add the
+  Accessibility entitlement; the app is otherwise unchanged.
+
 WCN7860 Wi-Fi and macOS network services
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent:
   drivers/soc/wifi holds the WCN7860 driver promoted from
@@ -806,7 +812,7 @@ Installer and installation environment
   the standalone transport, sparse encoder and packaging helpers are original
   BSD-2-Clause-Patent code.
   The generated installation environment includes unmodified Ubuntu arm64
-  packages (BusyBox, GPT fdisk, e2fsprogs, dosfstools, mtools, util-linux,
+  packages (BusyBox, GPT fdisk, e2fsprogs, dosfstools, util-linux,
   GNU tar, wpa_supplicant, CA certificates, Python 3.12,
   python3-cryptography, liblzfse and their runtime libraries), downloaded
   from the URLs and hashes in pins/installer.lock.toml.

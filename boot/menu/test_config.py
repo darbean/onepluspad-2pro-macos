@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host unit tests for boot/menu unixnu.toml generation and updates."""
+import contextlib
+import io
 from pathlib import Path
 import sys
 import tempfile
@@ -11,13 +13,16 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from boot.menu import (  # noqa: E402
+    DEBUG_ARGS,
     DEFAULT_FALLBACK_TIMEOUT,
     DEFAULT_MULTI_TIMEOUT,
     LAYOUTS,
     LinuxEntry,
     MacosEntry,
+    debug_channel,
     generate_unixnu_toml,
     parse_unixnu_toml,
+    set_debug_channel,
     set_default_system,
 )
 from boot.menu.config import main as cli_main  # noqa: E402
@@ -141,6 +146,63 @@ class MenuConfigTests(unittest.TestCase):
 
         custom_fb = parse_unixnu_toml(generate_unixnu_toml(("macos",), fallback_timeout=20))
         self.assertEqual(custom_fb["fallback_timeout"], 20)
+
+    def test_debug_channel_on_and_off_in_place(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                plain = generate_unixnu_toml(LAYOUTS[layout])
+                on = set_debug_channel(plain, True)
+                self.assertFalse(debug_channel(plain))
+                self.assertTrue(debug_channel(on))
+                # The setter writes what generate writes for the same args, and off gives back the menu it started from.
+                self.assertEqual(on, generate_unixnu_toml(LAYOUTS[layout], macos=MacosEntry(args=DEBUG_ARGS)))
+                self.assertEqual(set_debug_channel(on, True), on)
+                self.assertEqual(set_debug_channel(on, False), plain)
+                self.assertEqual(set_debug_channel(plain, False), plain)
+
+        # Other macOS arguments, comments, the default and the other entries stay; a conflicting value of one of the
+        # arguments is not on, and turning the channel on replaces it.
+        initial = generate_unixnu_toml(
+            LAYOUTS["android-linux-macos"], default="linux",
+            macos=MacosEntry(args="-v sm8750-usb-shell=0 erhai-reset-after=180"),
+            linux=LinuxEntry(args="console=tty0 erhai-touch-inject=1"),
+        ) + "# operator note\n"
+        self.assertFalse(debug_channel(initial))
+        on = set_debug_channel(initial, True)
+        self.assertTrue(debug_channel(on))
+        self.assertIn("# operator note\n", on)
+        by_id = {e["id"]: e for e in parse_unixnu_toml(on)["entries"]}
+        self.assertEqual(by_id["macos"]["args"], f"-v erhai-reset-after=180 {DEBUG_ARGS}")
+        self.assertEqual(by_id["linux"]["args"], "console=tty0 erhai-touch-inject=1")
+        self.assertEqual(parse_unixnu_toml(on)["default"], "linux")
+        off = parse_unixnu_toml(set_debug_channel(on, False))
+        self.assertEqual({e["id"]: e for e in off["entries"]}["macos"]["args"], "-v erhai-reset-after=180")
+        self.assertEqual({e["id"]: e for e in off["entries"]}["linux"]["args"], "console=tty0 erhai-touch-inject=1")
+
+        # A menu with no macOS entry cannot turn it on; an args value written over two lines is refused, not rewritten.
+        no_macos = "version = 1\n[boot]\ndefault = \"linux\"\n[[entry]]\nid = \"linux\"\ntype = \"linux\"\n"
+        self.assertFalse(debug_channel(no_macos))
+        self.assertEqual(set_debug_channel(no_macos, False), no_macos)
+        with self.assertRaises(ValueError):
+            set_debug_channel(no_macos, True)
+        multiline = no_macos.replace('id = "linux"\ntype = "linux"', 'id = "macos"\ntype = "xnu"\nargs = """-v\n"""')
+        self.assertFalse(debug_channel(multiline))
+        with self.assertRaises(ValueError):
+            set_debug_channel(multiline, True)
+
+    def test_debug_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "unixnu.toml"
+            self.assertEqual(cli_main(["generate", "--layout", "linux-macos", "-o", str(cfg)]), 0)
+            plain = cfg.read_text()
+            for state, expected in (("on", True), ("on", True), ("off", False)):
+                self.assertEqual(cli_main(["debug", str(cfg), state]), 0)
+                self.assertEqual(debug_channel(cfg.read_text()), expected)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(cli_main(["debug", str(cfg), "status"]), 0)
+                self.assertEqual(out.getvalue(), "on\n" if expected else "off\n")
+            self.assertEqual(cfg.read_text(), plain)
 
     def test_cli_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

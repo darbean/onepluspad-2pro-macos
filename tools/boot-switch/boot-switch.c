@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Boot switcher and boot-guard helper:
- *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu|fastboot>, clear-attempts, dump, boot-stage
- *   macOS: next <macos|linux|android|menu|fastboot>, clear-attempts
+ *   Linux: list, default <macos|linux|android>, debug <on|off|status>, next <macos|linux|android|menu|fastboot>,
+ *          clear-attempts, dump, boot-stage
+ *   macOS: next <macos|linux|android|menu|fastboot>, clear-attempts (debug only says where it is set)
  *
  * The one-shot request uses `boot/stage0/handoff.h` and the boot guard counters
  * `boot/guard/boot_guard.h`: on Linux through the PMIC SDAM2 nvmem sysfs and the
@@ -54,10 +55,13 @@ static void usage(FILE *out)
 {
 #ifdef __APPLE__
     fprintf(out, "usage:\n  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot]\n"
-                 "  boot-switch clear-attempts\n");
+                 "  boot-switch clear-attempts\n"
+                 "The USB debug channel is set in the boot menu on the ESP: from Ubuntu (boot-switch debug) or at installation.\n");
 #else
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
+                 "  boot-switch debug <on|off|status> [--config FILE]\n"
+                 "      macOS's USB debug channel from its next start: an unauthenticated root shell and input injection\n"
                  "  boot-switch next <macos|linux|android|menu|fastboot> [--no-reboot] [--mailbox-file FILE] [--nvram-file FILE]\n"
                  "  boot-switch clear-attempts [--nvram-file FILE]\n"
                  "  boot-switch dump [--mailbox-file FILE] [--nvram-file FILE]\n"
@@ -87,11 +91,11 @@ static int parse_cli(int argc, char **argv, struct cli_opts *o)
     o->cmd = argv[1];
     int i = 2;
 #ifdef __linux__
-    int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "default") == 0;
+    int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "default") == 0 || strcmp(o->cmd, "debug") == 0;
     int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0 || strcmp(o->cmd, "list") == 0 ||
                       strcmp(o->cmd, "dump") == 0 || strcmp(o->cmd, "boot-stage") == 0;
 #else
-    int need_target = strcmp(o->cmd, "next") == 0;
+    int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "debug") == 0;
     int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0;
 #endif
     if (need_target) {
@@ -225,14 +229,9 @@ static int check_target_installed(unsigned target_id, const char *canonical)
     return 0;
 }
 
-static int run_config_py(int is_write, const char *toml_path, const char *target_os, int have_inv, stage0_u32 inv_mask)
+/* config.py CMD TOML [ARG] [--installed LIST]: list, default OS, or debug on|off|status. */
+static int run_config_py(const char *cmd, const char *toml_path, const char *arg, int have_inv, stage0_u32 inv_mask)
 {
-    const char *canonical = NULL;
-    unsigned id = 0;
-    if (is_write && (parse_target(target_os, &canonical, &id) != 0 || !stage0_id_is_os(id))) {
-        fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", target_os);
-        return -1;
-    }
     char script[PATH_MAX] = "/usr/lib/erhai/boot-switch/config.py";
     if (getenv("PKEXEC_UID") == NULL) {
         const char *env = getenv("BOOT_SWITCH_CONFIG_PY");
@@ -249,17 +248,15 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
         }
     }
     char installed_csv[32];
-    if (!is_write && have_inv) {
+    char *args[8] = { "/usr/bin/python3", script, (char *)cmd, (char *)toml_path };
+    int n = 4;
+    if (arg) args[n++] = (char *)arg;
+    if (have_inv) {
         format_installed_csv(inv_mask, installed_csv, sizeof(installed_csv));
-        char *args[] = {
-            "/usr/bin/python3", script, "list", (char *)toml_path, "--installed", installed_csv, NULL
-        };
-        return run_argv(args);
+        args[n++] = "--installed";
+        args[n++] = installed_csv;
     }
-    char *args[] = {
-        "/usr/bin/python3", script, is_write ? "default" : "list",
-        (char *)toml_path, (char *)canonical, NULL
-    };
+    args[n] = NULL;
     return run_argv(args);
 }
 
@@ -310,7 +307,7 @@ static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out,
     return found;
 }
 
-static int linux_esp_config_op(int is_write, const char *target_os, int have_inv, stage0_u32 inv_mask)
+static int linux_esp_config_op(int is_write, const char *cmd, const char *arg, int have_inv, stage0_u32 inv_mask)
 {
     char part_dev[PATH_MAX], mnt[PATH_MAX], toml_path[PATH_MAX];
     if (resolve_verified_esp_device(part_dev, sizeof(part_dev)) != 0) return -1;
@@ -329,7 +326,7 @@ static int linux_esp_config_op(int is_write, const char *target_os, int have_inv
     }
     int tn = snprintf(toml_path, sizeof(toml_path), "%s/EFI/UniXNU/unixnu.toml", mnt);
     int rc = (tn > 0 && (size_t)tn < sizeof(toml_path))
-        ? run_config_py(is_write, toml_path, target_os, have_inv, inv_mask) : -1;
+        ? run_config_py(cmd, toml_path, arg, have_inv, inv_mask) : -1;
     if (is_write) sync();
     if (mounted_temp && umount2(mnt, 0) == 0) rmdir(mnt);
     return rc;
@@ -662,8 +659,8 @@ int main(int argc, char **argv)
         int inv = read_installed_os(&inv_mask);
         if (inv < 0) return 1;
         int rc = opts.config_path
-            ? run_config_py(0, opts.config_path, NULL, inv > 0, inv_mask)
-            : linux_esp_config_op(0, NULL, inv > 0, inv_mask);
+            ? run_config_py("list", opts.config_path, NULL, inv > 0, inv_mask)
+            : linux_esp_config_op(0, "list", NULL, inv > 0, inv_mask);
         return rc == 0 ? 0 : 1;
     }
     if (strcmp(opts.cmd, "default") == 0) {
@@ -675,11 +672,29 @@ int main(int argc, char **argv)
         }
         if (check_target_installed(target_id, canonical) != 0) return 1;
         int rc = opts.config_path
-            ? run_config_py(1, opts.config_path, canonical, 0, 0)
-            : linux_esp_config_op(1, canonical, 0, 0);
+            ? run_config_py("default", opts.config_path, canonical, 0, 0)
+            : linux_esp_config_op(1, "default", canonical, 0, 0);
         return rc == 0 ? 0 : 1;
     }
 #endif
+
+    if (strcmp(opts.cmd, "debug") == 0) {
+        int is_write = strcmp(opts.target, "on") == 0 || strcmp(opts.target, "off") == 0;
+        if (!is_write && strcmp(opts.target, "status") != 0) {
+            fprintf(stderr, "boot-switch: debug takes on, off or status\n");
+            return 2;
+        }
+#ifdef __linux__
+        int rc = opts.config_path
+            ? run_config_py("debug", opts.config_path, opts.target, 0, 0)
+            : linux_esp_config_op(is_write, "debug", opts.target, 0, 0);
+        return rc == 0 ? 0 : 1;
+#else
+        fprintf(stderr, "boot-switch: the USB debug channel is set in the boot menu on the ESP, which macOS cannot reach: "
+                        "change it from Ubuntu (boot-switch debug %s) or at installation\n", opts.target);
+        return 1;
+#endif
+    }
 
     if (strcmp(opts.cmd, "next") == 0) {
         const char *canonical = NULL;

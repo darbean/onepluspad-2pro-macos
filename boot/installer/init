@@ -79,6 +79,13 @@ echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
 echo 100 >"$g/configs/c.1/MaxPower"
 mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+# Bind once the Type-C stack has registered the host: UCSI sets the cable orientation, and with it the USB-SS switch,
+# before it registers the partner. Switching it under a bound gadget drops the SuperSpeed link, so the host would see
+# the installer twice and lose the serial port it opened first. Without a cable there is no partner and no host.
+i=0
+until [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
+    i=$((i+1)); sleep 1
+done
 set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
 # The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no

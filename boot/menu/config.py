@@ -35,6 +35,10 @@ LAYOUTS = {
 }
 EXT4_DRIVER_PATH = "/EFI/UniXNU/Ext4Dxe.efi"
 LINUX_BOOT_DIR = "/boot/erhai"
+# The USB debug channel (SECURITY.md): each argument defaults to 0 and a release BOOT.BIN carries none, so a device has the
+# channel only when its own menu's macOS entry adds them.
+DEBUG_ARGS = "sm8750-usb-shell=1 sm8750-usb-hid=1 erhai-touch-inject=1 erhai-keyboard-sim=1"
+_DEBUG_KEYS = frozenset(token.split("=", 1)[0] for token in DEBUG_ARGS.split())
 
 
 @dataclass(frozen=True)
@@ -251,6 +255,69 @@ def set_default_system(text: str, system_id: str) -> str:
     return updated
 
 
+_ARGS_LINE_RE = re.compile(r'^(\s*args\s*=\s*)(?:"(?:\\.|[^"\\])*"|\'[^\']*\')(\s*(?:#.*)?)$')
+_MACOS_ID_RE = re.compile(r'^\s*id\s*=\s*(?:"macos"|\'macos\')\s*(?:#.*)?$')
+
+
+def _macos_entry(doc: dict) -> dict | None:
+    return next((e for e in doc.get("entry") or [] if isinstance(e, dict) and e.get("id") == "macos"), None)
+
+
+def _debug_tokens(args: str) -> list[str]:
+    return [token for token in args.split() if token.split("=", 1)[0] in _DEBUG_KEYS]
+
+
+def debug_channel(text: str) -> bool:
+    """Whether the macOS entry of unixnu.toml turns the USB debug channel on: its args hold DEBUG_ARGS and no other value
+    of the same arguments."""
+    entry = _macos_entry(tomllib.loads(text))
+    return entry is not None and sorted(_debug_tokens(entry.get("args", ""))) == sorted(DEBUG_ARGS.split())
+
+
+def set_debug_channel(text: str, on: bool) -> str:
+    """Turn the USB debug channel on or off in place in the macOS entry's args of unixnu.toml; its other arguments and the
+    rest of the file stay as they are."""
+    doc = tomllib.loads(text)
+    entry = _macos_entry(doc)
+    if entry is None:
+        if on:
+            raise ValueError("unixnu.toml has no macOS entry")
+        return text
+    args = entry.get("args", "")
+    if debug_channel(text) == on and (on or not _debug_tokens(args)):
+        return text
+    value = " ".join([t for t in args.split() if t.split("=", 1)[0] not in _DEBUG_KEYS] + (DEBUG_ARGS.split() if on else []))
+
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.lstrip().startswith("[")] + [len(lines)]
+    block = next(((first, end) for first, end in zip(headers, headers[1:])
+                  if lines[first].strip() == "[[entry]]" and any(_MACOS_ID_RE.match(l) for l in lines[first + 1:end])), None)
+    if block is None:
+        raise ValueError('Expected an [[entry]] with id = "macos" in unixnu.toml')
+    first, end = block
+    at = next((i for i in range(first + 1, end) if re.match(r"\s*args\s*=", lines[i])), None)
+    if at is not None:
+        match = _ARGS_LINE_RE.match(lines[at].rstrip("\r\n"))
+        if match is None:
+            raise ValueError("Expected the macOS entry's args as a one-line string in unixnu.toml")
+        newline = lines[at][len(lines[at].rstrip("\r\n")):]
+        lines[at:at + 1] = [f"{match[1]}{_toml_quote(value, 'macos.args')}{match[2]}{newline}"] if value else []
+    else:
+        last = max(i for i in range(first, end) if lines[i].strip())
+        if not lines[last].endswith("\n"):
+            lines[last] += "\n"
+        lines.insert(last + 1, f"args = {_toml_quote(value, 'macos.args')}\n")
+    updated = "".join(lines)
+
+    if value:
+        entry["args"] = value
+    else:
+        entry.pop("args", None)
+    if tomllib.loads(updated) != doc:
+        raise ValueError("Could not change the macOS entry's args in place in unixnu.toml")
+    return updated
+
+
 def _write_atomic(path: Path, content: str) -> None:
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -288,6 +355,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     sdef = sub.add_parser("default", help="update the persistent default OS in unixnu.toml")
     sdef.add_argument("config", type=Path)
     sdef.add_argument("system", help="installed OS ID (macos, linux, android)")
+
+    sdbg = sub.add_parser("debug", help="turn the USB debug channel on or off in the macOS entry, or show whether it is on")
+    sdbg.add_argument("config", type=Path)
+    sdbg.add_argument("state", choices=("on", "off", "status"))
 
     args = parser.parse_args(argv)
     if args.cmd == "generate":
@@ -327,6 +398,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "default":
         updated = set_default_system(args.config.read_text(encoding="utf-8"), args.system)
         _write_atomic(args.config, updated)
+        return 0
+
+    if args.cmd == "debug":
+        text = args.config.read_text(encoding="utf-8")
+        if args.state == "status":
+            print("on" if debug_channel(text) else "off")
+        else:
+            updated = set_debug_channel(text, args.state == "on")
+            if updated != text:
+                _write_atomic(args.config, updated)
         return 0
 
     return 1

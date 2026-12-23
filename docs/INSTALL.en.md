@@ -34,7 +34,7 @@ If slot B is active (common on a tablet that has taken a system update), do not 
 | Computer | Windows, macOS or Linux; it only runs `fastboot boot` once |
 | Programs | `fastboot` from Google's [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) |
 | Connection | A USB-C data cable |
-| Network | A Wi‑Fi network with internet access (open, WPA2 or WPA3 Personal). Installation downloads about 13 GiB. The Wi‑Fi screen states how much this installation downloads |
+| Network | A Wi‑Fi network with internet access (open, WPA2 or WPA3 Personal). The tablet downloads this release's prebuilt archives and `installer.img` from GitHub (`github.com`, `objects.githubusercontent.com`), about 120 MiB, and the system files from Apple (`updates.cdn-apple.com`), about 13 GiB. The Wi‑Fi screen states how much this installation downloads. For networks that cannot reach GitHub, see [The tablet cannot reach GitHub or downloads slowly](FAQ.en.md#what-if-the-tablet-cannot-reach-github-or-downloads-slowly) |
 | Charger | Connected throughout the installation |
 
 ### Entering fastboot
@@ -143,7 +143,7 @@ The environment `fastboot boot installer.img` starts offers the same options.
 
 ### Updating on the tablet
 
-A new version with the same macOS version is installed on the tablet: open the boot menu at power-on (hold a volume key on the macOS-only layout) and choose "Install and update", or run `fastboot boot` on the new version's `installer.img` from a computer. Then choose "Update to N", join Wi‑Fi and hold to start.
+A new version with the same macOS version is installed on the tablet: run `fastboot boot` on the new version's `installer.img` from a computer, choose "Update to N", join Wi‑Fi and hold to start. "Install and update" in the boot menu starts the installation environment of the installed version: it reinstalls macOS, restores Android or carries on an interrupted operation, and cannot move to a new version.
 
 The update downloads only the one Apple file the kernel collection needs and this version's prebuilt archives, and builds the new boot payload in memory:
 
@@ -187,7 +187,7 @@ In macOS or Ubuntu, run:
 sudo boot-switch next linux
 ```
 
-Replace `linux` with `macos`, `android` or `menu` (stop at the menu). The command records a one-time boot request in the PMIC and restarts at once; with `--no-reboot` it waits for you to restart. It does not write `boot_a`. The macOS status bar menu also has buttons to restart into Ubuntu or Android.
+Replace `linux` with `macos`, `android` or `menu` (stop at the menu). The command records a one-time boot request in the PMIC and restarts at once; with `--no-reboot` it waits for you to restart. It does not write `boot_a`. The macOS menu bar panel also has buttons to restart into Ubuntu or Android.
 
 ### Layouts with Linux: Ubuntu
 

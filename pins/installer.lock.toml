@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Ubuntu 24.04 (noble) release-pocket arm64 packages of the installer environment: BusyBox, partitioning,
-# filesystems (with mtools), GNU tar, Wi-Fi, Python 3.12 with cryptography, LZFSE, and the libraries they load.
+# filesystems, GNU tar, Wi-Fi, Python 3.12 with cryptography, LZFSE, and the libraries they load.
 
 [[deb]]
 name = "busybox-static"
@@ -323,13 +323,6 @@ version = "1.5.5+dfsg2-2build1"
 url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1_arm64.deb"
 filename = "libzstd1_1.5.5+dfsg2-2build1_arm64.deb"
 sha256 = "98568129024af1a71702d5a13f2e01c53afd5e2c3f71b2ee97fdd9a19cd97eda"
-
-[[deb]]
-name = "mtools"
-version = "4.0.43-1build1"
-url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/m/mtools/mtools_4.0.43-1build1_arm64.deb"
-filename = "mtools_4.0.43-1build1_arm64.deb"
-sha256 = "1bf45bf9a414fb2f95820b51cf714d734e1b6a6de12ff1915c8bf0627b33a4a1"
 
 [[deb]]
 name = "mount"

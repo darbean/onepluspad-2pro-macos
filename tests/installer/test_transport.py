@@ -229,6 +229,8 @@ class TransportTest(unittest.TestCase):
             fake_server.write_text(server_text)
             fake_server.chmod(0o755)
 
+            partner = root / 'port0-partner'
+            partner.mkdir()
             m1, s1 = pty.openpty()
             m2, s2 = pty.openpty()
             tty_node = root / 'ttyGS0'
@@ -240,6 +242,7 @@ class TransportTest(unittest.TestCase):
                 'USB_PRODUCT=0x0104\n'
                 + tail.replace('/sys/kernel/config/usb_gadget/erhai-installer', str(gadget))
                       .replace('/sys/class/udc/*', f'{root}/udc/*')
+                      .replace('/sys/class/typec/port0-partner', str(partner))
                       .replace('/run/erhai/abl-cmdline', str(cmdline))
                       .replace('/dev/ttyGS0', str(tty_node))
             )

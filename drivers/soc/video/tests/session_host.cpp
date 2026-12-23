@@ -14,6 +14,7 @@
 #include "VideoSession.h"
 #include "VideoArena.h"
 #include "vt/Sm8750VideoVTContract.h"
+#include "ZeroPages.h"
 using namespace sm8750video;
 using namespace sm8750video::session;
 static unsigned failures = 0;
@@ -90,10 +91,10 @@ struct Peer {
   CodecGeometry hg;
   std::vector<std::vector<uint32_t>> properties, subscriptions;
   std::vector<uint32_t> uc;
-  std::vector<uint8_t> arena;
+  ZeroPages arena;
   std::vector<std::vector<uint32_t>> raws, pendingReleases;
   std::vector<uint32_t> traceTypes, comvSizes, comvCounts, headers, packets;
-  Peer() : uc(kUcBytes / 4), arena(kAvcArenaBytes, 0)
+  Peer() : uc(kUcBytes / 4), arena(kAvcArenaBytes)
   {
     mem.uc = uc.data();
     dma.arena = arena.data();

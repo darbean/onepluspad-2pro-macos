@@ -3,6 +3,32 @@
 
 [中文](CHANGELOG.md)
 
+## 0.14.1
+
+2026-12-22
+
+This release mainly fixes installation: a clean installation on the tablet no longer stops at the partition step as it did in 0.14.0, and reinstalling on a three-system layout or on a tablet whose battery cannot be read carries on. It also merges 16 community pull requests: Night Shift takes effect, the camera app previews smoothly, and the seams of scaled display modes are corrected again. Upgrading from `0.14.0` is under "Upgrading" at the end.
+
+- **Clean installation**: a clean installation on the tablet no longer stops at "Partition" with `Error converting to codepage 850`. The formatter in the installation environment lacked a character set module; the one used now carries its own table, and building the environment makes a real file system with the same arguments (#421). Thanks to @yangjh0127, and to @zhangkezhou and @tangyang666 for tracing it.
+- **Reinstalling macOS beside Linux**: on a tablet without a backup of the original Android, "Reinstall macOS" no longer stops at "Check device"; "Restore Android" is unavailable there and the rest works as usual (#426, #457). Thanks to @Ayuilos.
+- **Custom Linux partitions**: the installation environment takes a Linux system partition of any size from the partition table. Thanks to @linux0922. `tools/build bundle --linux-gib` may be below 68, to build an upgrade for a tablet laid out by 0.13 or earlier (64 + 1 GiB) (#508).
+- **Tablets whose battery cannot be read**: the installation environment no longer stops at its first screen with `can't concat NoneType to bytes` when the battery cannot be read (#444). Thanks to @ailab-1029 for tracing it.
+- **The computer route**: the installation environment appears on the computer once the USB-C connection has settled, instead of twice in a row with the serial port lost; the tablet's own interface and the computer use separate mount points, and the tablet does not start an installation while a computer is working on it (#443). Thanks to @Edward73021 for the detailed records.
+- **Network during installation**: the Wi‑Fi screen takes an HTTP proxy, which every download then uses, and says so at once when there is no DNS (#423). The download speed is that of the last 10 seconds (#428). Thanks to @Ayuilos.
+- **Wi‑Fi on OnePlus Pad 3**: the driver accepts each model's own radio board file, so OPD2415 finds and joins networks (#512). Thanks to @apoBank for tracing it. The maintainer has no such device and has not verified it on one.
+- **GPU**: an OPD2413 whose device tree lists both chip numbers completes GPU initialization and reaches the desktop. Thanks to @zeroerik.
+- **Night Shift**: Night Shift applies to the whole screen and stays after the display sleeps and wakes. The driver knew only two display pipes and this panel uses four, so the setting changed nothing on screen. Thanks to @tangyang666, and to @EthanSmith888 for verifying it on a device.
+- **Scaled display**: at scales other than 200 %, the four display pipes share one continuous sampling grid, so letter strokes no longer shift where two pipes meet (#289). Thanks to @tangyang666.
+- **Camera app**: the camera app and the system camera share one image pipeline and render the same colors; in the author's measurements the front preview goes from about 8 to 30 frames per second and the rear from about 6 to 30, with no dropped frames. Thanks to @wuyi-levard.
+- **Choosing an access point**: when a network has several 5 GHz access points, the strongest is joined first; when the signal weakens, a scan runs early so that the system can switch. Thanks to @FAYER-0610.
+- **USB**: the tablet returns to host mode after an external device swaps data roles within one connection, with no need to replug. Thanks to @Ayuilos.
+- **Touch and sensors**: the touch and sensor drivers act on notifications from the display and the keyboard cover instead of looking for them on a timer. Thanks to @wuyi-levard.
+- **Performance HUD**: the Metal performance HUD shows the real GPU time, which was always 0. Thanks to @minjeg.
+- **Status bar**: the status bar is now an app of its own, [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus), with a rearranged panel and new quick controls: auto-rotate, keep awake, and reversed scrolling for the mouse and the trackpad separately.
+- **Tests**: a set of display, USB, DisplayPort and GPU host tests that ran nowhere is repaired and registered, and the tests that need the macOS SDK run automatically on macOS. Thanks to @wuyi-levard, @Ayuilos and @yang904529242-bit.
+
+**Upgrading**: from `0.14.0`, `fastboot boot` this version's `installer.img` and choose "Update" on the welcome screen; your files and settings stay. "Install and update" in the boot menu is the installation environment of the installed version, so updating to this version needs the new `installer.img`. From `0.13.x`, build a bundle from this version's source on a computer and run `tools/install update`; see [Building: upgrading from a computer](docs/BUILD.en.md#upgrading-from-a-computer).
+
 ## 0.14.0
 
 2026-12-20

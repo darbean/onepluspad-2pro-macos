@@ -10,7 +10,6 @@ import re
 import runpy
 import struct
 import sys
-import tempfile
 import tomllib
 
 DEFAULT_USER = 'erhai'
@@ -24,6 +23,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
 # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
 # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
 PROJECT_MOUNTS = (
+    'Library/Application Support/ErhaiStatus',
     'Library/Application Support/onepluspad-2pro-macos',
     'Library/Firmware/Adreno830',
     'Library/Firmware/Sm8750Video',
@@ -204,6 +204,9 @@ def desktop_recipe(output, recipe, work, development=False):
     add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
     add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
     add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
+    # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
+    add(PROJECT / 'boards/erhai/status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
+    add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)

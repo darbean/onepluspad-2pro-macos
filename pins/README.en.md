@@ -7,6 +7,7 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 
 - [apple.lock.toml](apple.lock.toml)
 - [audio.lock.toml](audio.lock.toml)
+- [erhaistatus.lock.toml](erhaistatus.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
 - [image-tools.lock.toml](image-tools.lock.toml)
 - [installer.lock.toml](installer.lock.toml)
@@ -22,6 +23,8 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 
 The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies; metal2vulkan and the Rust nightly toolchain are pinned independently in metal2vulkan.lock.toml. native-metal.lock.toml pins the source tree of the default `NativeAdrenoMetal.bundle` (UniXNU/NativeMetal PR #93) and the Mesa compiler commit it uses.
+
+erhaistatus.lock.toml pins the release of [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus), the menu bar app; the build re-signs it with rcodesign and adds the Accessibility entitlement.
 
 stock-license-status.lock.toml lists every bundled stock member, including the panel brightness XML, with its redistribution status. Unknown permission is not a license grant.
 

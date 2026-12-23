@@ -32,6 +32,7 @@ SOURCES = ('VERSION', 'NOTICE', 'LICENSE', 'LICENSES', 'pins', 'boards', 'boot/m
            'drivers/soc/usb/host/tooling/k27')
 # Driver metadata and notices the on-tablet assembly reads, as file name patterns under drivers/.
 DRIVER_FILES = ('*.json', 'ORIGIN.toml', 'LICENSE', 'NOTICE', 'NOTICE.md')
+LAYOUT = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
 PRODUCT_CACHE = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
 # Python stdlib parts an installer never imports.
 STDLIB_DROP = ('test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'pydoc_data', 'unittest',
@@ -43,11 +44,10 @@ PROGRAMS = {
     'usr/sbin/losetup': 'losetup', 'usr/sbin/blkdiscard': 'blkdiscard',
     'usr/sbin/blkid': 'blkid', 'usr/sbin/wipefs': 'wipefs', 'usr/bin/lsblk': 'lsblk', 'usr/bin/mountpoint': 'mountpoint',
     'usr/bin/zstd': 'zstd', 'usr/bin/cpio': 'cpio',
-    'usr/sbin/wpa_supplicant': 'wpa_supplicant', 'usr/bin/mtools': 'mtools', 'usr/bin/tar': 'tar',
+    'usr/sbin/wpa_supplicant': 'wpa_supplicant', 'usr/bin/tar': 'tar',
     'usr/bin/unshare': 'unshare',
 }
 LINKS = {'mkfs.ext4': 'mke2fs', 'fsck.ext4': 'e2fsck', 'mkfs.vfat': 'mkfs.fat', 'unzstd': 'zstd',
-         'mformat': 'mtools', 'mcopy': 'mtools', 'mdir': 'mtools', 'mmd': 'mtools', 'mdel': 'mtools',
          'python3': '../usr/bin/python3.12', 'python3.12': '../usr/bin/python3.12'}
 APPLETS = ('sh mount umount mkdir ln cat sed head tail tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip '
            'sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod readlink ls ip udhcpc date chown du '
@@ -69,7 +69,7 @@ PROBES = {
     'wipefs': (['--version'], 'util-linux'), 'lsblk': (['--version'], 'util-linux'),
     'mountpoint': (['--version'], 'util-linux'), 'unshare': (['--version'], 'util-linux'),
     'zstd': (['--version'], 'Zstandard'), 'cpio': (['--version'], 'GNU cpio'),
-    'wpa_supplicant': (['-v'], 'wpa_supplicant v2'), 'mtools': (['--version'], 'GNU mtools'),
+    'wpa_supplicant': (['-v'], 'wpa_supplicant v2'),
     'tar': (['--version'], 'GNU tar'), 'mkapfs': (['-v'], 'mkapfs '), 'apfsck': (['-v'], 'apfsck '),
     'macho-inventory': (['/tmp'], 'inventory: 0 files'), 'erhai-installer-ui': (['--help'], 'usage: erhai-installer-ui'),
     'reboot-bootloader': None,   # it only restarts the machine it runs on
@@ -164,7 +164,7 @@ def runnable(root):
 def smoke(root, qemu, cache, jobs):
     """Run the image's arm64 user space on this host under qemu-user, ROOT standing for /: Python loads the installer
     (PYTHON_CHECK), every script of the environment starts through its own interpreter line (Python ones print --help,
-    shell ones parse with -n), every program prints its version or usage (PROBES). qemu-user does not follow an exec
+    shell ones parse with -n), every program prints its version or usage (PROBES), mkfs.fat makes an ESP. qemu-user does not follow an exec
     into another arm64 program, so env's lookup of its program is done here, as env does it on PATH. CACHE holds
     Python's compiled modules across the runs, outside the image."""
     env = {'PATH': '/bin:/usr/bin', 'LC_ALL': 'C', 'HOME': '/tmp', 'PYTHONPYCACHEPREFIX': str(cache)}
@@ -208,6 +208,15 @@ def smoke(root, qemu, cache, jobs):
         if text not in out:
             return f'{name} {" ".join(args)}: exits {code} without "{text}": {out.strip()[-300:]}'
 
+    def formats(_):
+        # A program that prints its version may still miss a file it works with (#421: mformat without iconv's CP850).
+        with tempfile.NamedTemporaryFile() as scratch:
+            scratch.truncate(1 << 30)
+            program, *args = LAYOUT['mkfs_esp'](8, scratch.name)
+            code, out = run('usr/sbin/' + program, *args)
+        if code:
+            return f'{program}: no ESP, exits {code}: {out.strip()[-300:]}'
+
     def loads(_):
         code, out = run('usr/bin/python3.12', '-c', PYTHON_CHECK)
         if code:
@@ -222,7 +231,7 @@ def smoke(root, qemu, cache, jobs):
     programs = [p for d in ('bin', 'opt/erhai/bin', 'opt/erhai/ui') for p in sorted((root / d).iterdir())
                 if p.is_file() and not p.is_symlink() and starts_with(p, b'\x7fELF')] + [root / s for s in PROGRAMS]
     with ThreadPoolExecutor(jobs) as pool:
-        runs = [pool.submit(loads, None), *(pool.submit(script, p) for p in scripts),
+        runs = [pool.submit(loads, None), pool.submit(formats, None), *(pool.submit(script, p) for p in scripts),
                 *(pool.submit(program, p) for p in programs)]
         problems = [p for p in (r.result() for r in runs) if p]
     if problems:

@@ -151,7 +151,9 @@ def validate(table):
          'userdata identity or start differs')
     for a, b in zip(table.parts, table.parts[1:]):
         need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
-    need(table.parts[-1].last <= table.last, 'Partition exceeds the disk')
+    last = table.parts[-1]
+    need(last.first <= last.last, 'Overlapping or out-of-order partitions')
+    need(last.last <= table.last, 'Partition exceeds the disk')
     tail = table.parts[15:]
     names = [p.name for p in tail]
     if not tail:
@@ -169,8 +171,6 @@ def validate(table):
         need(part.first % ALIGN == 0, f'Unaligned {part.name}')
         if i:
             need(part.first == tail[i-1].last + 1, 'Gaps in system allocation')
-    if names[0] == 'linux_rootfs':
-        need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
     if 'macos_esp' in names:
         need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
         need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
@@ -205,8 +205,8 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     if 'linux' in LAYOUT_SYSTEMS[layout]:
         root_blocks = CFG['linux_root_gib'] * GIB // SECTOR
         if linux_gib is not None:
-            need(isinstance(linux_gib, int) and linux_gib >= CFG['linux_root_gib'] + 8,
-                 f'linux-gib must be at least {CFG["linux_root_gib"] + 8} GiB')
+            need(isinstance(linux_gib, int) and linux_gib > CFG['linux_root_gib'],
+                 f'linux-gib must be more than the {CFG["linux_root_gib"]} GiB of linux_rootfs')
             linux_blocks = align(linux_gib * GIB // SECTOR)
         else:
             linux_blocks = ((table.last + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
@@ -263,6 +263,12 @@ def show(table):
     print('Number  First LBA      Last LBA       Bytes           Name')
     for p in table.parts:
         print(f'{p.number:6}  {p.first:13}  {p.last:13}  {p.size:14}  {p.name}')
+
+
+def mkfs_esp(first, device):
+    """The command that makes a fresh macos_esp on DEVICE, the partition starting at sector FIRST."""
+    return ['mkfs.fat', '-F', '32', '-S', str(SECTOR), '-s', '1', '-g', '1/1', '-h', str(first), '-n', 'MACOS_ESP',
+            str(device)]
 
 
 def macos_bytes(layout, *, model=DEFAULT_MODEL, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):

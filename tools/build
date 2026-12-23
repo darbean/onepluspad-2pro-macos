@@ -1237,10 +1237,9 @@ def boot_arguments(output, data, development=False, reset_after=300, boot_args=(
         config = firmware_lock['erhai']
         console = config['ramoops_base'] + config['console_offset']
         args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x}'
-    args += f' sm8750-usb-shell={int(development)} sm8750-usb-hid={int(development)}'
+    # A release leaves the debug channel out, so that a device's own boot menu can turn it on (XNU takes the first value).
     if development:
-        args += ' erhai-touch-inject=1'
-        args += ' erhai-keyboard-sim=1'
+        args += ' ' + runpy.run_path(str(REPO / 'boot/menu/config.py'))['DEBUG_ARGS']
     if reset_after:
         args += f' erhai-reset-after={reset_after}'
     else:
@@ -1758,7 +1757,8 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
                         help='reset after SECONDS (default: 300); 0 enables guarded continuous operation')
-    parser.add_argument('--development', action='store_true', help='enable the unauthenticated USB root shell and remote HID input (boot, desktop, bundle): for a test device only')
+    parser.add_argument('--development', action='store_true', help='turn the USB debug channel (unauthenticated root shell, remote HID input) on in the image, whatever the '
+                        'device\'s boot menu says (boot, desktop, bundle): for a test device only')
     parser.add_argument('--boot-arg', action='append', default=[], metavar='NAME[=VALUE]',
                         help='development boot or desktop: add a kernel boot argument, or replace the default of the same name '
                              '(repeatable)')

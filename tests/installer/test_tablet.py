@@ -14,7 +14,9 @@ import shutil
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
@@ -49,7 +51,7 @@ class Stop(Exception):
 
 class Tablet:
     """A tablet's storage and kernel interfaces as files under ROOT: partitions in dev/, their names in
-    sys/class/block, each ESP's files in espfs/<device>, mounted by a symlink at run/esp."""
+    sys/class/block, each ESP's files in espfs/<device>, mounted by a symlink at tablet.ESP_MOUNT."""
 
     def __init__(self, root, table, boot, aux):
         self.root = Path(root)
@@ -141,12 +143,14 @@ class FakeShell(LocalSerial):
             command = shlex.join(words)
         if command == 'installer-device inspect':
             words_ = t.root.joinpath('proc/cmdline').read_text().strip()
-            mounted = '/dev/sda1 /run/esp vfat rw 0 0\n' if (self.root / 'run/esp').is_symlink() else ''
+            mounted = f'/dev/sda1 {tablet.ESP_MOUNT} vfat rw 0 0\n' if self.path(tablet.ESP_MOUNT).is_symlink() else ''
             return (f'MODEL=OnePlus Pad 2 Pro\nCMDLINE={words_}\nSECTOR=4096\nTABLE\n' + host.captured(t.table) +
                     '\nMOUNTS\nproc /proc proc rw 0 0\n' + mounted)
         if command == 'installer-device boot-info':
             return '\n'.join(f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}'
                              for n in main.TRIPLET)
+        if command == 'installer-device android-archive':
+            raise RuntimeError('mount: mounting /dev/sda16 on /run/linux failed: Invalid argument')
         if command == 'installer-device sensors':
             (self.root / 'run/sensors').mkdir(parents=True, exist_ok=True)
             (self.root / 'run/sensors/persist.tar').write_bytes(host.registry_tar())
@@ -158,7 +162,8 @@ class FakeShell(LocalSerial):
             t.events.append(('next-boot', words[2]))
             return ''
         if words[0] in ('sync', 'mkdir') and words[-1] == tablet.ESP_MOUNT:
-            (self.root / 'run/esp').mkdir(parents=True, exist_ok=True) if not (self.root / 'run/esp').is_symlink() else None
+            if not self.path(tablet.ESP_MOUNT).is_symlink():
+                self.path(tablet.ESP_MOUNT).mkdir(parents=True, exist_ok=True)
             return ''
         if words[0] == 'sync':
             return ''
@@ -181,11 +186,12 @@ class FakeShell(LocalSerial):
             if point.is_symlink():
                 point.unlink()
             return ''
-        if words[0].startswith('MTOOLS_SKIP_CHECK') and words[1] == 'mformat':
-            store = self.esp_store(words[3])
+        if words[0] == 'mkfs.fat':
+            store = self.esp_store(words[-1])
             shutil.rmtree(store, ignore_errors=True)
             store.mkdir()
-            t.events.append(('format', t.name(words[3]), words[words.index('-H') + 1]))
+            t.format_command = words
+            t.events.append(('format', t.name(words[-1]), words[words.index('-h') + 1]))
             return ''
         if words[0] == 'sgdisk' and words[1] == '-i' and words[3] == '/dev/sde':
             return f"Partition GUID code: X\nAttribute flags: {BOOT_FLAGS[int(words[2])]}\n"
@@ -461,8 +467,11 @@ class TabletFlows(unittest.TestCase):
                 self.assertEqual(hosted[0], 'boot_a')
                 self.assertEqual(self.tablet_writes(t), expected)
                 self.assertEqual(t.events[-1], ('reboot',))
-                format_event = next(e for e in t.events if e[0] == 'format')
-                self.assertEqual(format_event[2], str(t.table.part('macos_esp').first))
+                esp = t.table.part('macos_esp')
+                self.assertEqual(t.format_command, [
+                    'mkfs.fat', '-F', '32', '-S', '4096', '-s', '1', '-g', '1/1',
+                    '-h', str(esp.first), '-n', 'MACOS_ESP', f'/dev/sda{esp.number}',
+                ])
 
     def test_region_sets_language_and_time_zone(self):
         t, _ = self.install('android-macos', self.tablet(), events=None)
@@ -531,6 +540,14 @@ class TabletFlows(unittest.TestCase):
                 self.assertEqual(t.table.parts[14:], [replace(p, guid=q.guid) for p, q in
                                                       zip(reference.table.parts[14:], t.table.parts[14:])])
 
+    def test_a_full_install_keeps_the_tablets_debug_channel(self):
+        t, _ = self.install('android-linux-macos')
+        self.assertFalse(main.menu_config.debug_channel(self.esp_files(t)[main.MENU].decode()))
+        store = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}'
+        (store / main.MENU).write_text(main.menu_config.set_debug_channel((store / main.MENU).read_text(), True))
+        self.run_installer(self.installer(t, 'install', 'android-linux-macos', run=1))
+        self.assertTrue(main.menu_config.debug_channel(self.esp_files(t)[main.MENU].decode()))
+
     def test_reinstall_macos_keeps_android_linux_identity_and_backup(self):
         t, _ = self.install('android-linux-macos')
         identity_before = self.esp_files(t)[main.identity.FILE]
@@ -555,6 +572,44 @@ class TabletFlows(unittest.TestCase):
         self.assertEqual(self.tablet_writes(t), ['macos_nvram', MACOS_NAME, 'macos_esp'])
         self.assertNotIn('format', [e[0] for e in t.events])
         self.assertIn('locale = "en_GB"', t.assembly.recipes[-1])
+
+    def test_reinstall_macos_from_computer_linux_layout_without_esp_backup(self):
+        t, _ = self.install('android-linux-macos')
+        identity_before = self.esp_files(t)[main.identity.FILE]
+        store = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}'
+        shutil.rmtree(store / tablet.DIR)
+        table_before = t.table
+        t.events.clear()
+        app = self.installer(t, 'reinstall-macos', None, region='zh_CN')
+        app.put = lambda root, rel, source, put=app.put: (
+            t.events.append(('esp-files',)) if not rel.startswith(tablet.DIR) else None, put(root, rel, source))[1]
+        self.run_installer(app)
+        self.assertEqual(t.table, table_before)
+        files = self.esp_files(t)
+        self.assertEqual(files[main.identity.FILE], identity_before)
+        self.assertIsNone(json.loads(files[tablet.BACKUP + '/backup.json'])['android_source'])
+        self.assertNotIn('restore-android', app.modes())
+        self.assertTrue(HOOK['inspect_hooked_boot'](self.boot_a(t))['have_android'])
+        self.assertEqual(self.tablet_writes(t), ['macos_nvram', MACOS_NAME, 'macos_esp'])
+
+    def test_custom_linux_root_size_preserves_the_installed_layout(self):
+        t, _ = self.install('android-linux-macos')
+        # OPD2413 custom allocation read from GPT, with synthetic GUIDs from the fixture.
+        bounds = [(3617586, 37172017), (37173248, 45561855), (45561856, 66002943),
+                  (66002944, 66265087), (66265088, 66267135), (66267136, 124196858)]
+        table = replace(t.table, parts=t.table.parts[:14] + [
+            replace(part, first=first, last=last)
+            for part, (first, last) in zip(t.table.parts[14:], bounds, strict=True)])
+        t.table = table
+        for mode in ('update', 'reinstall-macos'):
+            with self.subTest(mode=mode):
+                t.events.clear()
+                app = self.installer(t, mode)
+                self.run_installer(app)
+                self.assertEqual(t.table, table)
+                writes = [event for event in t.events if event[0] in ('flash', 'erase', 'assemble', 'format', 'table')]
+                expected = [] if mode == 'update' else [('flash', 'macos_nvram'), ('assemble', MACOS_NAME)]
+                self.assertEqual(writes, expected)
 
     def test_update_is_offered_only_with_the_install_time_scan(self):
         app = tablet.TabletInstaller.__new__(tablet.TabletInstaller)
@@ -646,6 +701,20 @@ class TabletFlows(unittest.TestCase):
         self.assertEqual(fb.variable('unlocked'), 'yes')
 
 
+    def test_unreadable_battery_attributes_leave_the_charge_unknown(self):
+        t = self.tablet()
+        battery = t.root / 'sys/class/power_supply/battery'
+        for name in ('capacity', 'status'):
+            # A read that fails, as battmgr's do while the ADSP is down: the file is there.
+            (battery / name).unlink()
+            (battery / name).mkdir()
+        app = self.installer(t, 'install', 'macos')
+        self.assertEqual(app.power(), (None, False))
+        app.check_power()
+        (t.root / 'sys/class/power_supply/usb/online').write_text('1\n')
+        self.assertEqual(app.power(), (None, True))
+
+
 def collapse(items):
     out = []
     for item in items:
@@ -690,7 +759,7 @@ class Protocol(unittest.TestCase):
         'wifi': {'networks': list, 'connecting': (str, type(None)), 'error': (str, type(None)),
                  'download_gib': (int, float)},
         'confirm': {'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list},
-        'progress': {'percent': int, 'eta_s': int, 'steps': list},
+        'progress': {'percent': int, 'eta_s': (int, type(None)), 'steps': list},
         'done': {'reboot_in': int, 'reserved': list},
         'error': {'step': str, 'detail': str, 'log': (str, type(None))},
     }
@@ -698,7 +767,7 @@ class Protocol(unittest.TestCase):
               'unlocked': bool, 'systems': list}
     IDS = dict(erase={'android_data', 'android_system', 'macos_data', 'linux_data', 'all'},
                step={'check', 'partition', 'download', 'assemble', 'boot'}, reserved={'linux'},
-               state={'pending', 'active', 'done'}, error={'auth', 'dhcp', 'timeout', None},
+               state={'pending', 'active', 'done'}, error={'auth', 'dhcp', 'dns', 'proxy', 'timeout', None},
                mode={'update', 'reinstall-macos', 'install', 'restore-android'})
 
     def check(self, line):
@@ -735,6 +804,8 @@ class Protocol(unittest.TestCase):
                 self.assertIn(step['state'], self.IDS['state'])
                 extra = set(step) - {'id', 'state'}
                 self.assertIn(extra, (set(), {'done_bytes', 'total_bytes', 'rate_bps'}))
+                if extra:
+                    self.assertIsInstance(step['rate_bps'], (int, type(None)))
         elif screen == 'error':
             self.assertIn(message['step'], self.IDS['step'])
         return message
@@ -861,6 +932,16 @@ class Protocol(unittest.TestCase):
         self.assertIn('HTTP 404', error['detail'])
         server.handle(dict(action='back'))
         self.assertEqual(json.loads(sent[-1])['screen'], 'confirm')
+        # A computer that drives the tablet over USB keeps this side from writing.
+        driven = shell.path(setup.HOST)
+        driven.touch()
+        before = list(t.events)
+        server.handle(dict(action='confirm'))
+        server.worker.join()
+        self.assertEqual((json.loads(sent[-1])['screen'], t.events), ('error', before))
+        self.assertIn('over USB', json.loads(sent[-1])['detail'])
+        server.handle(dict(action='back'))
+        driven.unlink()
         server.handle(dict(action='confirm'))
         server.worker.join()
         self.assertEqual((json.loads(sent[-1])['screen'], json.loads(sent[-1])['reserved']), ('done', []))
@@ -870,6 +951,57 @@ class Protocol(unittest.TestCase):
         for line in sent:
             self.check(line)
 
+
+class ProgressRate(unittest.TestCase):
+    """The download rate and remaining time the progress screen shows."""
+
+    TOTAL = 13 << 30
+
+    def setUp(self):
+        self.now, self.done = 1000.0, 0
+        patch = mock.patch.object(setup, 'time', types.SimpleNamespace(monotonic=lambda: self.now))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.progress = setup.Progress(setup.STEPS['install'], {})
+        self.progress.activate('download')
+
+    def receive(self, seconds, rate):
+        for _ in range(seconds):
+            self.now += 1
+            self.done += int(rate)
+            self.progress.update('download', self.done, self.TOTAL)
+
+    def shown(self):
+        message = self.progress.message()
+        return next(s for s in message['steps'] if s['id'] == 'download')['rate_bps'], message['eta_s']
+
+    def test_a_fast_window_after_a_slow_start_shows_the_fast_rate(self):
+        self.receive(600, 25e3)
+        self.receive(setup.RATE_WINDOW, 40e6)
+        rate, eta = self.shown()
+        self.assertEqual(rate, 40_000_000)
+        later = sum(setup.NOMINAL_BYTES[n] for n in ('assemble', 'boot')) / setup.WRITE_RATE
+        self.assertAlmostEqual(eta, (self.TOTAL - self.done) / 40e6 + later, delta=1)
+
+    def test_a_stall_longer_than_the_window_shows_zero_and_no_remaining_time(self):
+        self.receive(30, 40e6)
+        self.now += setup.RATE_WINDOW + 1
+        self.assertEqual(self.shown(), (0, None))
+
+    def test_no_byte_yet_shows_no_rate(self):
+        self.now += 1
+        self.assertEqual(self.shown(), (None, None))
+
+    def test_a_local_step_between_its_coarse_stages_keeps_its_remaining_time(self):
+        self.receive(30, 40e6)
+        self.progress.activate('assemble')
+        total = setup.NOMINAL_BYTES['assemble']
+        self.now += 60
+        self.progress.update('assemble', total // 8, total)
+        self.now += 30
+        eta = self.progress.message()['eta_s']
+        later = setup.NOMINAL_BYTES['boot'] / setup.WRITE_RATE
+        self.assertAlmostEqual(eta, (total - total // 8) / (total // 8 / 90) + later, delta=2)
 
 
 if __name__ == '__main__':
