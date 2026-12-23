@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Link and sign the native Metal bundle and compile its firmware loader and probe."""
+import hashlib
 import os
 from pathlib import Path
 import plistlib
+import runpy
+import struct
 import subprocess
 import sys
 
@@ -27,6 +30,26 @@ def link(target, objects, flags):
         '-syslibroot', SDK, *flags, '-o', target, *objects)
 
 
+def validate_air(directory):
+    # air_cache.cpp serialize_entry: first 96 header bytes and payload are checksummed together.
+    entries = 0
+    for path in directory.rglob('*'):
+        if path.is_symlink():
+            raise ValueError(f'unexpected AIR symlink: {path}')
+        if path.is_dir():
+            continue
+        data = path.read_bytes()
+        key = data[64:96].hex()
+        if (len(data) <= 128 or path != directory / key[:2] / key[2:4] / (key + '.nmir3')
+                or struct.unpack_from('<5I', data) != (0x43414D4E, 12, 6, 0x44050001, len(data) - 128)
+                or hashlib.sha256(data[:96] + data[128:]).digest() != data[96:128]):
+            raise ValueError(f'invalid A830 AIR entry: {path}')
+        entries += 1
+    if not entries:
+        raise ValueError('QuartzCore produced no A830 AIR entries')
+    return entries
+
+
 def main():
     GFX.mkdir(exist_ok=True)
     template = GFX / 'template/NativeAdrenoMetal.bundle/Contents'
@@ -39,6 +62,12 @@ def main():
     plugin = NATIVE_METAL / 'NativeAdrenoMetal'
     if not plugin.is_file():
         raise FileNotFoundError(plugin)
+    if 'ERHAI_AIR_WORK' in os.environ:
+        work = Path(os.environ['ERHAI_AIR_WORK'])
+        seed = template / 'Resources/air-cache'
+        native = runpy.run_path(str(PROJECT / 'tools/build-support/native-metal.py'))
+        native['seed_air'](work / 'mesa', work / 'default.metallib', seed)
+        print(f'QuartzCore A830 AIR seed: {validate_air(seed)} entries')
     run(sys.executable, USERLAND / 'metal/prepare-bundle.py', template.parent, plugin,
         GFX / 'NativeAdrenoMetal.bundle', '--signer', SIGNER)
 

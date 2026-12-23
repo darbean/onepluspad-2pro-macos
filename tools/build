@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import os
+import plistlib
 import re
 import runpy
 from pathlib import Path
@@ -1378,13 +1379,17 @@ def native_metal(output, inputs, *, image=None):
                      lambda image: compile_native_metal(output, inputs, image))
 
 
+def prepare_native_mesa(inputs, source):
+    pin = tomllib.loads((REPO / 'pins/native-metal.lock.toml').read_text())
+    reset_checkout('mesa-native', pin['mesa'], inputs, source)
+    run('git', '-C', source, 'apply', REPO / 'tools/native-metal/ir3-spill-oom.patch')
+
+
 def compile_native_metal(output, inputs, image):
     directory = output / 'native-metal'
     directory.mkdir(parents=True, exist_ok=True)
     (directory / 'NativeAdrenoMetal').unlink(missing_ok=True)
-    pin = tomllib.loads((REPO / 'pins/native-metal.lock.toml').read_text())
-    reset_checkout('mesa-native', pin['mesa'], inputs, directory / 'mesa')
-    run('git', '-C', directory / 'mesa', 'apply', REPO / 'tools/native-metal/ir3-spill-oom.patch')
+    prepare_native_mesa(inputs, directory / 'mesa')
     sdk = ensure_mac_sdk(output, inputs)
     # Mount the pinned SDK and optional offline Rust toolchain read-only instead of copying them on every rebuild.
     mounts = ['-v', f'{sdk}:/macos-sdk:ro']
@@ -1440,7 +1445,7 @@ def graphics_image(tag, *, required=False):
     return image
 
 
-def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
+def graphics_compile(output, inputs, script, image, *, builtin_pack=None, air_work=None):
     (output / 'turnip').mkdir(parents=True, exist_ok=True)
     sdk = ensure_mac_sdk(output, inputs)
     shared_tmp = output / 'graphics-tmp'
@@ -1461,6 +1466,8 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
         partial.write_bytes(builtin_pack)
         partial.replace(staged)
         command.append('--builtin-pack=/build/turnip/' + name)
+    if air_work is not None:
+        docker += ['-e', f'ERHAI_AIR_WORK=/build/{air_work.name}']
     run(*docker, image, *command)
 
 
@@ -1589,7 +1596,74 @@ def _graphics_cache_items(output):
     ]
 
 
+def quartz_library(root):
+    library = root / 'System/Library'
+    version = plistlib.loads((library / 'CoreServices/SystemVersion.plist').read_bytes())
+    if version['ProductBuildVersion'] != PIN['desktop_collection']['build']:
+        raise ValueError('AIR input must match the pinned macOS build')
+    path = (library / 'Frameworks/QuartzCore.framework/Resources/default.metallib').resolve(strict=True)
+    if not path.is_relative_to(root.resolve()) or not path.is_file():
+        raise ValueError('QuartzCore metallib must be inside the selected system root')
+    return path
+
+
+def private_graphics_digest(output):
+    """Bind the local stamp to every signed bundle member, both helpers and file modes."""
+    items = _graphics_cache_items(output)
+    bundle = items[0][1] / 'Contents'
+    required = ['MacOS/NativeAdrenoMetal', 'Info.plist', 'Resources/gpu-build.json', '_CodeSignature/CodeResources']
+    if not all((bundle / rel).is_file() for rel in required) or not any((bundle / 'Resources/air-cache').rglob('*.nmir3')):
+        return None
+    state = hashlib.sha256()
+    for path in [p for _, p in items[1:]] + sorted(items[0][1].rglob('*')):
+        if path.is_symlink():
+            return None
+        if path.is_dir() and (bundle in path.parents or path == bundle):
+            continue
+        if not path.is_file() or not path.stat().st_size:
+            return None
+        state.update(path.relative_to(output).as_posix().encode() + b'\0')
+        state.update(f'{path.stat().st_mode}:{digest(path)}'.encode())
+    return state.hexdigest()
+
+
+def private_graphics(output, inputs, root):
+    # Never restore or publish a seeded bundle via graphics_product. Reuse only the unseeded native binary.
+    library = quartz_library(root)
+    image = graphics_image(container_image(inputs, output), required=True)
+    native_metal(output, inputs, image=image)
+    stamp = output / 'graphics.inputs.sha256'
+    key = graphics_versions(image=image)['graphics']
+    identity = f"private-air:{key}:{PIN['desktop_collection']['build']}:{digest(library)}"
+    if stamp.is_file():
+        previous, _, saved = stamp.read_text().partition('\n')
+        if previous == identity and saved == private_graphics_digest(output):
+            return
+    stamp.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix='air-', dir=output) as tmp:
+        work = Path(tmp)
+        staged = work / 'default.metallib'
+        shutil.copyfile(library, staged)
+        if not identity.endswith(':' + digest(staged)):
+            raise ValueError('QuartzCore changed while staging AIR inputs')
+        prepare_native_mesa(inputs, work / 'mesa')
+        if (output / 'graphics').exists():
+            shutil.rmtree(output / 'graphics')
+        graphics_compile(output, inputs, 'graphics.py', image, air_work=work)
+    sealed = private_graphics_digest(output)
+    if not sealed:
+        raise ValueError('incomplete private graphics output')
+    stamp.write_text(identity + '\n' + sealed)
+
+
 def graphics(output, inputs):
+    if root := os.environ.get('ERHAI_AIR_OS_ROOT'):
+        return private_graphics(output, inputs, Path(root))
+    stamp = output / 'graphics.inputs.sha256'
+    if stamp.is_file() and stamp.read_text().startswith('private-air:'):
+        stamp.unlink()
+        if (output / 'graphics').exists():
+            shutil.rmtree(output / 'graphics')
     builtin_pack = read_builtin_pack()
 
     def build(image):
@@ -1844,6 +1918,8 @@ def main():
         parser.error('--prebuilt cannot be combined with --development (prebuilt archives exclude development probes; use --from-source --development)')
     if (args.prebuilt is not None or args.target == 'prebuilt') and os.environ.get('TU_BUILTIN_PACK'):
         parser.error('TU_BUILTIN_PACK cannot be combined with prebuilt releases; unset it or use --from-source')
+    if (args.prebuilt is not None or args.target == 'prebuilt') and os.environ.get('ERHAI_AIR_OS_ROOT'):
+        parser.error('private AIR inputs require a source build and cannot be distributed')
     if args.dist is not None and args.target != 'prebuilt':
         parser.error('--dist requires prebuilt')
     if args.target == 'prebuilt' and args.dist is None:
