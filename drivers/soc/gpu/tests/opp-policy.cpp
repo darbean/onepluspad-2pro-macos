@@ -81,6 +81,60 @@ static void testFastDown()
     adreno830_dcvs_set_ceiling(0);
 }
 
+static void testAdaptiveDeadlineBoost()
+{
+    constexpr uint64_t Ms=1000000ull;
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=2;c.initialBus=2;c.wakeBoostKhz=0;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    initBin2(power,recovery,dcvs,c);
+    dcvs.serviceTick(gEnv.now);
+    auto miss=[&]() {
+        gOps.retired=gOps.lastSubmitted;
+        ++gOps.lastSubmitted;
+        dcvs.noteSubmit();
+        dcvs.noteFenceDeadline(gOps.lastSubmitted,gEnv.now+Ms);
+        dcvs.serviceTick(gEnv.now);
+    };
+    miss();miss();
+    CHECK(dcvs.khz(dcvs.level())==1050000);
+    adreno830_dcvs_set_deadline_boost(2);
+    adreno830_dcvs_set_deadline_boost(3);
+    CHECK(adreno830_dcvs_deadline_boost_mode()==2);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==2);
+    gEnv.now+=Ms;
+    miss();miss();
+    CHECK(dcvs.khz(dcvs.level())==525000 && dcvs.bus()==6);
+    // A new busy sample raises policy during the hold, without another deadline.
+    gOps.retired=gOps.lastSubmitted;
+    gHw.busyTicks+=uint64_t(A830_XO_HZ)*16*600/1000000;
+    gEnv.now+=15*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.policyLevel()>2 && dcvs.deadlineBoostActive(gEnv.now));
+    CHECK(dcvs.level()==dcvs.levelAtLeast(2*dcvs.khz(dcvs.policyLevel())));
+    gEnv.now+=Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==dcvs.policyLevel());
+    CHECK(dcvs.bus()==dcvs.busOf(dcvs.level()));
+
+    adreno830_dcvs_set_ceiling(342000);
+    miss();
+    CHECK(dcvs.khz(dcvs.level())<=342000);
+    adreno830_dcvs_set_ceiling(0);
+    // A rapid round trip invalidates both the hold and a queued request.
+    dcvs.noteFenceDeadline(gOps.lastSubmitted,gEnv.now+Ms);
+    adreno830_dcvs_set_deadline_boost(0);
+    adreno830_dcvs_set_deadline_boost(2);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+    miss();
+    CHECK(dcvs.deadlineBoostActive(gEnv.now));
+    adreno830_dcvs_set_deadline_boost(1);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+}
+
 static void testDeadlineBoost()
 {
     constexpr uint64_t Ms=1000000ull;
@@ -174,9 +228,9 @@ static void testDeadlineBoost()
     dcvs.noteFenceDeadline(2,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==6 && dcvs.bus()==6);
-    CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
+    CHECK(adreno830_dcvs_deadline_boost_mode()==1);
     adreno830_dcvs_set_deadline_boost(0);
-    CHECK(adreno830_dcvs_deadline_boost_enabled()==0);
+    CHECK(adreno830_dcvs_deadline_boost_mode()==0);
     dcvs.serviceTick(gEnv.now);
     CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==dcvs.policyLevel() && dcvs.bus()==dcvs.busOf(dcvs.level()));
     const uint32_t boostsBefore=dcvs.stats().deadlineBoosts;
@@ -184,7 +238,7 @@ static void testDeadlineBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==boostsBefore && !dcvs.deadlineBoostActive(gEnv.now));
     adreno830_dcvs_set_deadline_boost(1);
-    CHECK(adreno830_dcvs_deadline_boost_enabled()==1);
+    CHECK(adreno830_dcvs_deadline_boost_mode()==1);
 
     // 8. The external ceiling (the thermal control's) still caps the deadline boost.
     adreno830_dcvs_set_ceiling(160000);
@@ -581,6 +635,7 @@ int main()
     testSlumberAfterFailure();
     testThermalVoteRounding();
     testDeadlineBoost();
+    testAdaptiveDeadlineBoost();
     testIdleExitWindow();
     testHangcheckAlignment();
     testInputPrewakeAndBoost();

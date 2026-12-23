@@ -156,10 +156,9 @@ public:
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
     /* Display fence deadline (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): non-blocking, lock-free.
      * If `fence` has not retired by `deadlineNs - deadlineLeadMs`, double the clock and raise bus to bus-max for
-     * `deadlineBoostHoldMs`, then hand back to normal DCVS. */
+     * `deadlineBoostHoldMs` in mode 1. Mode 2 tracks twice the governor policy for 16 ms. */
     void noteFenceDeadline(uint32_t fence,uint64_t deadlineNs);
-    void setDeadlineBoostEnabled(bool enabled);
-    bool deadlineBoostEnabled() const {return __atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;}
+    void noteDeadlineModeChange();
     bool deadlineBoostActive(uint64_t now) const {return deadlineBoostUntil_ && now<deadlineBoostUntil_;}
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (sm8750-gpu-boost). Requests
@@ -267,13 +266,13 @@ private:
     uint64_t underrunAt_=0;
     bool busMax_=false,floorRaised_=false;
     /* fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost) */
-    struct DeadlineInboxSlot {uint32_t state;uint32_t fence;uint64_t triggerNs;};
+    struct DeadlineInboxSlot {uint32_t state,control,fence;uint64_t triggerNs;};
     struct DeadlineEntry {uint32_t fence;uint64_t triggerNs;bool active;};
     static constexpr unsigned kDeadlineInboxSize=8;
     static constexpr unsigned kDeadlinePendingMax=4;
     DeadlineInboxSlot deadlineInbox_[kDeadlineInboxSize]={};
     DeadlineEntry deadlines_[kDeadlinePendingMax]={};
-    uint32_t deadlineBoostEnabled_=1;
+    uint32_t deadlineControlSeen_=0;
     uint64_t deadlineBoostUntil_=0;
     uint8_t deadlineBoostLevel_=0;
     bool deadlineBoostActive_=false;
@@ -285,8 +284,8 @@ extern "C" {
 void adreno830_dcvs_vsync(void);                   /* each panel TE */
 void adreno830_dcvs_late_frame(uint32_t late_us);
 void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns);
-void adreno830_dcvs_set_deadline_boost(uint32_t enabled);
-uint32_t adreno830_dcvs_deadline_boost_enabled(void);
+void adreno830_dcvs_set_deadline_boost(uint32_t mode);
+uint32_t adreno830_dcvs_deadline_boost_mode(void);
 A830Dcvs *adreno830_dcvs_controller(void);
 uint32_t adreno830_dcvs_idle(void);
 /* sm8750-gpu-boost (Sm8750GpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch

@@ -1900,10 +1900,10 @@ extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 namespace {
 int sysctlGpuDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
-  int value = int(adreno830_dcvs_deadline_boost_enabled());
+  int value = int(adreno830_dcvs_deadline_boost_mode());
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
-  if (value != 0 && value != 1) return EINVAL;
+  if (value < 0 || value > 2) return EINVAL;
   adreno830_dcvs_set_deadline_boost(uint32_t(value));
   return 0;
 }
@@ -1913,7 +1913,7 @@ void registerGpuDeadlineBoost()
   oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
   oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   oid.oid_name = "sm8750_gpu_deadline_boost"; oid.oid_handler = sysctlGpuDeadlineBoost; oid.oid_fmt = "I";
-  oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
+  oid.oid_descr = "Display fence deadline boost (0 off, 1 original, 2 adaptive)";
   oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
 }
 }  // namespace
@@ -2165,7 +2165,7 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
     const uint64_t deadlineAbs = uint64_t(uintptr_t(param2));
     if (!fence) return kIOReturnSuccess;
     if (!deadlineAbs) return kIOReturnBadArgument;
-    if (!adreno830_dcvs_deadline_boost_enabled()) return kIOReturnSuccess;
+    if (!adreno830_dcvs_deadline_boost_mode()) return kIOReturnSuccess;
     uint64_t deadlineNs = 0;
     absolutetime_to_nanoseconds(deadlineAbs, &deadlineNs);
     adreno830_dcvs_fence_deadline(fence, deadlineNs);

@@ -20,7 +20,10 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
-uint32_t gDeadlineBoostEnabled=1;
+// Keep f1009af's sm8750_gpu_deadline_boost default. Two low bits encode the three modes.
+// The remaining bits distinguish a rapid 2 -> 0 -> 2 between service ticks.
+uint32_t gDeadlineControl=1;
+constexpr uint32_t DeadlineModeMask=3;
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 #endif
@@ -78,7 +81,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
     for(auto &slot:deadlineInbox_)slot={};
     for(auto &entry:deadlines_)entry={};
-    deadlineBoostEnabled_=1;deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+    deadlineControlSeen_=__atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE);
+    deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
     {
@@ -121,8 +125,6 @@ IOReturn A830Dcvs::start()
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
     if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
-    if(!__atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE))
-        __atomic_store_n(&deadlineBoostEnabled_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
     started_=true;
     if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
@@ -240,13 +242,15 @@ void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RE
 void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
 {
     if(!initialized_ || !fence || !deadlineNs)return;
-    if(!__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE))return;
+    const uint32_t control=__atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE);
+    if(!(control&DeadlineModeMask))return;
     if(fencePassed(power_->retiredSeqno(),fence))return;
     const uint64_t lead=ms(config_.deadlineLeadMs);
     const uint64_t triggerNs=deadlineNs>lead?deadlineNs-lead:0;
     for(unsigned i=0;i<kDeadlineInboxSize;++i) {
         uint32_t expected=0;
         if(__atomic_compare_exchange_n(&deadlineInbox_[i].state,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+            deadlineInbox_[i].control=control;
             deadlineInbox_[i].fence=fence;
             deadlineInbox_[i].triggerNs=triggerNs;
             __atomic_store_n(&deadlineInbox_[i].state,2u,__ATOMIC_RELEASE);
@@ -267,9 +271,8 @@ void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
     env_.wake(env_.context);
 }
 
-void A830Dcvs::setDeadlineBoostEnabled(bool enabled)
+void A830Dcvs::noteDeadlineModeChange()
 {
-    __atomic_store_n(&deadlineBoostEnabled_,enabled?1u:0u,__ATOMIC_RELEASE);
     if(initialized_)env_.wake(env_.context);
 }
 
@@ -632,15 +635,12 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
 
 void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
 {
-    *nextTrigger=0;
-    const bool enabled=__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;
-    if(!enabled) {
-        for(unsigned i=0;i<kDeadlineInboxSize;++i)
-            if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
-                __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
+    const uint32_t control=__atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE);
+    const uint32_t mode=control&DeadlineModeMask;
+    if(control!=deadlineControlSeen_) {
+        deadlineControlSeen_=control;
         for(auto &entry:deadlines_)entry={};
         deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
-        return;
     }
     if(deadlineBoostActive_ && now>=deadlineBoostUntil_) {
         const uint8_t expiredFrom=deadlineBoostLevel_;
@@ -660,10 +660,17 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
     const uint32_t retired=power_->retiredSeqno();
     for(unsigned i=0;i<kDeadlineInboxSize;++i) {
         if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)!=2u)continue;
+        const uint32_t queued=deadlineInbox_[i].control;
+        // The mode may have changed after the tick started. Leave a newly published fence
+        // for the next tick instead of consuming it under an older control snapshot.
+        if(queued!=control && __atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE)!=control) {
+            *nextTrigger=now;
+            return;
+        }
         const uint32_t fence=deadlineInbox_[i].fence;
         const uint64_t triggerNs=deadlineInbox_[i].triggerNs;
         __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
-        if(fencePassed(retired,fence))continue;
+        if(queued!=control || fencePassed(retired,fence))continue;
         int match=-1,freeSlot=-1,latestSlot=-1;
         for(unsigned j=0;j<kDeadlinePendingMax;++j) {
             if(deadlines_[j].active && fencePassed(retired,deadlines_[j].fence))deadlines_[j].active=false;
@@ -696,16 +703,19 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
             earliest=deadlines_[j].triggerNs;
         }
     }
-    if(triggered && config_.governor) {
-        /* Double from wantedLevel(now, includeWake=false) so transient non-input wakeBoost is not ratcheted
-         * by an idle repaint landing inside deadlineLeadMs, while policy, floor, touchBoost, lateLevel,
-         * requestBoost, and prior deadlineBoost all escalate on the first missed deadline. */
-        const uint8_t baseLevel=wantedLevel(now,false);
+    *nextTrigger=earliest;
+    const bool adaptive=mode==2;
+    if(config_.governor && (triggered || (adaptive && deadlineBoostActive_))) {
+        // Only the original mode compounds boosts. Track policy changes during an adaptive hold
+        // without extending its expiry. Independent floors still apply in steer().
+        const uint8_t baseLevel=adaptive?policy_:wantedLevel(now,false);
         const uint64_t doubledKhz=uint64_t(khz(baseLevel))*2u;
         const uint32_t targetKhz=doubledKhz>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubledKhz);
         const uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
-        deadlineBoostLevel_=max8(deadlineBoostActive_?deadlineBoostLevel_:uint8_t(0),boost);
-        deadlineBoostUntil_=now+ms(config_.deadlineBoostHoldMs);
+        deadlineBoostLevel_=adaptive?boost:max8(deadlineBoostLevel_,boost);
+        if(!triggered)return;
+        // Trial hold below the measured 25 ms median inter-fire gap. Only a new fire renews it.
+        deadlineBoostUntil_=now+ms(adaptive?16u:config_.deadlineBoostHoldMs);
         deadlineBoostActive_=true;
         ++stats_.deadlineBoosts;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
@@ -719,7 +729,6 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         (void)triggerFence;
 #endif
     }
-    *nextTrigger=earliest;
 }
 
 void A830Dcvs::steer(uint64_t now)
@@ -917,17 +926,20 @@ extern "C" void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_n
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFenceDeadline(fence,deadline_ns);
 }
 
-extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t enabled)
+extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t mode)
 {
-    const uint32_t on=enabled?1u:0u;
-    __atomic_store_n(&gDeadlineBoostEnabled,on,__ATOMIC_RELEASE);
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->setDeadlineBoostEnabled(on!=0);
+    if(mode>2)return;
+    uint32_t old=__atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE);
+    do {
+        if((old&DeadlineModeMask)==mode)return;
+    } while(!__atomic_compare_exchange_n(&gDeadlineControl,&old,((old&~DeadlineModeMask)+4u)|mode,
+                                        false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE));
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteDeadlineModeChange();
 }
 
-extern "C" uint32_t adreno830_dcvs_deadline_boost_enabled(void)
+extern "C" uint32_t adreno830_dcvs_deadline_boost_mode(void)
 {
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->deadlineBoostEnabled()?1u:0u;
-    return __atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE)&DeadlineModeMask;
 }
 
 extern "C" A830Dcvs *adreno830_dcvs_controller(void)
