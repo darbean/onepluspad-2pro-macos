@@ -208,7 +208,7 @@ Native build inputs
   1ec39241a3648ed18024d6434dc8797c32e93d82.
 
   The default NativeAdrenoMetal.bundle is built from userland/nativemetal,
-  the tree of BapiGso/NativeMetal df29d2109623b82307a6229b786ccaa94a845273
+  the tree of BapiGso/NativeMetal ca89f821cd940d85d262c0519d8d6be5bba02abf
   (UniXNU/NativeMetal pull request #93, BSD-2-Clause-Patent), pinned in
   pins/native-metal.lock.toml, with SPDX .license sidecars added for files
   that carry no header in the upstream tree. Its AIR -> NIR -> IR3 compiler

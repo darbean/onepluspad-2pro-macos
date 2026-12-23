@@ -2,7 +2,7 @@
 # NativeMetal A830 (BapiGso PR #93) integration notes
 
 `userland/nativemetal` is the unmodified source of [UniXNU/NativeMetal PR #93](https://github.com/UniXNU/NativeMetal/pull/93)
-(`BapiGso:feat/a830`, commit `df29d2109623b82307a6229b786ccaa94a845273`): the A8XX PM4 emitter, the direct
+(`BapiGso:feat/a830`, commit `ca89f821cd940d85d262c0519d8d6be5bba02abf`): the A8XX PM4 emitter, the direct
 transport for this repository's `Sm8750Gpu` ABI v2 (`Sm8750Gpu` kext unchanged), the A830 Linux RAM lab and
 `nm-gpubench`.
 

@@ -169,6 +169,21 @@ uint32_t vsc_max_draws_limit(uint32_t chip_id) {
     return lim;
 }
 
+// Draws a multi-tile (>=3 active tiles) GMEM pass needs before HW VSC binning is worth its ~10 us pass.
+// Without VSC every tile loads, replays and stores even when no draw touches it. WindowServer's glass and
+// backdrop passes on the A830 have only 2-3 draws, so its floor is lower.
+// NATIVE_METAL_A830_VSC_MIN_DRAWS=4 restores the shared floor.
+uint32_t vsc_min_draws_multi_tile(uint32_t chip_id) {
+    if (chip_id != NM_ADRENO830_CHIP_ID) return 4u;
+    static const uint32_t floor_draws = []() -> uint32_t {
+        const char *env = std::getenv("NATIVE_METAL_A830_VSC_MIN_DRAWS");
+        if (!env || env[0] == '\0') return 2u;
+        const unsigned long v = std::strtoul(env, nullptr, 10);
+        return v < 1ul ? 1u : v > 64ul ? 64u : static_cast<uint32_t>(v);
+    }();
+    return floor_draws;
+}
+
 bool a740_vsc_promote_enabled() {
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_A740_VSC_PROMOTE");
@@ -6017,7 +6032,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                         const bool vsc_tile_draw_fit =
                             vsc_indirect_ok &&
                             pass_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
-                            ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
+                            ((gmem_active_tiles >= 3u &&
+                              pass_draw_count >= vsc_min_draws_multi_tile(limits.chip_id)) ||
                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
                         const bool vsc_fb_allowed =
                             !is_fb_fetch_pass ||

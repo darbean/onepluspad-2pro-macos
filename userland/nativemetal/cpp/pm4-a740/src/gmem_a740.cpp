@@ -1592,6 +1592,21 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
+    // The A830's 12 MiB GMEM fits a 3392x2400 BGRA8 target in 4 bins, so a small quad makes the pass load and
+    // store a quarter of the screen. WindowServer layers many small cards on its linear target this way. Halving
+    // the bin lets the empty-bin skip and the scissor clip drop far more of it.
+    // NATIVE_METAL_A830_LINEAR_BIN_DIV=1 restores full-size bins.
+    if (chip_id == NM_ADRENO830_CHIP_ID && rp->color_count == 1u && !rp->has_depth_stencil &&
+        rp->sample_count <= 1u && rp->colors[0].layout == NM_LAYOUT_LINEAR &&
+        rp->colors[0].load_action == NM_LOAD_ACTION_LOAD) {
+        static const uint32_t bin_div = []() -> uint32_t {
+            const char *e = getenv("NATIVE_METAL_A830_LINEAR_BIN_DIV");
+            const unsigned long v = (e && e[0] != '\0') ? std::strtoul(e, nullptr, 10) : 2ul;
+            return v < 1ul ? 1u : v > 32ul ? 32u : static_cast<uint32_t>(v);
+        }();
+        max_pixels /= bin_div;
+    }
+
     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
     // fitting within max_pixels and clamped to per-chip tile_max_w x tile_max_h
     // (A740/A750: 2016 x 2032, A830: 16416 x 16384).

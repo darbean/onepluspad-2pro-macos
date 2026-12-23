@@ -16120,6 +16120,28 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             }
             nm_pm4_a740_result_free(&res8);
             std::printf("PASS: A830 4K GMEM HW-VSC + Concurrent Binning + LRZ + Concurrent Resolve\n");
+
+            // Two draws over >= 3 tiles already bin on the A830 (vsc_min_draws_multi_tile); one does not.
+            if (std::getenv("NATIVE_METAL_A830_VSC_MIN_DRAWS") == nullptr) {
+                for (const uint32_t keep : {2u, 1u}) {
+                    std::vector<NmCommandRecord> few;
+                    uint32_t draws = 0u;
+                    for (const auto &c : cmds8) {
+                        const bool is_draw = c.opcode == NM_CMD_DRAW_PRIMITIVES || c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES;
+                        if (is_draw && draws++ >= keep) continue;
+                        few.push_back(c);
+                    }
+                    assert(draws > keep);
+                    auto few_blob = build_batch(as_gen, few, r8s, {}, {}, pay8);
+                    NmPm4SegmentedResult few_res{};
+                    assert(nm_pm4_a740_emit_batch(few_blob.data(), few_blob.size(), as_gen, &cfg8, &few_res) ==
+                           NM_EMIT_OK);
+                    std::vector<uint32_t> w_few(few_res.words, few_res.words + few_res.word_count);
+                    assert(count_events(w_few, static_cast<uint32_t>(VSC_BINNING_START)) == (keep >= 2u ? 1u : 0u));
+                    nm_pm4_a740_result_free(&few_res);
+                }
+                std::printf("PASS: A830 HW-VSC draw floor (2 draws bin, 1 does not)\n");
+            }
         }
 #endif
     }

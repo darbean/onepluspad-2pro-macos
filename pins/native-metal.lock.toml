@@ -2,7 +2,7 @@
 # Vendored source identity for userland/nativemetal (UniXNU/NativeMetal PR #93, BapiGso:feat/a830).
 [source]
 url = "https://github.com/BapiGso/NativeMetal"
-commit = "df29d2109623b82307a6229b786ccaa94a845273"
+commit = "ca89f821cd940d85d262c0519d8d6be5bba02abf"
 license = "BSD-2-Clause-Patent"
 abi = 2
 
