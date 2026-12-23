@@ -165,6 +165,11 @@ struct CoreLoad {
 
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
 
+struct PrimeSample {
+  uint32_t wall = 0, load = 0, interactive = 0, input = 0;
+  uint64_t work = 0;
+};
+
 class Tracker {
  public:
   static constexpr unsigned kCores = 64;
@@ -309,7 +314,8 @@ class Tracker {
 
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
   // with 25% headroom (get_next_freq) and saturation jump.
-  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz) const
+  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+                   PrimeSample *sample = nullptr) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
@@ -320,7 +326,8 @@ class Tracker {
     const uint32_t wUtil0 = uint32_t(slot & 2047);
     const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
     const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
-    if (wall * 1000u >= kBoostPermille * kSlotOne) return maxKhz;
+    const bool saturated = wall * 1000u >= kBoostPermille * kSlotOne;
+    if (!sample && saturated) return maxKhz;
 
     const uint32_t effCur = curKhz ? curKhz : maxKhz;
     const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
@@ -336,6 +343,13 @@ class Tracker {
       fi = moved > fUtil0 ? moved : fUtil0;
     } else {
       fi = fade(fUtil0, ff);
+    }
+    if (sample) {
+      if (wall > sample->wall) sample->wall = wall;
+      const uint64_t w = uint64_t(effCur) * wall, f = uint64_t(maxKhz) * fi;
+      if (w > sample->work) sample->work = w;
+      if (f > sample->work) sample->work = f;
+      if (saturated) return maxKhz;
     }
     const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
     const uint32_t req = wallKhz > fiKhz ? wallKhz : fiKhz;
@@ -370,21 +384,29 @@ class Tracker {
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
   // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
-                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
+                           uint32_t thermalCapKhz = 0, unsigned domain = 0,
+                           PrimeSample *sample = nullptr) const
   {
     uint32_t peak = 0;
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
-      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
+      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, sample);
       if (req > peak) peak = req;
     }
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
+    if (sample) {
+      sample->load = peak;
+      sample->interactive = burstFloor;
+      sample->input = inputFloor;
+    }
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     return effectiveTargetKhz(cap, peak, floorKhz);
   }
 };
+
+#include "Sm8750PrimePolicy.inc"
 
 // The level for a load (permille of the current level's time); 25% headroom as Linux schedutil,
 // a saturated domain goes straight to its fastest level.

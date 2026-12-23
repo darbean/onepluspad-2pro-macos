@@ -620,12 +620,77 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
     }
 }
 
+void testPrimeProfiles()
+{
+    governor::Tracker tr{};
+    tr.halfLife = 32000;
+    governor::PrimePolicy policy{};
+    const uint32_t max = kPrimeOpps[15];
+    const uint64_t mask = 1ULL << 6;
+    for (uint32_t wall = 0; wall <= 1024; ++wall) {
+        const uint64_t now = 1000ULL * (wall + 1);
+        tr.cores[6].slot = (now << 12) | wall;
+        tr.cores[6].fiSlot = (now << 12) | (wall / 2);
+        const auto base = tr.domainDemandKhz(mask, now, max, max, max, 1);
+        CHECK(policy.demand(tr, mask, now, max, max, max, 3) == base);
+        const auto balanced = policy.demand(tr, mask, now, max, max, max, 1);
+        const auto economy = policy.demand(tr, mask, now, max, max, max, 2);
+        CHECK(economy <= balanced && balanced <= base);
+        if (wall == 700) CHECK(economy < balanced && balanced < base);
+        if (wall == 1024) CHECK(economy == max);
+        CHECK(policy.demand(tr, mask, now, max, max, max, 4) <= base);
+    }
+    const uint64_t t = 2000000;
+    tr.boostInput(t, 200000);
+    for (int mode = 1; mode <= 4; ++mode) {
+        CHECK(policy.demand(tr, mask, t, max, max, 2246400, mode) == 2246400);
+        CHECK(policy.demand(tr, mask, t, max, max, max, mode) == 2438400);
+    }
+    int control = 4;
+    const int old = control;
+    policy.select(control, 0);
+    const int fresh = policy.select(control, 4);
+    CHECK(!policy.matches(fresh));
+    CHECK(policy.demand(tr, mask, t, max, max, max, fresh, &control) == 2438400);
+    CHECK(policy.matches(fresh) && policy.samples == 1);
+    CHECK(policy.demand(tr, mask, t, max, max, max, old, &control) == 2438400);
+    CHECK(policy.matches(fresh) && policy.samples == 1);
+    CHECK(policy.enter());
+    CHECK(policy.demand(tr, mask, t, max, max, 1000000, 4) == 1000000);
+    policy.leave();
+
+    governor::PrimeFeedback feedback{};
+    CHECK(feedback.target(1000, 1000, 0) == 920);
+    unsigned active = 0, longest = 0, run = 0;
+    for (uint64_t i = 2; i <= 10001; ++i) {
+        const auto now = i * 1000;
+        feedback.target(now, 1000, i % 64 < 32 ? 1024 : 0);
+        run = now < feedback.until ? run + 1 : 0;
+        if (run) ++active;
+        if (run > longest) longest = run;
+        CHECK(feedback.credit <= 48000);
+    }
+    CHECK(active > 0 && active <= 48 + 1200 && longest <= 16);
+    for (uint64_t i = 10002; i <= 11002; ++i) feedback.target(i * 1000, 1000, 1024);
+    CHECK(feedback.until == 0 && feedback.target(11003000, 1000, 1024) == 800);
+    CHECK(feedback.target(12003000, 1000, 0) == 920);
+
+    governor::CoolingRelease release{};
+    CHECK(release.update(4, 10, true) == 4);
+    CHECK(release.update(0, 20, true) == 4);
+    CHECK(release.update(0, 1019, true) == 4);
+    CHECK(release.update(0, 1020, true) == 3);
+    CHECK(release.update(6, 1021, true) == 6);
+    CHECK(release.update(0, 1022, false) == 0);
+}
+
 #include "registered_callbacks.inc"
 
 }  // namespace
 
 int main()
 {
+    testPrimeProfiles();
     testCpuFullSpeedBelowPassiveTrip();
     testCpuStepsAtPassiveTrip();
     testCpuZonesShareTheCluster();

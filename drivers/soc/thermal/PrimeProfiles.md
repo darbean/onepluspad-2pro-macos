@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Personal SM8750 Prime experiment
+
+Both controls under `kern.erhai_cpu` default to zero. Use the existing governor
+(mode 2). Keep GPU policy and screen brightness fixed. Read both controls
+after changing them. Restore with
+`sudo sysctl kern.erhai_cpu.power_profile=0 kern.erhai_cpu.cooling_hysteresis=0`.
+
+| power_profile | Target utilization / direct jump | Submitted demand |
+|---|---|---|
+| 0 | 80% / 90% | Stock |
+| 1 | 88% / 95% | Balanced |
+| 2 | 92% / 98% | Economy |
+| 3 | Adaptive | Stock, observe candidate only |
+| 4 | Adaptive | Candidate |
+
+These are trial values. The two filters (8 and 64 ms half-lives) sample
+the busiest Prime core's already smoothed wall utilization. Use the economy
+pair below 50% slow load, balanced up to 95%, stock above or during a burst.
+A fast lead of 20 percentage points can reserve 16 ms from a 48 ms bucket
+refilling at about 12%. Rearm within 5 points. This bounds extra headroom,
+not time at maximum frequency. Existing input floors, rise-only quantum
+updates, hardware rate limits and thermal clamps still apply.
+
+Each profile write starts a new run. Wait for the next thermal poll.
+Read `ioreg -rc Sm8750Thermal -d1` and match the mode and generation before
+taking deltas. The cpu1-profile-stats array contains, in order:
+
+1. Mode, evaluated requests, lower proposals, burst samples, proposals at max kHz.
+2. Target per mille, stock load kHz, interactive floor kHz, input floor kHz.
+3. Stock request kHz, suggested kHz, suggested zero-based OPP, run generation.
+
+These count scheduler and poll decisions before commit. Contention and stale
+generation tokens fall back to stock and skip accounting. Modes 3 and 4
+also skip timestamps older than the last feedback update. Compare cpu1-residency-ms,
+current and target kHz, temperatures, frame times and battery energy separately.
+Compare 0 with 3 first, then interleave 0/1/2/4 on repeated scroll, fresh
+content and playback. Include the first second after stopping the gesture.
+Keep cooling_hysteresis at zero during profile comparisons.
+
+Setting cooling_hysteresis to 1 separately delays relaxation of an existing
+Prime cooling vote by one second per level. The board already has temperature
+hysteresis. No trip changes. Test release with synthetic cooling votes in
+thermal-envelope-governor. Do not force thermal trips on the device.

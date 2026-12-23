@@ -282,12 +282,20 @@ void testInputBoost()
     CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
 
     // Thermal ceiling strictly caps input boost.
+    powerProfile = 4;
+    schedState.sched[1].maxLevel = 3;
+    schedState.sched[1].nextLevel = 0;
+    hw.mmio1 = 0;
     schedState.sched[0].maxLevel = 3;
     schedState.sched[0].nextLevel = 0;
     hw.mmio = 0;
     clockNow += 250000;
     boostInputNow();
     CHECK(hw.mmio == perf.levels[3].key);
+    CHECK(hw.mmio1 == prime.levels[3].key);
+    CHECK(frequencyDemand(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], kPrimeOpps[3], 1) == kPrimeOpps[3]);
+    CHECK(primePolicy.matches(powerProfile) && primePolicy.snapshot.input == governor::kInputBoostFloorPrimeKhz);
+    powerProfile = 0;
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==
           perf.levels[3].khz);
 }

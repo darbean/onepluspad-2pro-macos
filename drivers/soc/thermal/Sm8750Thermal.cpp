@@ -47,12 +47,16 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+extern int powerProfile;
+int coolingHysteresis = 0;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_erhai_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
 CPU_CTL(mode, &cpuMode, "0 boot, 1 fixed, 2 schedutil governor");
+CPU_CTL(power_profile, &powerProfile, "Prime: 0 stock, 1 balanced, 2 economy, 3 shadow, 4 adaptive");
+CPU_CTL(cooling_hysteresis, &coolingHysteresis, "Prime: release thermal limits one level per second");
 CPU_CTL(all_clusters, &allClusters, "Allow utility/background thread groups on all CPU clusters");
 CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
 CPU_CTL(fixed1_khz, &fixed1, "Domain 1 fixed kHz; 0 firmware maximum");
@@ -61,6 +65,7 @@ CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
 struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cpu_mode,
     &sysctl__kern_erhai_cpu_fixed0_khz, &sysctl__kern_erhai_cpu_fixed1_khz,
     &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
+    &sysctl__kern_erhai_cpu_power_profile, &sysctl__kern_erhai_cpu_cooling_hysteresis,
     &sysctl__kern_erhai_cpu_all_clusters};
 uint64_t nowUs(void *) {
     uint64_t ns;
@@ -125,12 +130,15 @@ void halt(thread_call_param_t, thread_call_param_t) {
 #include "SchedulerCallbacks.inc"
 int config SYSCTL_HANDLER_ARGS {
     int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
+    if (arg1 == &powerProfile) value &= 7;
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
+    if ((arg1 == &powerProfile && value > 4) || (arg1 == &coolingHysteresis && value > 1)) return EINVAL;
     if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
         return EOPNOTSUPP;
-    __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
+    if (arg1 == &powerProfile) governor::PrimePolicy::select(powerProfile, value);
+    else __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
     return 0;
 }
 void setArray(IOService *service, const char *name, const uint64_t *values, unsigned count) {
@@ -191,6 +199,7 @@ class Sm8750Thermal : public IOService {
     int appliedClassPolicy = -1;
     void applyClassPolicy();
     envelope::Zones zones{};
+    governor::CoolingRelease primeRelease{};
     int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
     int publishedThermalState = -1;
@@ -444,7 +453,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
     const uint32_t reqKhz = (taskDemand && !critical)
-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
+        ? frequencyDemand(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
         : 0;
 
     int status = 0;
@@ -622,7 +631,9 @@ void Sm8750Thermal::poll() {
     uint32_t speedPct = 100u;
     for (unsigned d = 0; d < 2; ++d) {
         if (!domains[d].count) continue;
-        const unsigned state = zones.cdev[d].state;
+        unsigned state = zones.cdev[d].state;
+        if (d == 1)
+            state = primeRelease.update(state, nowMs, __atomic_load_n(&coolingHysteresis, __ATOMIC_RELAXED));
         const unsigned level = envelope::cpuCeilingLevel(domains[d], state);
         scaleCpu(d, level, state, now, false);
         const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[level].khz,
@@ -638,6 +649,20 @@ void Sm8750Thermal::poll() {
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     publishThermalPressure(zones.stage(), speedPct, peakCpu);
+    const int token = __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE);
+    bool published = false;
+    if ((token & 7) && domains[1].count && primePolicy.enter()) {
+        const auto &p = primePolicy;
+        const uint64_t values[] = {uint64_t(p.run & 7), p.samples, p.lower, p.bursts, p.top, p.target,
+            p.snapshot.load, p.snapshot.interactive, p.snapshot.input, p.original, p.suggested,
+            scmi::slowestAtLeast(domains[1], p.suggested), uint64_t(p.run >> 3)};
+        published = p.matches(token);
+        primePolicy.leave();
+        if (published) setArray(this, "cpu1-profile-stats", values, sizeof(values) / sizeof(values[0]));
+    }
+    if (!published && getProperty("cpu1-profile-stats")) {
+        removeProperty("cpu1-profile-stats");
+    }
     if (doLog)
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
               sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
@@ -733,6 +758,7 @@ bool Sm8750Thermal::prepareHardware() {
                 schedState.domainMask[d] |= uint64_t(1) << cid;
             }
         }
+        primePolicy = {};
         tracker = {};  // Packed per-core stamps are relative to this registration.
         nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
         tracker.base = mach_absolute_time();

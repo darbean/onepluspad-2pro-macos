@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The thread-load snapshots advance only on real context switches.
 governor::Tracker tracker;
+governor::PrimePolicy primePolicy;
+int powerProfile = 0;
+
+uint32_t frequencyDemand(uint64_t mask, uint64_t now, uint32_t cur, uint32_t maximum,
+                         uint32_t cap, unsigned domain) {
+    const int token = domain == 1 ? __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) : 0;
+    if (token & 7) return primePolicy.demand(tracker, mask, now, cur, maximum, cap, token, &powerProfile);
+    return tracker.domainDemandKhz(mask, now, cur, maximum, cap, domain);
+}
 // Shared by scheduler callbacks and the thermal work loop.
 struct SchedState {
     scmi::Domain domains[2]{};
@@ -70,7 +79,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
     const uint32_t reqKhz =
-        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
+        frequencyDemand(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
