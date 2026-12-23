@@ -2854,6 +2854,10 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     IOReturn r=d->dcvs.init(config,table,d->power_win,d->power_env,ops,&d->power_state,&d->recovery,
                             mapped(A830WinTsensTm)?&d->tsens_io:nullptr);
     if(r!=kIOReturnSuccess)return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,r,0,r);
+#ifdef ADRENO830_MACOS
+    // Personal A830 trial. Set once before the service thread starts, never on wake.
+    d->dcvs.setFastDown(true);
+#endif
     /* machdep.sm8750_gpu_max_available_mhz: the ceiling in effect, not the table top (they differ when ACD is off). */
     const uint8_t top=d->dcvs.knobCeiling();
     d->oppMax.publishKhz(d->dcvs.khz(top));

@@ -2,7 +2,6 @@
 // The thread-load snapshots advance only on real context switches.
 governor::Tracker tracker;
 governor::PrimePolicy primePolicy;
-int powerProfile = 0;
 
 uint32_t frequencyDemand(uint64_t mask, uint64_t now, uint32_t cur, uint32_t maximum,
                          uint32_t cap, unsigned domain) {

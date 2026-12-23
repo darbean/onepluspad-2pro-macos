@@ -95,6 +95,7 @@ void IOSleep(unsigned)
     std::lock_guard<std::mutex> callback(remoteCpu->callback);
 }
 int cpuMode = 2;
+int powerProfile = 0;  // Exercise the stock callback path first.
 
 #include "../SchedulerCallbacks.inc"
 

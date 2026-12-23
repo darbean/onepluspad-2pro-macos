@@ -1,10 +1,12 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Personal SM8750 Prime experiment
 
-Both controls under `kern.erhai_cpu` default to zero. Use the existing governor
+This personal image starts with `power_profile=4`, `cooling_hysteresis=0`,
+`machdep.sm8750_gpu_fast_down=1` and `machdep.sm8750_gpu_deadline_boost=1`.
+For a stock baseline set `sudo sysctl kern.erhai_cpu.power_profile=0 machdep.sm8750_gpu_fast_down=0`.
+Check both again after sleep and wake. Use the existing governor
 (mode 2). Keep GPU policy and screen brightness fixed. Read both controls
-after changing them. Restore with
-`sudo sysctl kern.erhai_cpu.power_profile=0 kern.erhai_cpu.cooling_hysteresis=0`.
+after changing them. Restore the recorded original values after testing.
 
 | power_profile | Target utilization / direct jump | Submitted demand |
 |---|---|---|

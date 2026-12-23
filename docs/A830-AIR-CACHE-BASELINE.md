@@ -5,7 +5,7 @@
 
 ## 刷机后先验证 CPU
 
-1. 核对实际构建号和 `sysctl kern.erhai_cpu.mode kern.erhai_cpu.power_profile kern.erhai_cpu.cooling_hysteresis machdep.sm8750_gpu_fast_down machdep.sm8750_gpu_deadline_boost`。预期依次为 2、0、0、0、1。若不一致，先查原因。记录原值，所有试验结束或中断时还原并读回。
+1. 核对实际构建号和 `sysctl kern.erhai_cpu.mode kern.erhai_cpu.power_profile kern.erhai_cpu.cooling_hysteresis machdep.sm8750_gpu_fast_down machdep.sm8750_gpu_deadline_boost`。旧镜像预期为 2、0、0、0、1。本实验分支新镜像预期为 2、4、0、1、1。复现以下 CPU 对照前将 power_profile 和 fast_down 都设为 0，结束恢复测试前读值。若不一致，先查原因。记录原值，所有试验结束或中断时还原并读回。
 2. 固定电池供电、亮度、刷新率、浏览器窗口及后台应用。首次启动单列，等后台活动与温度稳定后再测。保持 GPU 策略不变，降温滞回关闭，不清缓存，不以制造高温来验证保护。
 3. 原始 0 与影子 3 先对照，再交错测试均衡 1、节能 2、动态 4 与原始 0。各场景尽量重复三轮。每次切换等统计更新，按模式和代次取差值。详见 [PrimeProfiles](../drivers/soc/thermal/PrimeProfiles.md)。
 4. Chrome 静置、[首页](https://www.bilibili.com/?spm_id_from=333.788.0.0)往返、连续下拉加载新内容、停止后回落、[固定视频](https://www.bilibili.com/video/BV1TmUpzJEQC/)窗口播放分别计量。记录实际滚动速度、输入方式、编码、清晰度、弹幕和掉帧。自动滚动与实体触控板分组。
