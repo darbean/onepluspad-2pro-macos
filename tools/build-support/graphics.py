@@ -39,8 +39,10 @@ def main():
     plugin = NATIVE_METAL / 'NativeAdrenoMetal'
     if not plugin.is_file():
         raise FileNotFoundError(plugin)
+    cache_pack = BASE / 'air-cache/air-cache.nmpack'
+    extra = ['--air-cache-pack', cache_pack] if cache_pack.is_file() else []
     run(sys.executable, USERLAND / 'metal/prepare-bundle.py', template.parent, plugin,
-        GFX / 'NativeAdrenoMetal.bundle', '--signer', SIGNER)
+        GFX / 'NativeAdrenoMetal.bundle', '--signer', SIGNER, *extra)
 
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', SDK, '-O2', '-Wall', '-Wextra', '-Werror']
     run('/usr/bin/ccache', CC, *flags, '-c', USERLAND / 'firmware-loader/main.c', '-o', GFX / 'firmware.o')

@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 
-def prepare(template, plugin, output, signer, turnip=None):
+def prepare(template, plugin, output, signer, turnip=None, air_cache_pack=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         work = Path(scratch)
@@ -32,7 +32,15 @@ def prepare(template, plugin, output, signer, turnip=None):
         # before sealing so it identifies the native link inputs without a hash cycle.
         resources = contents / 'Resources'
         resources.mkdir(exist_ok=True)
-        (resources / 'gpu-build.json').write_text(json.dumps({'metal_source_sha256': build.hexdigest()}) + '\n')
+        metadata = {'metal_source_sha256': build.hexdigest()}
+        if air_cache_pack is not None:
+            pack = Path(air_cache_pack)
+            if not pack.is_file():
+                raise FileNotFoundError(pack)
+            dest = resources / 'air-cache.nmpack'
+            shutil.copyfile(pack, dest)
+            metadata['air_cache_sha256'] = hashlib.sha256(dest.read_bytes()).hexdigest()
+        (resources / 'gpu-build.json').write_text(json.dumps(metadata) + '\n')
         # Sign nested code first so its final CDHash and requirement enter CodeResources.
         signed = work / output.name
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', assembled, signed], check=True, umask=0o022)
@@ -62,6 +70,8 @@ if __name__ == '__main__':
     for arg in ('template', 'plugin', 'output'):
         p.add_argument(arg, type=Path)
     p.add_argument('--turnip', type=Path, help='legacy Turnip dylib to place beside the plugin')
+    p.add_argument('--air-cache-pack', type=Path, help='read-only AIR seed cache pack to seal in Resources')
     p.add_argument('--signer', default='rcodesign')
     args = p.parse_args()
-    prepare(args.template, args.plugin, args.output, args.signer, turnip=args.turnip)
+    prepare(args.template, args.plugin, args.output, args.signer, turnip=args.turnip,
+            air_cache_pack=args.air_cache_pack)
