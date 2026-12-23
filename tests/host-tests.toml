@@ -2814,3 +2814,8 @@ run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology
 name = "native-metal-spill-pages"
 paths = ["tools/native-metal/ir3-spill-oom.patch", "tests/metal/check_spill_pages.py"]
 run = "python3 tests/metal/check_spill_pages.py"
+
+[[test]]
+name = "compare-app-memory"
+paths = ["tools/compare-app-memory.sh", "tests/compare-app-memory.sh"]
+run = "bash tests/compare-app-memory.sh"
