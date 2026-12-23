@@ -81,6 +81,97 @@ static void testFastDown()
     adreno830_dcvs_set_ceiling(0);
 }
 
+static void testDeadlineFeedback()
+{
+    constexpr uint64_t Ms=1000000ull;
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;c.wakeBoostKhz=0;c.touchBoostKhz=734000;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    initBin2(power,recovery,dcvs,c);
+    adreno830_dcvs_set_deadline_boost(3);
+    CHECK(adreno830_dcvs_deadline_boost_mode()==3);
+    dcvs.serviceTick(gEnv.now);
+    auto arm=[&](uint32_t fence,uint64_t target) {
+        gOps.lastSubmitted=fence;
+        dcvs.noteSubmit();
+        dcvs.noteFenceDeadline(fence,target);
+        dcvs.serviceTick(gEnv.now);
+    };
+    const uint64_t start=gEnv.now;
+    arm(1,start+2*Ms);
+    CHECK(dcvs.khz(dcvs.level())==734000 && dcvs.bus()==bins[2][8].bus);
+    // A newer fence for this scanout supersedes the retired one without another lead.
+    gOps.retired=1;
+    arm(2,start+2*Ms);
+    CHECK(dcvs.stats().deadlineBoosts==1);
+    gEnv.now=start+2*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==1050000);
+    gOps.retired=2;
+
+    // A late poll after completion is ambiguous. It must not suppress the next lead.
+    arm(3,start+4*Ms);
+    gEnv.now=start+5*Ms;
+    gOps.retired=3;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==3);
+    arm(4,start+7*Ms);
+    CHECK(dcvs.stats().deadlineBoosts==4);
+    gOps.retired=4;
+    gEnv.now+=Ms;
+    dcvs.serviceTick(gEnv.now);
+    arm(5,start+8*Ms);
+    CHECK(dcvs.stats().deadlineBoosts==4);
+    gEnv.now=start+8*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==5);
+    gOps.retired=5;
+    arm(6,start+10*Ms);
+    CHECK(dcvs.stats().deadlineBoosts==6);
+    adreno830_dcvs_set_ceiling(342000);
+    gEnv.now=start+10*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())<=342000);
+    adreno830_dcvs_set_ceiling(0);
+    adreno830_dcvs_set_deadline_boost(2);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+
+    // The same fence can move to a deadline that already received its lead.
+    initBin2(power,recovery,dcvs,c);
+    adreno830_dcvs_set_deadline_boost(3);
+    dcvs.serviceTick(gEnv.now);
+    const uint64_t earlier=gEnv.now+2*Ms;
+    arm(2,earlier+8*Ms);
+    dcvs.noteFenceDeadline(1,earlier);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==1);
+    arm(2,earlier);
+    CHECK(dcvs.stats().deadlineBoosts==1);
+    gOps.retired=1;
+    gEnv.now=earlier;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==2);
+
+    // 8 ms busy at 222 MHz, then 4 ms idle at 525 MHz. Charging the whole
+    // window at 525 MHz would incorrectly raise the 222 MHz policy.
+    c.initialLevel=2;c.initialBus=2;
+    initBin2(power,recovery,dcvs,c);
+    adreno830_dcvs_set_deadline_boost(3);
+    dcvs.serviceTick(gEnv.now);
+    gEnv.now+=12*Ms;
+    gHw.busyTicks+=uint64_t(A830_XO_HZ)*8/1000;
+    arm(1,gEnv.now+2*Ms);
+    CHECK(dcvs.khz(dcvs.level())==525000 && dcvs.bus()==bins[2][5].bus);
+    gOps.retired=1;
+    gEnv.now+=4*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().busyNs==8*Ms && dcvs.policyLevel()==2);
+    adreno830_dcvs_set_deadline_boost(1);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.deadlineBoostActive(gEnv.now));
+}
+
 static void testAdaptiveDeadlineBoost()
 {
     constexpr uint64_t Ms=1000000ull;
@@ -99,7 +190,7 @@ static void testAdaptiveDeadlineBoost()
     miss();miss();
     CHECK(dcvs.khz(dcvs.level())==1050000);
     adreno830_dcvs_set_deadline_boost(2);
-    adreno830_dcvs_set_deadline_boost(3);
+    adreno830_dcvs_set_deadline_boost(4);
     CHECK(adreno830_dcvs_deadline_boost_mode()==2);
     dcvs.serviceTick(gEnv.now);
     CHECK(!dcvs.deadlineBoostActive(gEnv.now) && dcvs.level()==2);
@@ -636,6 +727,7 @@ int main()
     testThermalVoteRounding();
     testDeadlineBoost();
     testAdaptiveDeadlineBoost();
+    testDeadlineFeedback();
     testIdleExitWindow();
     testHangcheckAlignment();
     testInputPrewakeAndBoost();

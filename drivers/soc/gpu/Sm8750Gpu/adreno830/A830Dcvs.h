@@ -156,7 +156,8 @@ public:
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
     /* Display fence deadline (Linux msm dma_fence_set_deadline -> msm_devfreq_boost): non-blocking, lock-free.
      * If `fence` has not retired by `deadlineNs - deadlineLeadMs`, double the clock and raise bus to bus-max for
-     * `deadlineBoostHoldMs` in mode 1. Mode 2 tracks twice the governor policy for 16 ms. */
+     * `deadlineBoostHoldMs` in mode 1. Mode 2 tracks twice the governor policy for 16 ms.
+     * Mode 3 checks completion at the display deadline and uses nominal bandwidth. */
     void noteFenceDeadline(uint32_t fence,uint64_t deadlineNs);
     void noteDeadlineModeChange();
     bool deadlineBoostActive(uint64_t now) const {return deadlineBoostUntil_ && now<deadlineBoostUntil_;}
@@ -200,7 +201,7 @@ public:
 
 private:
     void window(uint64_t now);
-    uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
+    uint8_t decide(uint64_t now,uint32_t busyPermille,uint64_t demand,bool active);
     void steer(uint64_t now);
     uint8_t wanted(uint64_t now) const;   /* governor level with the running boosts, under the ceilings */
     uint8_t wantedLevel(uint64_t now,bool includeWake) const;
@@ -210,6 +211,8 @@ private:
     void sampleThermal();   /* the GPU sensors for the status rows and adreno830_thermal_state() */
     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
     void sampleTouch(uint64_t now);
+    bool feedbackMode() const;
+    void closeBusySegment();
     void checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger);
     void periodic(uint64_t now);
     bool readBusy(uint64_t *ticks);
@@ -235,6 +238,7 @@ private:
     uint32_t refusedWindow_=0;
     uint32_t published_=0;                    /* adreno830_thermal_state: deci-C (int16) | A830Thermal* flags << 16 */
     /* busy sampling */
+    uint64_t segmentTicks_=0,workKhzNs_=0;
     uint64_t lastTicks_=0,lastSample_=0;
     bool haveSample_=false;
     /* policy state */
@@ -266,12 +270,13 @@ private:
     uint64_t underrunAt_=0;
     bool busMax_=false,floorRaised_=false;
     /* fence deadline boost (Linux msm dma_fence_set_deadline -> msm_devfreq_boost) */
-    struct DeadlineInboxSlot {uint32_t state,control,fence;uint64_t triggerNs;};
-    struct DeadlineEntry {uint32_t fence;uint64_t triggerNs;bool active;};
+    struct DeadlineInboxSlot {uint32_t state,control,fence;uint64_t deadlineNs;};
+    struct DeadlineEntry {uint32_t fence;uint64_t deadlineNs;bool active,led;};
     static constexpr unsigned kDeadlineInboxSize=8;
     static constexpr unsigned kDeadlinePendingMax=4;
     DeadlineInboxSlot deadlineInbox_[kDeadlineInboxSize]={};
     DeadlineEntry deadlines_[kDeadlinePendingMax]={};
+    bool allowLead_=true;
     uint32_t deadlineControlSeen_=0;
     uint64_t deadlineBoostUntil_=0;
     uint8_t deadlineBoostLevel_=0;
