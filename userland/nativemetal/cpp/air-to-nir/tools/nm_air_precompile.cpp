@@ -27,7 +27,7 @@ bool precompile_single_sample_enabled(uint32_t chip_id) {
     if (env != nullptr && env[0] != '\0') {
         return std::strcmp(env, "0") != 0;
     }
-    return chip_id != NM_AIR_CHIP_ADRENO_750;
+    return chip_id != NM_AIR_CHIP_ADRENO_750 && chip_id != NM_AIR_CHIP_ADRENO_830;
 }
 
 bool precompile_tier2_argbuf_enabled() {
