@@ -52,6 +52,7 @@ struct LoweringOptions {
     bool binning_pass = false;
     bool capture_nir = false;
     bool capture_disasm = false;
+    bool no_struct_tail = false; // Lower without tail duplication (see compile_air_entry_to_ir3)
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;
