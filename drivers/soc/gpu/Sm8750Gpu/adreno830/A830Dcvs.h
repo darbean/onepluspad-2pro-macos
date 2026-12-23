@@ -114,6 +114,11 @@ struct A830DcvsOps {
 #endif
 };
 
+struct A830DownshiftStats {
+    uint64_t activeNs,highNs,topNs;
+    uint64_t demand,margin,waiting,steps,boosted;
+};
+
 struct A830DcvsStats {
     uint32_t windows,votes,voteFailures,voteTimeouts,wakeBoosts,touchBoosts,lateBoosts,deadlineBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
     uint32_t boostRequests;             /* requestBoost calls (sm8750-gpu-boost: input kexts, the CPU agent) */
@@ -186,6 +191,9 @@ public:
     uint8_t ceiling() const;            /* min(knob/ACD ceiling, external ceiling, a boost's cap) */
     uint8_t knobCeiling() const {return knobCeiling_;}   /* the ACD-off ceiling */
     uint8_t policyLevel() const {return policy_;}        /* gpu/throttle1: the governor's own level before boosts and ceilings */
+    void setFastDown(bool on) {__atomic_store_n(&fastDown_,on,__ATOMIC_RELEASE);}
+    bool fastDown() const {return __atomic_load_n(&fastDown_,__ATOMIC_ACQUIRE);}
+    void readDownshift(A830DownshiftStats &out) const;
     const A830DcvsStats &stats() const {return stats_;}
     const Sm8750Thermal &thermal() const {return thermal_;}
     /* adreno830_thermal_state(): lock-free, any thread. */
@@ -217,6 +225,8 @@ private:
     A830Recovery *recovery_=nullptr;
     const Sm8750TsensIo *tsens_=nullptr;
     Sm8750Thermal thermal_{};
+    bool fastDown_=false,fastDownSeen_=false;
+    A830DownshiftStats downshift_{};
     A830DcvsStats stats_{};
     bool initialized_=false,started_=false;
     /* levels */
@@ -277,6 +287,7 @@ void adreno830_dcvs_late_frame(uint32_t late_us);
 void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns);
 void adreno830_dcvs_set_deadline_boost(uint32_t enabled);
 uint32_t adreno830_dcvs_deadline_boost_enabled(void);
+A830Dcvs *adreno830_dcvs_controller(void);
 uint32_t adreno830_dcvs_idle(void);
 /* sm8750-gpu-boost (Sm8750GpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */

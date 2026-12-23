@@ -1119,6 +1119,33 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(n<=0)return EIO;
   return SYSCTL_OUT(req,line,size_t(n)<sizeof line?size_t(n)+1:sizeof line);
 }
+int sysctlGpuFastDown(struct sysctl_oid *oid,void *,int,struct sysctl_req *req)
+{
+  auto *dcvs=adreno830_dcvs_controller();
+  if(!dcvs)return ENXIO;
+  int value=dcvs->fastDown();
+  const int error=sysctl_handle_int(oid,&value,0,req);
+  if(error || !req->newptr)return error;
+  if(value!=0 && value!=1)return EINVAL;
+  dcvs->setFastDown(value!=0);
+  return 0;
+}
+
+int sysctlGpuDownshift(struct sysctl_oid *,void *,int,struct sysctl_req *req)
+{
+  if(req->newptr)return EPERM;
+  auto *dcvs=adreno830_dcvs_controller();
+  if(!dcvs)return ENXIO;
+  A830DownshiftStats s;
+  dcvs->readDownshift(s);
+  char line[384];
+  const int n=snprintf(line,sizeof line,"active_us %llu high_us %llu top_us %llu demand %llu margin %llu waiting %llu steps %llu boosted %llu\n",
+      s.activeNs/1000ull,s.highNs/1000ull,s.topNs/1000ull,(unsigned long long)s.demand,(unsigned long long)s.margin,
+      (unsigned long long)s.waiting,(unsigned long long)s.steps,(unsigned long long)s.boosted);
+  if(n<=0 || size_t(n)>=sizeof line)return EIO;
+  return SYSCTL_OUT(req,line,size_t(n)+1);
+}
+
 void registerGpuBusy()
 {
   static struct sysctl_oid oid;
@@ -1128,6 +1155,21 @@ void registerGpuBusy()
   oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
+void registerGpuDownshift()
+{
+  static struct sysctl_oid mode,stats;
+  mode.oid_parent=&sysctl__machdep_children;mode.oid_number=OID_AUTO;
+  mode.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  mode.oid_name="sm8750_gpu_fast_down";mode.oid_handler=sysctlGpuFastDown;mode.oid_fmt="I";
+  mode.oid_descr="Use full downshift threshold above 734 MHz (0/1)";
+  mode.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&mode);
+  stats.oid_parent=&sysctl__machdep_children;stats.oid_number=OID_AUTO;
+  stats.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  stats.oid_name="sm8750_gpu_downshift";stats.oid_handler=sysctlGpuDownshift;stats.oid_fmt="A";
+  stats.oid_descr="Active GPU vote time and high-frequency governor decisions";
+  stats.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&stats);
+}
+
 void registerGpuRefusals()
 {
   static struct sysctl_oid oid;
@@ -1973,6 +2015,7 @@ bool Sm8750Gpu::start(IOService *provider)
   registerGpuRefusals();
   registerGpuBoost();
   registerGpuBusy();
+  registerGpuDownshift();
   // GPU-PAGED P0b: the pool bypass switch, off unless sm8750-gpu-pool-bypass=1 (machdep.sm8750_gpu_pool_bypass switches it at run time)
   __atomic_store_n(&native_adreno_pool_bypass, bootArg("sm8750-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
   registerGpuPaged();

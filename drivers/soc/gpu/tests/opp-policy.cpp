@@ -28,6 +28,59 @@ static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dc
     CHECK(dcvs.start()==kIOReturnSuccess);
 }
 
+static void testFastDown()
+{
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.wakeBoostKhz=0;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    initBin2(power,recovery,dcvs,c);
+    const auto run=[&](unsigned n,unsigned permille) {
+        while(n--) {
+            gEnv.now+=16000000;
+            gHw.busyTicks+=uint64_t(A830_XO_HZ)*16*permille/1000000;
+            dcvs.noteSubmit();++gOps.lastSubmitted;gOps.retired=gOps.lastSubmitted;
+            dcvs.serviceTick(gEnv.now);
+        }
+    };
+    run(20,1000);
+    CHECK(!dcvs.fastDown() && dcvs.khz(dcvs.level())==1100000);
+    A830DownshiftStats before{},after{};
+    dcvs.readDownshift(before);
+    // 65% at 1100 MHz fits 1050 MHz at 75% utilization, but misses the extra 15% margin.
+    run(8,650);
+    dcvs.readDownshift(after);
+    CHECK(dcvs.khz(dcvs.level())==1100000 && after.margin-before.margin==8);
+    CHECK(after.topNs>before.topNs && after.activeNs>=after.highNs && after.highNs>=after.topNs);
+    dcvs.setFastDown(true);
+    run(5,650);
+    CHECK(dcvs.khz(dcvs.level())==1100000);
+    dcvs.setFastDown(false);
+    run(1,500);
+    CHECK(dcvs.khz(dcvs.level())==1100000);
+    dcvs.setFastDown(true);
+    run(5,650);
+    CHECK(dcvs.khz(dcvs.level())==1100000);
+    run(1,650);
+    CHECK(dcvs.khz(dcvs.level())==1050000);
+    dcvs.readDownshift(after);
+    CHECK(after.steps==1 && after.waiting>=11 && after.demand>0);
+    run(20,1000);
+    CHECK(dcvs.khz(dcvs.level())==1100000);
+    run(24,650);
+    CHECK(dcvs.khz(dcvs.level())==734000);
+    run(8,650);
+    CHECK(dcvs.khz(dcvs.level())==734000);
+    dcvs.readDownshift(before);
+    dcvs.requestBoost(1100000,200);
+    run(2,100);
+    dcvs.readDownshift(after);
+    CHECK(after.boosted>before.boosted && dcvs.khz(dcvs.level())==1100000);
+    adreno830_dcvs_set_ceiling(342000);
+    run(2,1000);
+    CHECK(dcvs.khz(dcvs.level())==342000);
+    adreno830_dcvs_set_ceiling(0);
+}
+
 static void testDeadlineBoost()
 {
     constexpr uint64_t Ms=1000000ull;
@@ -522,6 +575,7 @@ int main()
 {
     testOppMaxPublication();
     testFullTableAndAcd();
+    testFastDown();
     testVoteFailures();
     testIdleAndSuspendFailures();
     testSlumberAfterFailure();

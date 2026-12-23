@@ -56,6 +56,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
        config.initialBus>=table.ddrLevels || config.underrunFloorLevel>=table.ddrLevels)
         return kIOReturnBadArgument;
     config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
+    fastDown_=fastDownSeen_=false;
+    downshift_={};
     stats_={};
     refusedLevel_=refusedBus_=0;refusedWindow_=0;
     Sm8750ThermalInit(&thermal_);
@@ -499,12 +501,32 @@ bool A830Dcvs::readBusy(uint64_t *ticks)
     return true;
 }
 
+// Same boundary as the sustained OPP, independent of the board's unrestricted burst policy.
+static constexpr uint32_t kDownshiftBoundaryKhz=734000;
+
+void A830Dcvs::readDownshift(A830DownshiftStats &out) const
+{
+    out={};
+    // Count completed accounting intervals only. Slot zero is inactive time.
+    for(unsigned i=1;i<=table_.count;++i) {
+        const uint64_t ns=__atomic_load_n(&stats_.residencyTotalNs[i],__ATOMIC_RELAXED);
+        out.activeNs+=ns;
+        if(khz(i)>kDownshiftBoundaryKhz)out.highNs+=ns;
+        if(khz(i)==khz(table_.count))out.topNs+=ns;
+    }
+    out.demand=__atomic_load_n(&downshift_.demand,__ATOMIC_RELAXED);
+    out.margin=__atomic_load_n(&downshift_.margin,__ATOMIC_RELAXED);
+    out.waiting=__atomic_load_n(&downshift_.waiting,__ATOMIC_RELAXED);
+    out.steps=__atomic_load_n(&downshift_.steps,__ATOMIC_RELAXED);
+    out.boosted=__atomic_load_n(&downshift_.boosted,__ATOMIC_RELAXED);
+}
+
 void A830Dcvs::account(uint64_t now)
 {
     if(now<=lastAccount_) {lastAccount_=now;return;}
     const uint8_t at=power_->phase()==A830PowerActive?level_:0;
     residencyNs_[at<=Adreno830LevelMax?at:0]+=now-lastAccount_;
-    stats_.residencyTotalNs[at<=Adreno830LevelMax?at:0]+=now-lastAccount_;
+    __atomic_fetch_add(&stats_.residencyTotalNs[at<=Adreno830LevelMax?at:0],now-lastAccount_,__ATOMIC_RELAXED);
     lastAccount_=now;
 }
 
@@ -555,6 +577,11 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     /* Demand: the frequency that would have kept this window at the target busy (75 %). */
     const uint64_t current=khz(level_);
     const uint64_t demand=current*busyPermille/config_.targetBusyPermille;
+    const bool fast=fastDown();
+    if(fast!=fastDownSeen_) {down_=0;fastDownSeen_=fast;}
+    const bool high=khz(policy_)>kDownshiftBoundaryKhz;
+    const uint32_t margin=(policy_>sustainLevel_ || (fast && high))?1000u:config_.downMarginPermille;
+    const uint64_t lower=policy_>floor_?khz(uint8_t(policy_-1)):0;
     uint8_t policy=policy_;
     bool raised=false;
     if(busyPermille>=config_.upBusyPermille) {
@@ -568,7 +595,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     } else if(policy<level_ && demand>khz(policy)) {
         /* Under a boost: the governor level follows demand, so that the boost ends at the level the load needs, not at the floor. */
         policy=levelAtLeast(uint32_t(demand));down_=0;
-    } else if(policy>floor_ && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:config_.downMarginPermille)) {
+    } else if(policy>floor_ && demand*1000<=lower*margin) {
         /* Past the sustain level no margin: a level the load no longer needs goes as soon as the next one holds it at the target, or
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
         if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
@@ -578,6 +605,14 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
         down_=0;
     }
     if(raised) {raisedLast_=true;down_=0;}
+    // Policy decisions before idle/ceiling handling. A higher applied vote is an independent observation.
+    if(level_>policy_ && current>kDownshiftBoundaryKhz)
+        __atomic_fetch_add(&downshift_.boosted,1u,__ATOMIC_RELAXED);
+    if(high && policy_>floor_) {
+        auto &reason=policy<policy_?downshift_.steps:down_?downshift_.waiting:
+                     demand>lower?downshift_.demand:downshift_.margin;
+        __atomic_fetch_add(&reason,1u,__ATOMIC_RELAXED);
+    }
     /* Sustain: a burst stops at sustainLevel_; beyond it, or beyond the level reached so far, one level per sustainWindows windows
      * saturated in a row. What is already reached stays for the down rule to take back. */
     if(busyPermille>=config_.upBusyPermille && level_>=sustainLevel_)++saturated_;
@@ -894,6 +929,11 @@ extern "C" uint32_t adreno830_dcvs_deadline_boost_enabled(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->deadlineBoostEnabled()?1u:0u;
     return __atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE);
+}
+
+extern "C" A830Dcvs *adreno830_dcvs_controller(void)
+{
+    return __atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
 }
 
 extern "C" uint32_t adreno830_dcvs_idle(void)
