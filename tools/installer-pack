@@ -46,7 +46,12 @@ def root_code(disk):
     cache covers, from the root-inventory.json beside disk.img. A boot payload fits an installed system when these
     match; the APFS image bytes differ between otherwise identical builds."""
     inventory = json.loads((disk.parent / 'root-inventory.json').read_text())
-    need(inventory['root_stat'] == disk_stat(disk),
+    matches = inventory['root_stat'] == disk_stat(disk)
+    if matches and inventory.get('root_platform') == 'darwin':
+        content = inventory.get('root_sha256')
+        with Path(disk).open('rb') as stream:
+            matches = bool(content) and hashlib.file_digest(stream, 'sha256').hexdigest() == content
+    need(matches,
          f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
     records = sorted(inventory['records'], key=lambda r: (r['path'], r['cpu'], r['subtype']))
     return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -104,7 +109,7 @@ def main():
     def add(role, path):
         destination = names.get(role, path.name)
         target = out / destination
-        if path != target:
+        if not (target.exists() and os.path.samefile(path, target)):
             shutil.copyfile(path, target)
         files[role] = dict(name=destination, bytes=target.stat().st_size, sha256=digest(target))
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))

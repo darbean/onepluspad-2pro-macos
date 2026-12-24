@@ -170,11 +170,11 @@ def write_inventory(path, record):
 
 
 def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None, tools=None, layout=None):
+    if sys.platform == 'darwin' and scanner is not None:
+        raise ValueError('--scanner is only supported by the Linux APFS guest')
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     if sys.platform == 'darwin':
-        if scanner is not None:
-            raise ValueError('--scanner is only supported by the Linux APFS guest')
         with tempfile.TemporaryDirectory(dir=work, prefix='.scan-') as folder:
             return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, Path(folder), tools, layout)
     return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work, tools, layout)
