@@ -28,6 +28,7 @@
       "IOClass": "AGXAccelerator",
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
+      "IOGLBundleName": "AppleMetalOpenGLRenderer",
       "MetalPluginName": "TurnipMetal",
       "MetalPluginClassName": "TurnipMetalDevice"
     }
