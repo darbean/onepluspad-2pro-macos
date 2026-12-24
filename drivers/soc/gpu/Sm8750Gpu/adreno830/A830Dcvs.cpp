@@ -21,7 +21,8 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
-bool gAdaptiveJoint;
+unsigned gAdaptiveJoint;
+uint32_t gJointMisses;
 // Two low bits encode the four modes.
 // The remaining bits distinguish a rapid 2 -> 0 -> 2 between service ticks.
 #ifdef ADRENO830_MACOS
@@ -604,6 +605,7 @@ void A830Dcvs::window(uint64_t now)
     power_->accessEnd(false);
     const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
     if(!haveSample_ || now<=lastSample_) {
+        completeWindow_=false;previousLight_=false;
         segmentTicks_=ticks;workKhzNs_=0;
         lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;haveSample_=true;
         return;
@@ -624,6 +626,7 @@ void A830Dcvs::window(uint64_t now)
     __atomic_store_n(&stats_.busyNs,stats_.busyNs+busyNs,__ATOMIC_RELAXED);
     if(level_<=1)__atomic_store_n(&stats_.lowBusyNs,stats_.lowBusyNs+busyNs,__ATOMIC_RELAXED);
     statusBusyNs_+=busyNs;statusNs_+=span;
+    completeWindow_=true;
     lastBusyPermille_=busy;
     ++stats_.windows;
     account(now);
@@ -778,7 +781,7 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
             deadlines_[latestSlot]={fence,deadlineNs,true,false};
         }
     }
-    bool triggered=false,miss=false;
+    bool triggered=false,miss=false,slack=true;
     uint32_t triggerFence=0;
     uint64_t earliest=0;
     const uint64_t lead=ms(config_.deadlineLeadMs);
@@ -795,13 +798,17 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
             miss=triggered=true;
         }
     }
-    if(miss)allowLead_=true;
+    if(miss) {
+        allowLead_=true;
+        __atomic_fetch_add(&gJointMisses,1u,__ATOMIC_RELAXED);
+    }
     for(auto &entry:deadlines_) {
         if(!entry.active)continue;
         uint64_t due=entry.deadlineNs;
         if(!feedbackMode() || (allowLead_ && !entry.led))
             due=due>lead?due-lead:0;
         if(now>=due) {
+            if(entry.deadlineNs<=now || entry.deadlineNs-now<=lead/2)slack=false;
             if(!miss)triggerFence=entry.fence;
             triggered=true;
             if(!feedbackMode()) {entry.active=false;continue;}
@@ -821,6 +828,10 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
         // PR 559: use the board touch OPP as the speculative limit, never a global cap.
         if(feedbackMode() && !miss)boost=min8(boost,max8(policy_,levelAtLeast(config_.touchBoostKhz)));
+        const bool fresh=haveSample_ && completeWindow_ && now>=lastSample_ && now-lastSample_<=ms(config_.windowMs);
+        if(feedbackMode() && erhaiGentleLead(__atomic_load_n(&gAdaptiveJoint,__ATOMIC_ACQUIRE),
+                                             miss,lastBusyPermille_,fresh,slack))
+            boost=min8(boost,uint8_t(policy_+1));
         deadlineBoostLevel_=mode>=2?boost:max8(deadlineBoostLevel_,boost);
         if(!triggered)return;
         // Trial hold below the measured 25 ms median inter-fire gap. Only a new fire renews it.
@@ -1057,9 +1068,9 @@ extern "C" uint32_t adreno830_dcvs_deadline_boost_mode(void)
     return __atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE)&DeadlineModeMask;
 }
 
-extern "C" void erhai_gpu_adaptive(bool enabled)
+extern "C" void erhai_gpu_adaptive(unsigned mode)
 {
-    __atomic_store_n(&gAdaptiveJoint,enabled,__ATOMIC_RELEASE);
+    __atomic_store_n(&gAdaptiveJoint,mode,__ATOMIC_RELEASE);
 }
 
 static bool profileWriter;
@@ -1125,6 +1136,11 @@ extern "C" uint32_t adreno830_dcvs_boost_requests(void)
 {
     A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
     return dcvs?__atomic_load_n(&dcvs->stats().boostRequests,__ATOMIC_RELAXED):0;
+}
+
+extern "C" uint32_t erhai_gpu_misses()
+{
+    return __atomic_load_n(&gJointMisses,__ATOMIC_RELAXED);
 }
 
 extern "C" int adreno830_dcvs_busy(uint64_t out[5])

@@ -173,7 +173,7 @@ The five probes run one at a time after the existing charging checks, one
 per second. Inspect status, raw code, monotonic stamp-ms and signed 32-bit
 mC. A failed channel stays disabled until reboot. A shared ADC fault stops
 all conversions under the existing driver rule. Disabling clears probe
-properties. These channels have no control authority until board validation.
+properties. Modes 0 and 1 ignore these diagnostic channels for control. Mode 2 uses them only to restrict headroom.
 The MOS channel assumes the stock pin configuration and the same 100 kΩ
 NTC curve as the connectors. Confirm this against Android before calibration.
 
@@ -192,3 +192,49 @@ deadline handling and idle rules remain. Compare with the same brightness,
 power source and initial temperature. Record idle power, scroll frame gaps,
 video frequency residency and repeated compute scores with probes held
 constant. Restore the original preset if changed.
+
+## Fused mode 2
+
+With preset 3 selected, request the experiment with
+`sudo sysctl kern.erhai_power.adaptive_joint=2`. This automatically runs
+the five probes. Independent `extra_sensors=1` keeps them running in
+modes 0 and 1 for matched comparisons. Use 1 to return to demand feedback,
+or 0 to restore the original preset. Low Power Mode or leaving preset 3
+suspends the experiment. Read the effective state after a full rotation.
+
+```sh
+ioreg -r -c Sm8750Thermal -l | grep -E 'joint-|8550-die|gpio2|subboard|svooc-mos'
+```
+
+`joint-effective-mode` reports the actual mode. During warmup or loss
+of any input, mode 2 falls back to 1, clears the budget and retries as
+data becomes available. A probe conversion fault can require a reboot.
+`joint-invalid-mask` bits 0–9 correspond to GPIO2, subboard, MOS, PMK die,
+PM die, Skin, XO, pack, USB and battery connector. Bit 10 means unavailable
+ADC, chip telemetry, OPP tables or GPU service. Bit 11 means no valid GPU
+counter interval. Probe readings expire after 7 s, pack after 10 s, and
+other board readings after 1.8 s. Pack age uses the original gauge reply.
+
+`joint-budget` contains CPU peak core and GPU busy permille, pressure,
+CPU and GPU ceiling steps below maximum, board, rail and battery offsets,
+trend and cumulative GPU deadline miss observations. Interpret offsets as
+signed 32-bit mC. A positive offset means the trial reference was exceeded.
+The three regions estimate thermal pressure, not physical case temperatures.
+The board average gives Skin half the weight, with separate hot spot limits.
+Rail and battery use the hottest offset in each group. See JointBudget.h
+for experimental reference values. They are uncalibrated on this device.
+
+Every five seconds the increase of the largest offset adds up to 2 C of
+forecast margin. Pressure enters at 0 and +5 C, with 2 C release hysteresis
+and one step per second. Three consecutive CPU (80%) or GPU (70%) busy
+polls enable a ceiling adjustment. A sole busy processor keeps one more
+OPP than its peer. Mixed loads share the reduction unless a pending fence
+missed its deadline, which favors the GPU. Once neither side qualifies,
+the extra ceilings clear on the next poll. This is frequency allocation,
+without a wattage model. Existing thermal limits retain precedence.
+
+With at most 25% GPU busy in a fresh completed window and more than half
+the lead interval left, speculative deadline acceleration rises by at most
+one OPP above policy. A proven miss keeps the ordinary response. Check
+frequency residency, frame intervals and power on hardware before deciding
+whether to change the default.

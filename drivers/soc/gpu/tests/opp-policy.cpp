@@ -902,6 +902,12 @@ static void testDesktopIdleAndPreIdleWakeBoost()
 
 static void testJointPowerProfile()
 {
+    CHECK(erhaiGentleLead(2,false,250,true,true));
+    CHECK(!erhaiGentleLead(1,false,250,true,true));
+    CHECK(!erhaiGentleLead(2,true,0,true,true));
+    CHECK(!erhaiGentleLead(2,false,251,true,true));
+    CHECK(!erhaiGentleLead(2,false,0,false,true));
+    CHECK(!erhaiGentleLead(2,false,0,true,false));
     CHECK(erhaiLightWindow(true,150,false));
     CHECK(!erhaiLightWindow(true,151,false));
     CHECK(!erhaiLightWindow(true,100,true));

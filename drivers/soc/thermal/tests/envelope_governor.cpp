@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Governor.h"
+#include "JointBudget.h"
 #include "ThermalEnvelope.h"
 
 #include <chrono>
@@ -618,6 +619,43 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
     }
 }
 
+void testJointBudget()
+{
+    joint::Sensors s{};
+    for (auto &v : s.value) v = {30000, 10000};
+    CHECK(!s.invalid(10000));
+    for (unsigned i = 0; i < joint::Count; ++i) {
+        s.value[i].stamp = 1;
+        CHECK(s.invalid(10000) == (1u << i));
+        s.value[i] = {30000, 10000};
+    }
+    CHECK(s.invalid(9999) == (1u << joint::Count)-1);
+    joint::Budget b{};
+    s.value[joint::Pack].mc = 43000;
+    b.update(s, 10000, 1000, 0, false);
+    b.update(s, 10100, 1000, 0, false);
+    CHECK(b.pressure == 1 && !b.cpuSteps && !b.gpuSteps);
+    b.update(s, 10200, 1000, 0, false);
+    CHECK(!b.cpuSteps && b.gpuSteps == 1);
+    for (unsigned ms : {10300u, 10400u, 10500u}) b.update(s, ms, 1000, 800, false);
+    CHECK(b.cpuSteps == 1 && b.gpuSteps == 1);
+    b.update(s, 10600, 1000, 800, true);
+    CHECK(b.cpuSteps == 1 && !b.gpuSteps);
+    b.update(s, 10700, 0, 0, false);
+    CHECK(!b.cpuSteps && !b.gpuSteps);
+    s.value[joint::Pack].mc = 30000;
+    b.update(s, 11100, 0, 1000, false);
+    CHECK(!b.pressure && b.gpuRun == 1);
+    for (unsigned ms = 11200; ms <= 16100; ms += 100) {
+        s.value[joint::Pm].mc = 79000;
+        b.update(s, ms, 0, 1000, false);
+    }
+    CHECK(b.trend == 2000 && b.pressure == 1 && b.cpuSteps == 1 && !b.gpuSteps);
+    s.value[joint::Pm].mc = 86000;
+    for (unsigned ms = 16200; ms <= 17100; ms += 100) b.update(s, ms, 0, 1000, false);
+    CHECK(b.pressure == 2 && b.cpuSteps == 2 && b.gpuSteps == 1);
+}
+
 void testSkinFeedback()
 {
     // ab5d574 cpu1-levels-khz differs from the generic kPrimeOpps fixture.
@@ -945,6 +983,7 @@ void testNewThreadQuantumRampAndPeriodicShortWorkers()
 
 int main()
 {
+    testJointBudget();
     testSkinFeedback();
     testPrimeProfiles();
     testCpuFullSpeedBelowPassiveTrip();

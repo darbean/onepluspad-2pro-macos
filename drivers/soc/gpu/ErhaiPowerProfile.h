@@ -5,7 +5,13 @@
 // another's way without holding a lock over sysctl copyin/copyout or GPU work.
 extern "C" bool erhai_power_try_write();
 extern "C" void erhai_power_end_write();
-extern "C" void erhai_gpu_adaptive(bool enabled);
+extern "C" void erhai_gpu_adaptive(unsigned mode);
+// A pending fence with ample slack and little recent work gets one step.
+// Near the deadline or after a real miss use the existing full response.
+inline bool erhaiGentleLead(unsigned mode, bool miss, unsigned busy, bool fresh, bool slack)
+{
+    return mode == 2 && !miss && fresh && slack && busy <= 250;
+}
 inline bool erhaiLightWindow(bool adaptive, unsigned busyPermille, bool boosted)
 {
     return adaptive && !boosted && busyPermille <= 150;

@@ -282,6 +282,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("ConnectorStatusKnown", false); flag("AdapterContractKnown", false);
     number("ChannelGeneration", epoch); number("ChargerGeneration", pd);
     number("BatteryFieldsValid", 0, 64);
+    runtime.service->removeProperty("PackThermalSample");
     clearMeasurements(); connector(uptimeMs());
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
     runtime.service->removeProperty("LastValidSampleUptimeMS");
@@ -400,6 +401,12 @@ static void sample(uint64_t now) {
     view.mv = m.supply.raisedMv(m.fixedMv); view.ma = m.supply.lockedUA / 1000;
     bool valid = publish(runtime.service, b, session.contract, view, now);
     flag("TelemetryValid", valid);
+    // Publish a single coherent value without a reverse kext dependency.
+    // Top 48 bits: actual gauge reply uptime (ms). Low 16: centi-C.
+    if (valid && pagani_bm_has(&b, PbmTemperature) && session.readAt[PbmTemperature] &&
+        b.value[PbmTemperature] > 0 && b.value[PbmTemperature] <= 7000)
+        number("PackThermalSample", (session.readAt[PbmTemperature] << 16) | uint16_t(b.value[PbmTemperature]), 64);
+    else runtime.service->removeProperty("PackThermalSample");
     number("LastRefreshUptimeMS", now, 64);
     if (valid) {
         number("LastValidSampleUptimeMS", now, 64);
