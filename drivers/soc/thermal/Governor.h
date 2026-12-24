@@ -148,6 +148,41 @@ struct CoreLoad {
 
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
 
+struct PrimeFeedback {
+  uint64_t last = 0, until = 0, credit = 0;
+  uint32_t fast = 0, slow = 0;
+  bool armed = true;
+  unsigned target(uint64_t now, uint64_t ms, uint32_t wall)
+  {
+    if (!ms) return 800;
+    if (!last) {
+      last = now;
+      fast = slow = wall;
+      credit = 48 * ms;
+    }
+    if (now > last && now - last >= ms) {
+      const uint64_t dt = now - last;
+      last = now;
+      fast = moveToward(fast, wall, remains(dt, 8 * ms));
+      slow = moveToward(slow, wall, remains(dt, 64 * ms));
+      credit += dt / 25 * 3;
+      if (credit > 48 * ms) credit = 48 * ms;
+      if (fast <= slow + kSlotOne / 20) {
+        armed = true;
+        until = 0;
+      } else if (armed && fast >= slow + kSlotOne / 5 && now >= until) {
+        armed = false;
+        if (credit >= 16 * ms) {
+          credit -= 16 * ms;
+          until = now + 16 * ms;
+        }
+      }
+    }
+    if (now < until || slow >= kSlotOne * 95 / 100) return 800;
+    return slow < kSlotOne / 2 ? 920 : 880;
+  }
+};
+
 class Tracker {
  public:
   static constexpr unsigned kCores = 64;
@@ -155,6 +190,24 @@ class Tracker {
   uint64_t base = 0;       // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
   CoreLoad cores[kCores]{};
+  unsigned adaptive = 0;
+  mutable unsigned gate = 0, generation = 0;
+  mutable PrimeFeedback feedback{};
+  mutable uint64_t reasons[5]{}; // normal, saturated, interactive, input, cap
+
+  uint32_t peakWall(uint64_t mask, uint64_t now) const
+  {
+    uint32_t peak = 0;
+    for (; mask; mask &= mask - 1) {
+      const uint64_t slot = __atomic_load_n(&cores[__builtin_ctzll(mask)].slot, __ATOMIC_RELAXED);
+      const uint64_t stamp = base + (slot >> 12);
+      const uint64_t f = now > stamp ? remains(now - stamp, halfLife) : kOneFrac;
+      const uint32_t u = slot & 2047;
+      const uint32_t wall = slot & 2048 ? grow(u, kSlotOne, f) : fade(u, f);
+      if (wall > peak) peak = wall;
+    }
+    return peak;
+  }
 
   void boostInput(uint64_t now, uint64_t durationAbs)
   {
@@ -293,7 +346,8 @@ class Tracker {
 
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
   // with 25% headroom (get_next_freq) and saturation jump.
-  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz) const
+  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+                   unsigned target = kTargetPermille, unsigned jump = kBoostPermille) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
@@ -304,10 +358,10 @@ class Tracker {
     const uint32_t wUtil0 = uint32_t(slot & 2047);
     const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
     const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
-    if (wall * 1000u >= kBoostPermille * kSlotOne) return maxKhz;
+    if (wall * 1000u >= jump * kSlotOne) return maxKhz;
 
     const uint32_t effCur = curKhz ? curKhz : maxKhz;
-    const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(target) * kSlotOne));
 
     const uint64_t fStamp = base + (fiSlot >> 12);
     const uint32_t fUtil0 = uint32_t(fiSlot & 2047);
@@ -321,7 +375,7 @@ class Tracker {
     } else {
       fi = fade(fUtil0, ff);
     }
-    const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(target) * kSlotOne));
     const uint32_t req = wallKhz > fiKhz ? wallKhz : fiKhz;
     return req > maxKhz ? maxKhz : req;
   }
@@ -357,15 +411,32 @@ class Tracker {
                            uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
     uint32_t peak = 0;
+    unsigned target = kTargetPermille, jump = kBoostPermille;
+    const unsigned epoch = domain == 1 ? __atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) : 0;
+    // A racing scheduler callback uses stock demand, never spins at splsched.
+    if (epoch && halfLife >= 32 && !__atomic_exchange_n(&gate, 1u, __ATOMIC_ACQUIRE)) {
+      if (generation != epoch) {
+        feedback = {};
+        generation = epoch;
+      }
+      target = feedback.target(now, halfLife / 32, peakWall(coreMask, now));
+      jump = target == 920 ? 980 : target == 880 ? 950 : kBoostPermille;
+      __atomic_store_n(&gate, 0u, __ATOMIC_RELEASE);
+    }
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
-      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
+      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump);
       if (req > peak) peak = req;
     }
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
+    if (epoch) {
+      const unsigned reason = peak > cap || floorKhz > cap ? 4 :
+          floorKhz > peak ? (inputFloor >= burstFloor ? 3 : 2) : peak == maxKhz ? 1 : 0;
+      __atomic_fetch_add(&reasons[reason], 1ULL, __ATOMIC_RELAXED);
+    }
     return effectiveTargetKhz(cap, peak, floorKhz);
   }
 };

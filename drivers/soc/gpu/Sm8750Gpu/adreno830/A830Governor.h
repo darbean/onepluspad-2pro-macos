@@ -26,7 +26,7 @@ public:
     static constexpr uint64_t GiveUpNs=1000000000;
 
     /* A window closed. */
-    void window(uint64_t now,uint32_t khz,uint32_t busy_permille)
+    void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool adaptive=false)
     {
         resuming_=false;
         const uint32_t frame=__atomic_exchange_n(&frame_,0u,__ATOMIC_ACQ_REL);
@@ -39,6 +39,14 @@ public:
         const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
         __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
         const uint32_t target=slow?BusySlow:BusyTarget;
+        // Two quiet windows retire stale work votes. Keep every frame deadline
+        // and the newest work request, including any burst in the previous window.
+        if(adaptive && busy_permille<BusySlow && previousQuiet_ && !frame &&
+           !__atomic_load_n(&late_,__ATOMIC_ACQUIRE)) {
+            const unsigned keep=(next_+Windows-1)%Windows;
+            for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i].work=0;
+        }
+        previousQuiet_=adaptive && busy_permille<BusySlow && !frame;
         asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
     }
     /* A frame the display wanted by due, or else a period later. From one thread, any. */
@@ -61,7 +69,7 @@ public:
     }
     /* The GPU went idle: the next work starts at twice what the last asked for, until a window has measured it (Linux msm_devfreq_active).
      * An animation opens with its heaviest frame, so never below ResumeKhz. */
-    void pause() {resuming_=true;}
+    void pause() {resuming_=true;previousQuiet_=false;}
     uint32_t khz() const
     {
         uint32_t most=0;
@@ -72,7 +80,7 @@ public:
 private:
     struct Ask {uint32_t work,frame;} asks_[Windows]={};
     uint32_t next_=0;
-    bool resuming_=false;
+    bool resuming_=false, previousQuiet_=false;
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */

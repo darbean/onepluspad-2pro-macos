@@ -12,6 +12,8 @@ extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
+uint32_t adaptiveGpu, peakBusy, missedFrames;
+uint64_t quietWindows;
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -200,6 +202,8 @@ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t peri
     if(done>frameDone_)frameDone_=done;
     if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
     const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    if(done>due && due>since && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
+        __atomic_fetch_add(&missedFrames,1u,__ATOMIC_RELAXED);
     governor_.frame(ran,khz(ceiling()),since,done,due,period);
 #if !defined(ADRENO830_HOST_TEST)
     if(done>since && due>since)
@@ -399,7 +403,14 @@ void A830Dcvs::window(uint64_t now)
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
         return;
     }
-    governor_.window(now,clock,lastBusyPermille_);
+    const bool adaptive=__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED);
+    if(adaptive) {
+        // Single DCVS writer, thermal poll exchanges the peak every 100 ms.
+        uint32_t peak=__atomic_load_n(&peakBusy,__ATOMIC_RELAXED);
+        if(lastBusyPermille_>peak)__atomic_store_n(&peakBusy,uint32_t(lastBusyPermille_),__ATOMIC_RELAXED);
+        if(lastBusyPermille_<A830Governor::BusySlow)__atomic_fetch_add(&quietWindows,1ULL,__ATOMIC_RELAXED);
+    }
+    governor_.window(now,clock,lastBusyPermille_,adaptive);
 }
 
 uint8_t A830Dcvs::wanted(uint64_t now) const
@@ -578,6 +589,14 @@ extern "C" void adreno830_dcvs_submit(void)
 extern "C" void sm8750_gpu_input_boost(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
+}
+
+extern "C" uint32_t erhai_gpu_feedback(bool enabled,uint32_t *misses,uint64_t *quiet)
+{
+    __atomic_store_n(&adaptiveGpu,uint32_t(enabled),__ATOMIC_RELAXED);
+    *misses=__atomic_exchange_n(&missedFrames,0u,__ATOMIC_RELAXED);
+    *quiet=__atomic_load_n(&quietWindows,__ATOMIC_RELAXED);
+    return __atomic_exchange_n(&peakBusy,0u,__ATOMIC_RELAXED);
 }
 
 extern "C" void adreno830_dcvs_park(void)

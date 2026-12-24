@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
 #include "GpuDesk.h"
+#include "A830Governor.h"
 #include "erhai/ErhaiGpuInputs.h"
 #include "A830Suspend.h"
 #include "Adreno830OppMax.h"
@@ -373,8 +374,24 @@ static void testInputPrewakeAndBoost()
     adreno830_dcvs_set_ceiling(0);
 }
 
+static void testQuietRelease()
+{
+    A830Governor stock, trial;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned busy = i ? 150 : 950;
+        stock.window(i, 600000, busy);
+        trial.window(i, 600000, busy, true);
+        if (i < 2) CHECK(trial.khz() == stock.khz());
+    }
+    CHECK(stock.khz() == 1200000);
+    CHECK(trial.khz() == 120000);
+    trial.window(3, 600000, 950, true);
+    CHECK(trial.khz() == stock.khz());
+}
+
 int main()
 {
+    testQuietRelease();
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();
