@@ -112,7 +112,7 @@ def root_matches(inventory, root_image, *, binding=None):
                     else inventory['root_stat'][2:4] == current[2:4])
     digest = inventory.get('root_sha256')
     return bool(digest and stat_matches
-                and digest == (binding['root_sha256'] if binding else stable_digest(root_image)[1]))
+                and digest == (binding['root_sha256'] if binding else stable_digest_cached(root_image)[1]))
 
 
 def disk_volumes(path, layout=None):
@@ -146,6 +146,26 @@ def stable_digest(path):
     return stamp, digest
 
 
+def stable_digest_cached(path):
+    """stable_digest() with a sidecar keyed by the full stat stamp; a rewritten image invalidates it."""
+    path = Path(path)
+    cache_path = path.parent / '.root-digest.json'
+    try:
+        cached = json.loads(cache_path.read_text())
+        stamp = input_stamp(path.stat())
+        if (cached.get('path') == str(path.resolve()) and cached.get('stamp') == list(stamp)
+                and isinstance(cached.get('sha256'), str) and len(cached['sha256']) == 64):
+            return stamp, cached['sha256']
+    except (OSError, ValueError, TypeError):
+        pass
+    stamp, digest = stable_digest(path)
+    try:
+        write_inventory(cache_path, dict(path=str(path.resolve()), stamp=list(stamp), sha256=digest))
+    except OSError:
+        pass
+    return stamp, digest
+
+
 def require_stamp(path, stamp):
     if input_stamp(Path(path).stat()) != stamp:
         raise ValueError(f'{path}: image changed while building its trust inventory')
@@ -153,7 +173,7 @@ def require_stamp(path, stamp):
 
 def root_binding(root_image):
     if sys.platform == 'darwin':
-        stamp, digest = stable_digest(root_image)
+        stamp, digest = stable_digest_cached(root_image)
         return dict(root_stat=list(stamp[:4]), root_platform='darwin', root_sha256=digest)
     return dict(root_stat=root_stat(root_image), root_platform=sys.platform, root_sha256=None)
 
@@ -169,18 +189,18 @@ def write_inventory(path, record):
             staged.unlink(missing_ok=True)
 
 
-def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None, tools=None, layout=None):
+def scan(root_image, data_seed, work, scanner, root_inventory=None, project_image=None, tools=None, layout=None, binding=None):
     if sys.platform == 'darwin' and scanner is not None:
         raise ValueError('--scanner is only supported by the Linux APFS guest')
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     if sys.platform == 'darwin':
         with tempfile.TemporaryDirectory(dir=work, prefix='.scan-') as folder:
-            return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, Path(folder), tools, layout)
-    return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work, tools, layout)
+            return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, Path(folder), tools, layout, binding)
+    return _scan(root_image, data_seed, work, scanner, root_inventory, project_image, work, tools, layout, binding)
 
 
-def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools=None, layout=None):
+def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, scratch, tools=None, layout=None, binding=None):
     """ROOT_IMAGE is the system disk; DATA_SEED the empty seed the boot bundle carries for it (bound, never scanned). TOOLS
     runs the scan (apfs_vm: a guest by default); LAYOUT is the disk's (disk.json beside the disk by default)."""
     packed = [('Project', project_image)] if project_image else []
@@ -188,8 +208,13 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
     if sys.platform == 'darwin':
         import apfs_macos
         targets = [] if root_inventory else apfs_macos.system_targets(root_image)
-        root_stamp, root_hash = stable_digest(root_image)
-        binding = dict(root_stat=list(root_stamp[:4]), root_platform='darwin', root_sha256=root_hash)
+        if binding is None:
+            root_stamp, root_hash = stable_digest_cached(root_image)
+            binding = dict(root_stat=list(root_stamp[:4]), root_platform='darwin', root_sha256=root_hash)
+        else:
+            root_stamp = input_stamp(Path(root_image).stat())
+            if list(root_stamp[:4]) != binding.get('root_stat'):
+                raise ValueError('Root image changed since the supplied binding')
         stamps = {root_image: root_stamp}
         packed_hashes = {}
         if root_inventory:

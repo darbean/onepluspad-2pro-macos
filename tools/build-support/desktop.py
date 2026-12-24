@@ -342,7 +342,7 @@ def _final_trustcache(work, inputs, cache_stage):
                         if archive.is_file() and pin['archive_env'] not in os.environ:
                             os.environ[pin['archive_env']] = str(archive)
                 inventory = trust_gate.scan(root, data, work, trust_gate.prepare_scanner(work), root_inventory=system,
-                                            project_image=project)
+                                            project_image=project, binding=binding)
             finally:
                 os.environ.clear()
                 os.environ.update(prev_env)
