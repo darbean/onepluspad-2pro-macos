@@ -37,14 +37,24 @@ def _run(command, **options):
 
 
 @contextmanager
-def mkapfs():
-    """Build the locked formatter for ordinary scratch files, without mounting or sudo."""
+def mkapfs(source=None):
+    """Build the locked formatter for ordinary scratch files, without mounting or sudo.
+
+    SOURCE optionally names a local cached apfsprogs tree (a pinned checkout, or one already carrying
+    the .pinned stamp from apfs_vm.Tools.source); otherwise the pinned source is fetched normally.
+    """
     from apfs_vm import Tools
 
     with tempfile.TemporaryDirectory(prefix='erhai-mkapfs-') as tmp:
         tools = Tools(tmp)
-        tree = tools.source('apfsprogs')
-        _run(['patch', '-s', '-p1', '-d', tree, '-i', HERE / 'patches/apfsprogs-darwin.patch'])
+        if source is not None:
+            source = Path(source)
+            tree = Path(tmp) / 'apfsprogs'
+            shutil.copytree(source, tree, ignore=shutil.ignore_patterns('.git', '.pinned', '*.orig'))
+        else:
+            tree = tools.source('apfsprogs')
+        if '#include <linux/types.h>' in (tree / 'include/apfs/types.h').read_text():
+            _run(['patch', '-s', '-p1', '-d', tree, '-i', HERE / 'patches/apfsprogs-darwin.patch'])
         # Use the lock for version.h: the pinned archive lacks the Git metadata used by mkapfs/Makefile.
         version = tools.lock['apfsprogs']['commit'][:8]
         (tree / 'mkapfs/version.h').write_text(f'#define GIT_COMMIT "{version}"\n')
