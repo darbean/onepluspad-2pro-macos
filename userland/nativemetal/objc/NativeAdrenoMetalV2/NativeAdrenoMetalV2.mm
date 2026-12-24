@@ -19,6 +19,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include "WsFrameTrace.h"
 #if __has_include(<IOKit/IOKitLib.h>)
 #include <IOKit/IOKitLib.h>
 #else
@@ -2931,6 +2932,7 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
         method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            nm_ws_trace::begin();
             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
                                      std::memory_order_relaxed);
@@ -2950,13 +2952,17 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
             const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+            nm_ws_trace::record("drain");
             nm_v2_ws_drain_pending_submits();
+            nm_ws_trace::record("drained");
             gNmWsInExternalUpdate.store(false, std::memory_order_release);
             if (prof) {
                 gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
             }
-            return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+            const BOOL result = finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+            nm_ws_trace::record("finish");
+            return result;
         }));
         gNmWsFinishHooked.store(true, std::memory_order_release);
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
@@ -12934,6 +12940,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _retainedReferences;
     uint32_t _diagDrawCount;
     uint32_t _diagDispatchCount;
+    nm_ws_trace::Buffer _wsTrace;
     uint32_t _diagLastRpW;
     uint32_t _diagLastRpH;
     uint32_t _diagLastRpMrt;
@@ -24640,6 +24647,15 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             cb->_opCountAtCommit = preCommitOpCount;
             cb->_drawsAtCommit = cb->_diagDrawCount;
             cb->_dispatchesAtCommit = cb->_diagDispatchCount;
+            if (nm_ws_trace::active.load(std::memory_order_relaxed)) {
+                const uint32_t flags = (cb->_hasDirectCaptureWrite ? 1u : 0u) |
+                    (cb->_hasExternalIosurfaceWrite ? 2u : 0u) | (hasShadow ? 4u : 0u) |
+                    (cb->_presentedDrawables.count ? 8u : 0u) | (preferInline ? 16u : 0u) |
+                    (cb->_hasEventWaits ? 32u : 0u);
+                nm_ws_trace::record("commit", cb->_wsTrace.token(), cb->_segments.count,
+                                    cb->_diagDrawCount, cb->_diagDispatchCount,
+                                    cb->_wsTrace.blits.load(std::memory_order_relaxed), flags);
+            }
             const BOOL baseCoalesce = (cb->_batch != nullptr &&
                                        cb->_error == nil &&
                                        !cb->_waitFlagAtCommit &&
@@ -25236,6 +25252,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     [_waitCond unlock];
 }
 - (void)_markScheduledHandlersDoneWithQueue:(dispatch_queue_t)cbQ {
+    nm_ws_trace::record("scheduledDone", _wsTrace.token());
     [_waitCond lock];
     _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
     _submitDone = YES;
@@ -25245,6 +25262,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     [_waitCond unlock];
 }
 - (void)_markCompletedHandlersDone {
+    nm_ws_trace::record("completedDone", _wsTrace.token());
     [_waitCond lock];
     _completionStatePublished = YES;
     _completedHandlersDone = YES;
@@ -26982,6 +27000,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self _executeCommitOnSubmitQueueWithCoalesced:nil];
 }
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
+    nm_ws_trace::Scope traceScope(_wsTrace, "execute", "executeEnd");
     NM_CPUPROF_SCOPE(kNmProfCommit);
     NSArray<NMV2PendingEventOp *> *waits = nil;
     NSArray<NMV2CmdSegment *> *segs = nil;
@@ -27144,6 +27163,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                                                   batch:seg->_batch
                                                                outFence:&segFence
                                                              outFaulted:&segPreFault];
+                    nm_ws_trace::record("segment", _wsTrace.token(), segFence);
                     if (segPreFault) {
                         if (segLeaseId != 0ULL) [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
                         if (segResHeld) [st _releaseShadowReservationsForEntries:mergedSegSyncs];
@@ -27459,6 +27479,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                              batch:_batch
                                           outFence:&submittedFence
                                         outFaulted:&tailPreFault];
+        nm_ws_trace::record("tail", _wsTrace.token(), submittedFence);
         if (tailPreFault) {
             if (tailDirectLeaseId != 0ULL) {
                 [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
@@ -27541,6 +27562,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         for (NMV2CommandBuffer *f in coalescedFollowers) {
             NMV2_LOCK(f) {
                 f->_kernelStartTime = leaderKStart;
+                nm_ws_trace::record("mergedInto", f->_wsTrace.token(), _wsTrace.token());
                 f->_kernelEndTime = leaderKEnd;
                 f->_gpuStartTime = leaderKEnd;
                 f->_fenceValue = leaderFence;
@@ -27574,7 +27596,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (capFence != 0ULL) {
             const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
                 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+            nm_ws_trace::record("captureWait", _wsTrace.token(), capFence);
             (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+            nm_ws_trace::record("captureWaitEnd", _wsTrace.token(), capFence);
             if (__builtin_expect(t0 != 0ULL, 0)) {
                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
@@ -28486,6 +28510,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [_waitCond unlock];
 }
 - (void)commit {
+    nm_ws_trace::Scope traceScope(_wsTrace, "apiCommit", "apiCommitEnd");
     [self _waitForActiveEncodersBeforeCommit];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
@@ -28641,6 +28666,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self commit];
 }
 - (BOOL)commitAndWaitUntilSubmitted {
+    nm_ws_trace::Scope traceScope(_wsTrace, "apiSubmitWait", "apiSubmitWaitEnd");
     [self _waitForActiveEncodersBeforeCommit];
     static const BOOL sWsSyncCaw = []() -> BOOL {
         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
@@ -28772,6 +28798,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 }
 - (void)waitUntilScheduled {
+    nm_ws_trace::Scope traceScope(_wsTrace, "waitScheduled", "waitScheduledEnd");
     NM_CPUPROF_SCOPE(kNmProfWaitSched);
     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
@@ -28809,6 +28836,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [_waitCond unlock];
 }
 - (void)waitUntilCompleted {
+    nm_ws_trace::Scope traceScope(_wsTrace, "waitCompleted", "waitCompletedEnd");
     NM_CPUPROF_SCOPE(kNmProfWaitComp);
     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
         pthread_equal(pthread_self(), gNmCpuProf.mainTid)) {
@@ -28878,6 +28906,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [_waitCond unlock];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    if (nm_ws_trace::active.load(std::memory_order_relaxed))
+        _wsTrace.blits.fetch_add(1, std::memory_order_relaxed);
     NM_CPUPROF_SCOPE(kNmProfBlitEnc);
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
     enc->_cmdBuf = self;

@@ -2819,3 +2819,8 @@ run = "python3 tests/metal/check_spill_pages.py"
 name = "compare-app-memory"
 paths = ["tools/compare-app-memory.sh", "tests/compare-app-memory.sh"]
 run = "bash tests/compare-app-memory.sh"
+
+[[test]]
+name = "metal-ws-trace"
+paths = ["tools/native-metal/ws-trace.py", "tests/metal/test_ws_trace.py", "userland/nativemetal/objc/NativeAdrenoMetalV2/WsFrameTrace.h"]
+run = "python3 tests/metal/test_ws_trace.py"
