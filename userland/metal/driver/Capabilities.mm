@@ -140,7 +140,9 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (uint64_t)sharedMemorySize { return _gpu->limits.workingSetBytes; }
 - (uint64_t)dedicatedMemorySize { return 0; }
 
-- (NSString *)vendorName { return @"Qualcomm"; }
+// AppleMetalOpenGLRenderer keys its capability table on the vendor name and aborts in GLDDeviceRec::initWithDisplayMask
+// when it knows neither AMD, NVIDIA nor Intel; keep Qualcomm visible, but include NVIDIA for that compatibility path.
+- (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
 - (NSString *)familyName { return @"Adreno"; }
 - (NSString *)productName { return @"830"; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }

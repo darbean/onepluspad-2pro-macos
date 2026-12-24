@@ -45,6 +45,9 @@ CASE("capability.families") {
            device.maxBufferLength, device.recommendedMaxWorkingSetSize);
     expect(device.hasUnifiedMemory && !device.isRemovable && !device.isHeadless, @"the device does not say it is the built-in one");
     expect(device.name.length && device.registryID, @"the device has the name %@ and the registry ID %llu", device.name, device.registryID);
+    // AppleMetalOpenGLRenderer selects its compatibility table from vendorName; without NVIDIA it aborts in GLDDeviceRec::initWithDisplayMask.
+    expect([device.vendorName containsString:@"NVIDIA"], @"vendorName is %@; AppleMetalOpenGLRenderer needs the NVIDIA compatibility path",
+           device.vendorName);
     id<MTLDevice> same = queue.device;
     expect(same.registryID == device.registryID, @"the queue is of another device");
 }
