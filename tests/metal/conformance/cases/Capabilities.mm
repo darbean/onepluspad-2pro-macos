@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What the device says about itself, tried out: each YES by a small program, each limit at its edge, each NO by asking anyway.
 #import "../Gpu.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 namespace {
 
@@ -50,6 +52,20 @@ CASE("capability.families") {
            device.vendorName);
     id<MTLDevice> same = queue.device;
     expect(same.registryID == device.registryID, @"the queue is of another device");
+}
+
+CASE("capability.opengl-refusal") {
+    // AppleMetalOpenGLRenderer sends both without respondsToSelector:; absence raises NSInvalidArgumentException.
+    SEL newDrawable = sel_registerName("newGLDrawable");
+    require([device respondsToSelector:newDrawable], @"the OpenGL drawable entry point is missing");
+    id drawable = ((id (*)(id, SEL))objc_msgSend)(device, newDrawable);
+    expect(drawable == nil, @"an onscreen OpenGL drawable was made without a WindowServer surface bridge");
+    SEL surfaceMode = sel_registerName("getSurfaceMode:width:height:forId:");
+    require([device respondsToSelector:surfaceMode], @"the OpenGL surface query is missing");
+    uint64_t mode = 0;
+    uint32_t width = 0, height = 0;
+    int result = ((int (*)(id, SEL, uint64_t *, uint32_t *, uint32_t *, uint32_t))objc_msgSend)(device, surfaceMode, &mode, &width, &height, 1u);
+    expect(result != 0, @"unknown WindowServer surface returned mode %llu, %ux%u", mode, width, height);
 }
 
 CASE("capability.largest-textures") {

@@ -48,10 +48,10 @@ OBJECTS = {
 UNANSWERED = {
     # Resource groups, fixed addresses, captures, OpenGL, and shaders from compiled graphs.
     'AdrenoDevice': """
-        getSurfaceMode:width:height:forId: indirectArgumentBufferDecodingData isSystemDefaultDevice
+        indirectArgumentBufferDecodingData isSystemDefaultDevice
         mapShaderSampleBufferWithBuffer:capacity:size: newBufferWithBytes:length:options:gpuAddress:
         newBufferWithBytesNoCopy:length:options:gpuAddress:deallocator: newBufferWithDescriptor: newBufferWithLength:options:gpuAddress:
-        newGLDrawable newIndirectArgumentEncoderWithArguments: newLibraryWithCIFiltersForComputePipeline:imageFilterFunctionInfo:error:
+        newIndirectArgumentEncoderWithArguments: newLibraryWithCIFiltersForComputePipeline:imageFilterFunctionInfo:error:
         newLibraryWithGraphs:functions:error: newLibraryWithGraphsSPI:functions:error: newMotionEstimationPipelineWithDescriptor:
         newRenderPipelineStateWithTileDescriptor:completionHandler: newRenderPipelineStateWithTileDescriptor:error:
         newResourceGroupFromResources:count: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: reserveGPUAddressRange:

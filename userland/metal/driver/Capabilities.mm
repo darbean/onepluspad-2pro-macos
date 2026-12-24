@@ -3,6 +3,7 @@
 // GPUs; the methods here are the answers in which this GPU or this driver differs.
 #import "Texture.h"
 
+#include <IOKit/IOKitLib.h>
 #include <algorithm>
 #include <stdlib.h>
 
@@ -139,6 +140,15 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (NSUInteger)recommendedMaxWorkingSetSize { return _gpu->limits.workingSetBytes; }
 - (uint64_t)sharedMemorySize { return _gpu->limits.workingSetBytes; }
 - (uint64_t)dedicatedMemorySize { return 0; }
+
+// AppleMetalOpenGLRenderer calls these two without a respondsToSelector: check. Onscreen OpenGL drawables need a
+// WindowServer surface bridge this driver does not have yet, so refuse them explicitly instead of raising an
+// unrecognized-selector exception. Offscreen OpenGL contexts keep working through the inherited Metal paths.
+- (id)newGLDrawable { return nil; }
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)sid {
+    (void)mode; (void)width; (void)height; (void)sid;
+    return kIOReturnUnsupported;
+}
 
 // AppleMetalOpenGLRenderer keys its capability table on the vendor name and aborts in GLDDeviceRec::initWithDisplayMask
 // when it knows neither AMD, NVIDIA nor Intel; keep Qualcomm visible, but include NVIDIA for that compatibility path.
