@@ -673,6 +673,25 @@ void testPrimeProfiles()
     CHECK(feedback.until == 0 && feedback.target(11003000, 1000, 1024) == 800);
     CHECK(feedback.target(12003000, 1000, 0) == 920);
 
+    governor::PrimeCeiling limit{};
+    CHECK(limit.update(true, 100, true, 750, 12) == 12);
+    CHECK(limit.update(true, 200, false, 750, 12) == 12);
+    CHECK(limit.update(true, 300, true, 750, 12) == 12);
+    CHECK(limit.update(true, 400, true, 750, 12) == 11);
+    CHECK(limit.update(true, 500, false, 900, 12) == 10);
+    CHECK(limit.update(true, 600, false, 821, 12) == 10);
+    CHECK(limit.update(true, 700, false, 820, 12) == 10);
+    CHECK(limit.update(true, 800, false, -2049, 12) == 10);
+    for (unsigned ms = 900; ms < 1900; ms += 100)
+        CHECK(limit.update(true, ms, false, 820, 12) == 10);
+    for (unsigned ms = 1900; ms < 2900; ms += 100)
+        CHECK(limit.update(true, ms, false, 820, 12) == 11);
+    CHECK(limit.update(true, 2900, false, 820, 12) == 12);
+    CHECK(limit.update(true, 3000, true, 960, 1) == 0);
+    CHECK(limit.update(true, 3400, true, 750, 12) == 12);
+    CHECK(limit.update(true, 3500, true, 750, 12) == 11);
+    CHECK(limit.update(false, 3600, true, 980, 12) == 12);
+
     governor::CoolingRelease release{};
     CHECK(release.update(4, 10, true) == 4);
     CHECK(release.update(0, 20, true) == 4);

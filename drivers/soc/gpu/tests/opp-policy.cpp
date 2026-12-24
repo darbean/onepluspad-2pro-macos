@@ -30,7 +30,7 @@ static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dc
         failed.startThread=[](void *,void (*)(void *),void *) -> IOReturn {return kIOReturnNotReady;};
         CHECK(dcvs.init(c,table,gIo,failed,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
         CHECK(dcvs.start()==kIOReturnNotReady);
-        CHECK(erhai_gpu_profile(3)==-1 && adreno830_dcvs_deadline_boost_mode()==1);
+        CHECK(erhai_gpu_profile(1)==-1 && adreno830_dcvs_deadline_boost_mode()==3);
     }
     CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
     CHECK(dcvs.start()==kIOReturnSuccess);

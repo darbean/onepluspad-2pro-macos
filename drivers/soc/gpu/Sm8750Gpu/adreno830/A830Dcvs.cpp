@@ -21,9 +21,13 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
-// Keep f1009af's sm8750_gpu_deadline_boost default. Two low bits encode the four modes.
+// Two low bits encode the four modes.
 // The remaining bits distinguish a rapid 2 -> 0 -> 2 between service ticks.
+#ifdef ADRENO830_MACOS
+uint32_t gDeadlineControl=3; // Personal preset 3 from 69c7ce7, paired with fast down in Adreno830Start.
+#else
 uint32_t gDeadlineControl=1;
+#endif
 constexpr uint32_t DeadlineModeMask=3;
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */

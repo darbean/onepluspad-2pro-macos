@@ -239,6 +239,8 @@ class Sm8750Thermal : public IOService {
     void applyClassPolicy();
     envelope::Zones zones{};
     governor::CoolingRelease primeRelease{};
+    governor::PrimeCeiling primeCeiling{};
+    int primeSampleDeciC = -2049;
     int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
     int publishedThermalState = -1;
@@ -488,6 +490,17 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
         if (ceiling > thermalCeilingLevel) ceiling = thermalCeilingLevel;
     }
 
+    if (d == 1 && !critical) {
+        const int prime = __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) & 7;
+        const bool feedback = effectiveMode == 2 && prime == 4 && erhai_gpu_profile(-1) == 3;
+        int level = -1;
+        const bool top = feedback && scmi::fastLevelGet(fcGet[d], dom, level) && level == int(dom.count - 1);
+        const unsigned limit = primeCeiling.update(feedback, nowUs(nullptr) / 1000, top,
+                                                    primeSampleDeciC, dom.count - 1);
+        if (ceiling > limit) ceiling = limit;
+        setProperty("cpu1-feedback-steps", dom.count - 1 - limit, 32);
+    }
+
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
@@ -591,6 +604,7 @@ void Sm8750Thermal::poll() {
     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
     bool critical = false;
+    primeSampleDeciC = -2049;
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].base) continue;
         int peak = -2049, passivePeak = -2049;
@@ -617,6 +631,7 @@ void Sm8750Thermal::poll() {
             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
             if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
         }
+        if (c == 1) primeSampleDeciC = passivePeak;
         if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
         if (doLog || critical) {
             if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);

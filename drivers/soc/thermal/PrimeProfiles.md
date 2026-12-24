@@ -2,9 +2,12 @@
 # Personal SM8750 Prime experiment
 
 This personal image starts with `power_profile=4`, `cooling_hysteresis=0`,
-`machdep.sm8750_gpu_fast_down=1` and `machdep.sm8750_gpu_deadline_boost=1`.
-For a stock baseline set `sudo sysctl kern.erhai_cpu.power_profile=0 machdep.sm8750_gpu_fast_down=0`.
-Check both again after sleep and wake. Use the existing governor
+`machdep.sm8750_gpu_fast_down=1` and `machdep.sm8750_gpu_deadline_boost=3`.
+For a joint baseline use
+`sudo sysctl kern.erhai_power.profile=0`. For CPU-only comparisons change
+only `kern.erhai_cpu.power_profile` and leave GPU settings fixed. A custom
+combination can read back as -1. Check controls again after sleep and wake.
+Use the existing governor
 (mode 2). Keep GPU policy and screen brightness fixed. Read both controls
 after changing them. Restore the recorded original values after testing.
 
@@ -54,9 +57,26 @@ before switching. Restore a custom profile with the individual controls.
 | profile | Prime | GPU fast down | GPU deadline | Non-input wake |
 |---|---|---|---|---|
 | 0 | 0 | 0 | 0 | 660 MHz for 80 ms |
-| 1 (boot) | 4 | 1 | 1 | 660 MHz for 80 ms |
+| 1 | 4 | 1 | 1 | 660 MHz for 80 ms |
 | 2 | 4 | 1 | 2 | 660 MHz for 80 ms |
-| 3 | 4 | 1 | 3 | twice pre-idle policy for 50 ms |
+| 3 (boot) | 4 | 1 | 3 | twice pre-idle policy for 50 ms |
+
+Preset 3 alone adds a Prime ceiling at the next thermal poll (~100 ms).
+Two consecutive SCMI fast-channel readings at maximum exclude the top
+level. This estimates sustained use and cannot bound exact residency.
+A fresh TSENS1 passive peak of 90 C or more excludes the top two levels.
+Release one level per second at or below 82 C. Missing temperature pauses
+release. A poll observing a different preset or a gap over 250 ms resets history.
+Inspect cpu1-feedback-steps alongside cpu1-ceiling-khz and cpu1-current-khz.
+Board limits and user caps still win. Thermal pressure tracks board trips.
+
+These personal trial settings use the scroll test stop point, the board CPU
+8 C hysteresis and the existing CoolingRelease cadence. The 250 ms gap
+allows two normal polls plus jitter. On 69c7ce7 a short scroll coincided
+with 100.8 C and another peak occurred outside scrolling. Compare with
+69c7ce7 preset 3 at fixed brightness and battery conditions, logging
+temperature, frame intervals, input latency and system power. Stop at 90 C.
+Use preset 1 for the previous boot policy.
 
 Readback derives from the controls. A custom combination or unavailable
 governor reads -1. The GPU deadline selector also selects the wake behavior.

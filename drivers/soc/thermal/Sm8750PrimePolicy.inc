@@ -119,3 +119,26 @@ struct CoolingRelease {
     return held;
   }
 };
+
+// Personal preset 3 experiment. Two sampled top levels are a proxy for
+// residency. The thermal worker owns this state, including release timing.
+struct PrimeCeiling {
+  CoolingRelease release{};
+  uint64_t lastMs = 0;
+  bool previousTop = false;
+
+  unsigned update(bool enabled, uint64_t nowMs, bool top, int deciC, unsigned maxLevel)
+  {
+    if (!enabled || nowMs <= lastMs || nowMs - lastMs > 250) *this = {};
+    if (!enabled) return maxLevel;
+    lastMs = nowMs;
+    unsigned steps = top && previousTop ? 1u : 0u;
+    previousTop = top;
+    if (deciC >= 900) steps = 2;
+    // A missing reading cannot establish that the cluster cooled.
+    if ((deciC == -2049 || deciC > 820) && steps < release.held)
+      steps = release.held;
+    const unsigned held = release.update(steps, nowMs, true);
+    return held < maxLevel ? maxLevel - held : 0;
+  }
+};
