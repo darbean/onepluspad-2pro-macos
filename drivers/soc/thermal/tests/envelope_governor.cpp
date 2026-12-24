@@ -657,6 +657,19 @@ void testPrimeProfiles()
     CHECK(policy.demand(tr, mask, t, max, max, 1000000, 4) == 1000000);
     policy.leave();
 
+    governor::Tracker compute{};
+    compute.halfLife = 32000;
+    compute.cores[6].slot = (t << 12) | 1024;
+    compute.boostInput(t, 100);
+    governor::PrimeSample observed{};
+    CHECK(compute.domainDemandKhz(mask, t, 1017600, max, max, 1, &observed) == max);
+    CHECK(observed.workCpu == 6 && observed.wallCpu == 6 && observed.computeKhz() == 1272000);
+    compute.cores[7].fiSlot = (t << 12) | 768;
+    governor::PrimeSample split{};
+    compute.domainDemandKhz(mask | (1ULL << 7), t, 1017600, max, max, 1, &split);
+    CHECK(split.workCpu == 7 && split.wallCpu == 6);
+    CHECK(observed.input == 2438400 && observed.load == max);
+
     governor::PrimeFeedback feedback{};
     CHECK(feedback.target(1000, 1000, 0) == 920);
     unsigned active = 0, longest = 0, run = 0;
@@ -673,24 +686,56 @@ void testPrimeProfiles()
     CHECK(feedback.until == 0 && feedback.target(11003000, 1000, 1024) == 800);
     CHECK(feedback.target(12003000, 1000, 0) == 920);
 
+    auto table = makeDomain(kPrimeOpps);
+    table.count = 13;
+    auto small = table;
+    small.count = 2;
     governor::PrimeCeiling limit{};
-    CHECK(limit.update(true, 100, true, 750, 12) == 12);
-    CHECK(limit.update(true, 200, false, 750, 12) == 12);
-    CHECK(limit.update(true, 300, true, 750, 12) == 12);
-    CHECK(limit.update(true, 400, true, 750, 12) == 11);
-    CHECK(limit.update(true, 500, false, 900, 12) == 10);
-    CHECK(limit.update(true, 600, false, 821, 12) == 10);
-    CHECK(limit.update(true, 700, false, 820, 12) == 10);
-    CHECK(limit.update(true, 800, false, -2049, 12) == 10);
+    CHECK(limit.update(true, 100, true, 750, table, 0) == 12);
+    CHECK(limit.update(true, 200, false, 750, table, 0) == 12);
+    CHECK(limit.update(true, 300, true, 750, table, 0) == 12);
+    CHECK(limit.update(true, 400, true, 750, table, 0) == 11);
+    CHECK(limit.update(true, 500, false, 900, table, 0) == 10);
+    CHECK(limit.update(true, 600, false, 821, table, 0) == 10);
+    CHECK(limit.update(true, 700, false, 820, table, 0) == 10);
+    CHECK(limit.update(true, 800, false, -2049, table, 0) == 10);
     for (unsigned ms = 900; ms < 1900; ms += 100)
-        CHECK(limit.update(true, ms, false, 820, 12) == 10);
+        CHECK(limit.update(true, ms, false, 820, table, 0) == 10);
     for (unsigned ms = 1900; ms < 2900; ms += 100)
-        CHECK(limit.update(true, ms, false, 820, 12) == 11);
-    CHECK(limit.update(true, 2900, false, 820, 12) == 12);
-    CHECK(limit.update(true, 3000, true, 960, 1) == 0);
-    CHECK(limit.update(true, 3400, true, 750, 12) == 12);
-    CHECK(limit.update(true, 3500, true, 750, 12) == 11);
-    CHECK(limit.update(false, 3600, true, 980, 12) == 12);
+        CHECK(limit.update(true, ms, false, 820, table, 0) == 11);
+    CHECK(limit.update(true, 2900, false, 820, table, 0) == 12);
+    CHECK(limit.update(true, 3000, true, 960, small, 0) == 0);
+    CHECK(limit.release.held == 1);
+    CHECK(limit.update(true, 3400, true, 750, table, 0) == 11);
+    CHECK(limit.update(false, 3410, false, 750, table, 0) == 12);
+    CHECK(limit.update(true, 3420, true, 750, table, 0) == 12);
+    CHECK(limit.update(true, 3500, true, 750, table, 0) == 11);
+    CHECK(limit.update(false, 3600, true, 980, table, 0) == 12);
+
+    CHECK(limit.update(true, 3700, true, 790, table, max) == 12);
+    CHECK(limit.update(true, 3800, true, 790, table, max) == 12);
+    CHECK(limit.update(true, 3900, true, 900, table, max) == 12);
+    CHECK(limit.update(true, 4000, true, 950, table, max) == 12);
+    CHECK(limit.update(true, 4100, true, 950, table, max) == 8);
+    CHECK(limit.update(true, 4200, false, 1000, table, max) == 7);
+    CHECK(limit.update(true, 4300, false, 920, table, max) == 7);
+    CHECK(limit.update(false, 4400, false, 790, table, 0) == 12);
+    CHECK(limit.update(true, 4500, false, 949, table, max) == 12);
+    CHECK(limit.update(true, 4600, false, 949, table, table.levels[10].khz) == 10);
+    CHECK(limit.update(true, 4700, false, 999, table, max) == 8);
+    CHECK(limit.update(false, 4800, false, 790, table, 0) == 12);
+    CHECK(limit.update(true, 4900, false, 1000, table, max) == 7);
+    CHECK(limit.update(true, 5000, false, 999, table, max) == 7);
+
+    CHECK(limit.update(false, 5100, false, 790, table, 0) == 12);
+    CHECK(limit.update(true, 5200, false, 950, table, max) == 12);
+    CHECK(limit.update(true, 5300, false, -2049, table, max) == 12);
+    CHECK(limit.update(true, 5600, false, 950, table, max) == 8);
+
+    CHECK(limit.update(false, 5700, false, 750, table, 0) == 12);
+    CHECK(limit.update(true, 5800, true, -2049, table, max) == 12);
+    CHECK(limit.update(true, 5900, true, -2049, table, max) == 11);
+    CHECK(limit.update(true, 6000, true, -2049, table, max) == 11);
 
     governor::CoolingRelease release{};
     CHECK(release.update(4, 10, true) == 4);

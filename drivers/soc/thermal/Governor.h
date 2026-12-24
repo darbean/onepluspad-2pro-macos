@@ -173,6 +173,12 @@ struct CoreLoad {
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
 
 struct PrimeSample {
+  uint32_t workCpu = 0, wallCpu = 0, jumpPermille = 0, targetPermille = kTargetPermille;
+  // Estimate before saturation jumps, floors and caps, retaining governor headroom.
+  uint32_t computeKhz() const
+  {
+    return uint32_t(work * 1000 / (uint64_t(targetPermille) * kSlotOne));
+  }
   uint32_t wall = 0, load = 0, interactive = 0, input = 0;
   uint64_t work = 0;
 };
@@ -379,10 +385,15 @@ class Tracker {
       fi = fade(fUtil0, ff);
     }
     if (sample) {
-      if (wall > sample->wall) sample->wall = wall;
+      if (wall > sample->wall) {
+        sample->wall = wall;
+        sample->wallCpu = cpu;
+      }
       const uint64_t w = uint64_t(effCur) * wall, f = uint64_t(maxKhz) * fi;
-      if (w > sample->work) sample->work = w;
-      if (f > sample->work) sample->work = f;
+      if (w > sample->work || f > sample->work) {
+        sample->work = w > f ? w : f;
+        sample->workCpu = cpu;
+      }
       if (saturated) return maxKhz;
     }
     const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(kTargetPermille) * kSlotOne));

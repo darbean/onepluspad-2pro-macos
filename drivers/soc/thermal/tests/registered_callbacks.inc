@@ -97,6 +97,12 @@ void IOSleep(unsigned)
 int cpuMode = 2;
 int powerProfile = 0;  // Exercise the stock callback path first.
 
+bool primeTracing() { return true; }
+void tracePrime(unsigned source, unsigned, unsigned, unsigned, const governor::PrimeSample &sample)
+{
+    CHECK(source == 1 || source == 2 || source == 4);
+    CHECK(sample.wall <= governor::kSlotOne);
+}
 #include "../SchedulerCallbacks.inc"
 
 void Dispatch::startStop()

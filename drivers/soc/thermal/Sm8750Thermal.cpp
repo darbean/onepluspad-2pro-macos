@@ -19,11 +19,13 @@
 #include <libkern/c++/OSSymbol.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
+SYSCTL_DECL(_machdep);
 #include <machine/machine_routines.h>
 #include "Scmi.h"
 #include "PmicAdc.h"
 #include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] (board-header.py)
 #include "Governor.h"
+#include "../frametrace/FrameTrace.h"
 #include "../gpu/ErhaiPowerProfile.h"
 #include "ThermalEnvelope.h"
 using namespace sm8750thermal;
@@ -135,6 +137,19 @@ void storeConnector(unsigned i, const ConnectorReading &r) {
 void halt(thread_call_param_t, thread_call_param_t) {
     static char reason[] = "Critical TSENS temperature";
     reboot_kernel(RB_HALT, reason);
+}
+// Same off-by-default timeline as GPU and display. No thread pointers or PIDs.
+ErhaiTraceRing primeTrace{0, 32768, 0, nullptr};
+struct sysctl_oid primeOids[2];
+bool primeTracing() { return erhaiTraceOn(&primeTrace); }
+void tracePrime(unsigned source, unsigned cpu, unsigned before, unsigned after,
+                const governor::PrimeSample &sample)
+{
+    if (!primeTracing() || before == after) return;
+    const unsigned jump = sample.jumpPermille ? sample.jumpPermille : governor::kBoostPermille;
+    const unsigned flags = (sample.input ? 1u : 0u) | (sample.interactive ? 2u : 0u);
+    erhaiTrace(&primeTrace, source, before | (after << 8) | (cpu << 16) | (sample.workCpu << 24),
+               sample.computeKhz(), sample.wall | (jump << 12) | (flags << 24) | (sample.wallCpu << 26));
 }
 #include "SchedulerCallbacks.inc"
 int railStatus SYSCTL_HANDLER_ARGS {
@@ -490,23 +505,26 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
         if (ceiling > thermalCeilingLevel) ceiling = thermalCeilingLevel;
     }
 
+    auto &ds = schedState.sched[d];
+    const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+    const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
+    governor::PrimeSample decision{};
+    uint32_t reqKhz = (taskDemand && !critical)
+        ? frequencyDemand(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d, d == 1 ? &decision : nullptr)
+        : 0;
+
     if (d == 1 && !critical) {
         const int prime = __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) & 7;
         const bool feedback = effectiveMode == 2 && prime == 4 && erhai_gpu_profile(-1) == 3;
         int level = -1;
         const bool top = feedback && scmi::fastLevelGet(fcGet[d], dom, level) && level == int(dom.count - 1);
         const unsigned limit = primeCeiling.update(feedback, nowUs(nullptr) / 1000, top,
-                                                    primeSampleDeciC, dom.count - 1);
+                                                    primeSampleDeciC, dom, decision.computeKhz());
         if (ceiling > limit) ceiling = limit;
+        if (reqKhz > dom.levels[ceiling].khz) reqKhz = dom.levels[ceiling].khz;
+        setProperty("cpu1-compute-khz", decision.computeKhz(), 32);
         setProperty("cpu1-feedback-steps", dom.count - 1 - limit, 32);
     }
-
-    auto &ds = schedState.sched[d];
-    const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
-    const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
-    const uint32_t reqKhz = (taskDemand && !critical)
-        ? frequencyDemand(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
-        : 0;
 
     int status = 0;
     if (schedState.fcSet[d].ready()) {
@@ -528,6 +546,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
                 __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
                 if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+                if (d == 1 && !critical && effectiveMode == 2)
+                    tracePrime(3, 63, current, unsigned(committed), decision);
                 applied[d] = committed;
             } else if (effectiveMode == 2) {
                 applied[d] = int(current);
@@ -778,6 +798,9 @@ bool Sm8750Thermal::prepareHardware() {
     }
     initScmi();
     for (auto *oid : controls) sysctl_register_oid(oid);
+    erhaiTraceRegister(primeOids, "erhai_trace_prime_on", "erhai_trace_prime",
+        [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) { return erhaiTraceControl(&primeTrace, oid, req); },
+        [](struct sysctl_oid *, void *, int, struct sysctl_req *req) { return erhaiTraceRead(&primeTrace, req); });
     for (unsigned d = 0; d < 2; ++d) {
         schedState.domains[d] = domains[d];
         if (!domains[d].count) continue;
@@ -849,6 +872,13 @@ void Sm8750Thermal::stop(IOService *provider) {
         loop->removeEventSource(timer);
     }
     taskDemand = false;
+    sysctl_unregister_oid(&primeOids[1]);
+    sysctl_unregister_oid(&primeOids[0]);
+    __atomic_store_n(&primeTrace.on, 0u, __ATOMIC_RELEASE);
+    if (primeTrace.entries) {
+        IOFreeData(primeTrace.entries, sizeof(ErhaiTraceEntry) * primeTrace.capacity);
+        primeTrace.entries = nullptr;
+    }
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {
         if (saved[d] < 0 || !domains[d].canSet) continue;

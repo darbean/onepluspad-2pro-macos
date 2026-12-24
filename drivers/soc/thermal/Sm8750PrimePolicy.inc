@@ -63,10 +63,12 @@ struct PrimePolicy {
   void leave() { __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE); }
 
   uint32_t demand(const Tracker &tr, uint64_t mask, uint64_t now, uint32_t cur,
-                  uint32_t maxKhz, uint32_t cap, int token, const int *control = nullptr)
+                  uint32_t maxKhz, uint32_t cap, int token, const int *control = nullptr,
+                  PrimeSample *decision = nullptr)
   {
     PrimeSample sample{};
     const uint32_t base = tr.domainDemandKhz(mask, now, cur, maxKhz, cap, 1, &sample);
+    if (decision) *decision = sample;
     if (!enter()) return base;
     if (control && __atomic_load_n(control, __ATOMIC_ACQUIRE) != token) {
       leave();
@@ -84,6 +86,10 @@ struct PrimePolicy {
     }
     target = profile == 1 ? 880 : profile == 2 ? 920 : feedback.target(now, tr.halfLife / 32, sample.wall);
     const unsigned jump = target == 920 ? 980 : target == 880 ? 950 : 900;
+    if (decision && profile != 3) {
+      decision->jumpPermille = jump;
+      decision->targetPermille = target;
+    }
     original = base;
     snapshot = sample;
     const uint32_t load = sample.wall * 1000u >= jump * kSlotOne ? maxKhz :
@@ -124,17 +130,34 @@ struct CoolingRelease {
 // residency. The thermal worker owns this state, including release timing.
 struct PrimeCeiling {
   CoolingRelease release{};
-  uint64_t lastMs = 0;
+  uint64_t lastMs = 0, hotSince = 0;
   bool previousTop = false;
 
-  unsigned update(bool enabled, uint64_t nowMs, bool top, int deciC, unsigned maxLevel)
+  unsigned update(bool enabled, uint64_t nowMs, bool top, int deciC, const scmi::Domain &dom,
+                  uint32_t loadKhz)
   {
-    if (!enabled || nowMs <= lastMs || nowMs - lastMs > 250) *this = {};
+    const unsigned maxLevel = dom.count ? dom.count - 1u : 0u;
+    if (!enabled || nowMs <= lastMs) *this = {};
+    if (nowMs - lastMs > 250) {
+      previousTop = false;
+      release.since = 0;
+    }
     if (!enabled) return maxLevel;
     lastMs = nowMs;
     unsigned steps = top && previousTop ? 1u : 0u;
     previousTop = top;
-    if (deciC >= 900) steps = 2;
+    // Personal ab5d574 trial: two steps still left 4089600 kHz at 102.7 C.
+    if (deciC >= 1000) steps = 5;
+    else if (deciC >= 950) steps = 4;
+    else if (deciC >= 900) steps = 2;
+    if (steps > maxLevel) steps = maxLevel;
+    if (deciC >= 900 && !hotSince) hotSince = nowMs;
+    if (deciC != -2049 && deciC <= 820) hotSince = 0;
+    // Protect real compute demand for two nominal polls per hot episode.
+    // Never relax an existing limit to grant a burst.
+    if (deciC != -2049 && steps > release.held && loadKhz > dom.levels[maxLevel - steps].khz &&
+        deciC < 1000 && (deciC < 900 || nowMs - hotSince < 200))
+      steps = release.held;
     // A missing reading cannot establish that the cluster cooled.
     if ((deciC == -2049 || deciC > 820) && steps < release.held)
       steps = release.held;

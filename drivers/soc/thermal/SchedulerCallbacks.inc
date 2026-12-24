@@ -4,10 +4,10 @@ governor::Tracker tracker;
 governor::PrimePolicy primePolicy;
 
 uint32_t frequencyDemand(uint64_t mask, uint64_t now, uint32_t cur, uint32_t maximum,
-                         uint32_t cap, unsigned domain) {
+                         uint32_t cap, unsigned domain, governor::PrimeSample *decision = nullptr) {
     const int token = domain == 1 ? __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) : 0;
-    if (token & 7) return primePolicy.demand(tracker, mask, now, cur, maximum, cap, token, &powerProfile);
-    return tracker.domainDemandKhz(mask, now, cur, maximum, cap, domain);
+    if (token & 7) return primePolicy.demand(tracker, mask, now, cur, maximum, cap, token, &powerProfile, decision);
+    return tracker.domainDemandKhz(mask, now, cur, maximum, cap, domain, decision);
 }
 // Shared by scheduler callbacks and the thermal work loop.
 struct SchedState {
@@ -77,8 +77,10 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
+    governor::PrimeSample decision{};
+    const bool tracing = d == 1 && primeTracing();
     const uint32_t reqKhz =
-        frequencyDemand(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
+        frequencyDemand(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d), tracing ? &decision : nullptr);
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
@@ -89,11 +91,14 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
             __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
             !schedState.fcSet[d].ready()) return;
         const auto request = quantum ? governor::FastRequest::RiseOnly : governor::FastRequest::Demand;
+        const unsigned before = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
             __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+            if (tracing)
+                tracePrime(quantum ? 2u : 1u, cpu, before, unsigned(appliedTarget), decision);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
         }
     };
@@ -147,9 +152,11 @@ void boostInputNow() {
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
             !schedState.fcSet[d].ready()) return;
+        const unsigned before = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
                                                 mach_absolute_time, governor::FastRequest::RiseOnly);
         if (appliedTarget >= 0) {
+            if (d == 1 && primeTracing()) tracePrime(4, 63, before, unsigned(appliedTarget), {});
             __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
         }

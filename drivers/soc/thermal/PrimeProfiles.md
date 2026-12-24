@@ -62,20 +62,31 @@ before switching. Restore a custom profile with the individual controls.
 | 3 (boot) | 4 | 1 | 3 | twice pre-idle policy for 50 ms |
 
 Preset 3 alone adds a Prime ceiling at the next thermal poll (~100 ms).
-Two consecutive SCMI fast-channel readings at maximum exclude the top
-level. This estimates sustained use and cannot bound exact residency.
-A fresh TSENS1 passive peak of 90 C or more excludes the top two levels.
-Release one level per second at or below 82 C. Missing temperature pauses
-release. A poll observing a different preset or a gap over 250 ms resets history.
-Inspect cpu1-feedback-steps alongside cpu1-ceiling-khz and cpu1-current-khz.
-Board limits and user caps still win. Thermal pressure tracks board trips.
+Two consecutive maximum samples request one step down unless the estimated
+work needs the top level. This is sampled evidence, not exact residency.
+The personal ab5d574 trial logged 102.7 C with a 4089600 kHz cap. Of 19
+samples at or above 95 C in the list window, 16 reached the cap. Trial
+bands below are relative to the full SCMI table, never stacked on board limits.
 
-These personal trial settings use the scroll test stop point, the board CPU
-8 C hysteresis and the existing CoolingRelease cadence. The 250 ms gap
-allows two normal polls plus jitter. On 69c7ce7 a short scroll coincided
-with 100.8 C and another peak occurred outside scrolling. Compare with
-69c7ce7 preset 3 at fixed brightness and battery conditions, logging
-temperature, frame intervals, input latency and system power. Stop at 90 C.
+| TSENS1 peak | Excluded levels | Trial ceiling on this tablet |
+| --- | ---: | ---: |
+| 90 to below 95 C | 2 | 4089600 kHz |
+| 95 to below 100 C | 4 | 3513600 kHz |
+| 100 C and above | 5 | 3283200 kHz |
+
+cpu1-compute-khz uses the busiest estimated work with governor headroom,
+before saturation jumps, input boosts, interactive floors and caps. Above
+the proposed ceiling, defer new restrictions for the first 200 ms from
+90 C (two nominal polls). At 100 C skip grace. Existing restrictions stay.
+Missing readings never grant a compute exception or release held steps.
+Only a valid reading at or below 82 C rearms grace within the preset.
+Release one level per cool second. Gaps over 250 ms restart cool timing
+and top sampling, preserving hot history. A poll outside preset 3 clears it.
+Inspect cpu1-feedback-steps, cpu1-ceiling-khz and cpu1-current-khz.
+Thermal pressure tracks board trips. Board and manual caps take priority.
+Compare against ab5d574 with fixed battery, brightness and foreground load.
+Stop workload at 90 C. Exercise hotter branches with synthetic tests.
+
 Use preset 1 for the previous boot policy.
 
 Readback derives from the controls. A custom combination or unavailable
@@ -91,3 +102,21 @@ of 1 means the helper returned success (including an already-low vote),
 Explicit boot overrides stay in effect. Switching presets never rewrites rails.
 After flashing, run `sudo sh drivers/soc/thermal/tests/joint-profile.sh` on the
 device. Check host votes, suspend/resume, DPU underruns and GPU recovery separately.
+
+## Prime transition attribution
+
+On the new image save the table with `ioreg -rc Sm8750Thermal -d1 > prime.txt`.
+Start with `sudo sysctl machdep.erhai_trace_prime_on=1`. Stop after a short
+sample with `sudo sysctl machdep.erhai_trace_prime_on=0` even if interrupted.
+Save `sysctl -b machdep.erhai_trace_prime > prime.bin`, then run
+`python3 tests/prime-trace.py prime.bin prime.txt > prime.csv` from this directory.
+
+The 32768-slot ETR1 ring records successful changed Prime fast-channel
+requests in governor mode, not actual hardware residency. Input events
+have no compute sample. Work CPU is the core contributing the largest
+work estimate. Wall CPU supplies the busiest wall-time estimate. Both
+can differ from the CPU invoking the callback. No PID attribution.
+Compute means the estimated work exceeded the preceding OPP below the new
+target. For jump-review compare the next transitions with frame times.
+A short jump may serve latency. Floor flags indicate activity only. Do not
+attribute a transition to a process solely from concurrent CPU usage.
