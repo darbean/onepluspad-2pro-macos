@@ -255,6 +255,9 @@ class Sm8750Thermal : public IOService {
     envelope::Zones zones{};
     governor::CoolingRelease primeRelease{};
     governor::PrimeCeiling primeCeiling{};
+    governor::SkinFeedback skinFeedback[2]{};
+    uint64_t skinStampMs = 0;
+    int skinMilliC = 0;
     int primeSampleDeciC = -2049;
     int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
@@ -508,31 +511,40 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
+    const bool feedback = !critical && effectiveMode == 2 && taskDemand &&
+        (__atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) & 7) == 4 && erhai_gpu_profile(-1) == 3;
     governor::PrimeSample decision{};
     uint32_t reqKhz = (taskDemand && !critical)
-        ? frequencyDemand(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d, d == 1 ? &decision : nullptr)
+        ? frequencyDemand(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d,
+                          (feedback || d == 1) ? &decision : nullptr)
         : 0;
 
+    const uint64_t pollMs = nowUs(nullptr) / 1000;
+    const bool fresh = skinStampMs && pollMs >= skinStampMs && pollMs - skinStampMs <= 1500;
+    const uint32_t skinCap = skinFeedback[d].update(feedback, pollMs, decision, schedState.maxKhz[d],
+                                                    fresh, skinMilliC, d);
+    if (skinCap) {
+        const unsigned limit = scmi::fastestAtMost(dom, skinCap);
+        if (ceiling > limit) ceiling = limit;
+    }
     if (d == 1 && !critical) {
-        const int prime = __atomic_load_n(&powerProfile, __ATOMIC_ACQUIRE) & 7;
-        const bool feedback = effectiveMode == 2 && prime == 4 && erhai_gpu_profile(-1) == 3;
         int level = -1;
         const bool top = feedback && scmi::fastLevelGet(fcGet[d], dom, level) && level == int(dom.count - 1);
-        const unsigned limit = primeCeiling.update(feedback, nowUs(nullptr) / 1000, top,
+        const unsigned limit = primeCeiling.update(feedback, pollMs, top,
                                                     primeSampleDeciC, dom, decision.computeKhz());
         if (ceiling > limit) ceiling = limit;
-        if (reqKhz > dom.levels[ceiling].khz) reqKhz = dom.levels[ceiling].khz;
         setProperty("cpu1-compute-khz", decision.computeKhz(), 32);
         setProperty("cpu1-feedback-steps", dom.count - 1 - limit, 32);
     }
 
+    if (reqKhz > dom.levels[ceiling].khz) reqKhz = dom.levels[ceiling].khz;
     int status = 0;
     if (schedState.fcSet[d].ready()) {
         FcGuard guard(schedState.fcLock[d]);
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet) {
             const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-            const unsigned desired = (critical || effectiveMode != 2 || current > ceiling) ? ceiling
+            const unsigned desired = (critical || effectiveMode != 2 || (!feedback && current > ceiling)) ? ceiling
                 : scmi::slowestAtLeast(dom, reqKhz);
             auto request = governor::FastRequest::Demand;
             if (critical || (current > ceiling && (current > thermalCeilingLevel ||
@@ -589,6 +601,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
+    snprintf(name, sizeof(name), "cpu%u-skin-cap-khz", d); setProperty(name, skinCap, 32);
+    snprintf(name, sizeof(name), "cpu%u-high-load-polls", d); setProperty(name, skinFeedback[d].samples, 32);
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
@@ -695,11 +709,21 @@ void Sm8750Thermal::poll() {
         }
         if (adcReady) {
             err = adc.convert(adc::skin, reading);
-            if (err == adc::Err::none) setProperty("skin-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            else removeProperty("skin-mC");
+            if (err == adc::Err::none) {
+                skinMilliC = reading.milliC;
+                skinStampMs = nowUs(nullptr) / 1000;
+                setProperty("skin-mC", uint64_t(uint32_t(skinMilliC)), 32);
+            } else {
+                skinStampMs = 0;
+                removeProperty("skin-mC");
+            }
             if (adc.stopped != adc::Err::none) adcReady = false;
         }
         readConnectors();
+    }
+    if (!adcReady && skinStampMs) {
+        skinStampMs = 0;
+        removeProperty("skin-mC");
     }
     const uint64_t now = mach_absolute_time();
     uint32_t speedPct = 100u;

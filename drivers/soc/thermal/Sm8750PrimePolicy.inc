@@ -165,3 +165,41 @@ struct PrimeCeiling {
     return held < maxLevel ? maxLevel - held : 0;
   }
 };
+
+// Personal mode 3 trial. The PM8550 skin channel is a board NTC, not
+// a surface measurement. It can only narrow the existing CPU ceiling.
+struct SkinFeedback {
+  unsigned samples = 0, band = 0;
+  uint64_t lastMs = 0;
+
+  unsigned update(bool enabled, uint64_t nowMs, const PrimeSample &demand, uint32_t maxKhz,
+                  bool fresh, int milliC, unsigned domain)
+  {
+    if (!enabled) {
+      *this = {};
+      return 0;
+    }
+    if (nowMs <= lastMs || nowMs - lastMs > 250) samples = 0;
+    lastMs = nowMs;
+    // Neither the input floor nor a saturation jump counts as work.
+    if (demand.wall * 1000u >= kBoostPermille * kSlotOne ||
+        uint64_t(demand.computeKhz()) * 1000 >= uint64_t(maxKhz) * kBoostPermille) {
+      if (samples < 3) ++samples;
+    } else {
+      samples = 0;
+    }
+    if (fresh) {
+      if (milliC <= 57000) band = 0;
+      else if (band == 2 && milliC <= 62000) band = 1;
+      if (samples == 3) {
+        if (milliC >= 65000) band = 2;
+        else if (milliC >= 60000 && !band) band = 1;
+      }
+    }
+    // ab5d574 Clang/Ray Tracer paired high requests: ~2.6/3.0 GHz
+    // readback. Round up to a device OPP, with one extra OPP below 65 C.
+    if (band == 2) return domain ? 3072000u : 2745600u;
+    if (band == 1) return domain ? 3283200u : 2918400u;
+    return 0;
+  }
+};

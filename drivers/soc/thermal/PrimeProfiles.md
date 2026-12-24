@@ -103,6 +103,40 @@ Explicit boot overrides stay in effect. Switching presets never rewrites rails.
 After flashing, run `sudo sh drivers/soc/thermal/tests/joint-profile.sh` on the
 device. Check host votes, suspend/resume, DPU underruns and GPU recovery separately.
 
+## Sustained CPU load and board temperature (personal preset 3)
+
+Each cluster independently counts consecutive governor polls with busiest
+core wall utilization or pre-jump compute demand at least 90% of maximum.
+Three observations span about 200 ms. A low sample clears the count.
+Input and interactive floors alone never qualify. No new frequency floor
+or hold timer is added. When demand drops below a newly imposed ceiling
+the governor requests the lower level directly. SCMI rate limiting still
+applies. A recent write may defer the change until the next eligible
+scheduler event or poll. Only board and explicit hard caps bypass it.
+
+| PM8550 skin NTC | Perf upper bound | Prime upper bound | Release |
+| --- | ---: | ---: | --- |
+| 60 C | 2918400 kHz | 3283200 kHz | 57 C |
+| 65 C | 2745600 kHz | 3072000 kHz | 62 C |
+
+These are experimental bounds for this device, rounded down to an available
+OPP and intersected with existing caps. The 60 C observation point comes
+from ErhaiThermalBoard.h, channel 0x144. It is neither a safety limit nor
+a measured surface temperature. On ab5d574 the second Geekbench run reached
+66.8 C on this sensor. During paired maximum requests the Clang and Ray
+Tracer samples averaged 2.61–2.71 GHz Perf and 3.00–3.03 GHz Prime. The
+upper band rounds these up. The lower band allows one more level. The
+3 C release margin is a trial to avoid toggling around the two bands.
+
+Read cpu{0,1}-high-load-polls (0–3), cpu{0,1}-skin-cap-khz (0 means no
+skin cap), target, current and ceiling with skin-mC. Once engaged, caps
+survive load gaps until cool. Missing or older than 1500 ms readings
+cannot change the band. A persistent sensor loss holds the last cap until
+a valid reading or a poll outside preset 3. Board trips remain independent.
+Compare matched runs with ca3c4bf at equal starting temperatures and power
+source. Record throughput, time above each band and post-load frequency.
+No performance gain has been established.
+
 ## Prime transition attribution
 
 On the new image save the table with `ioreg -rc Sm8750Thermal -d1 > prime.txt`.

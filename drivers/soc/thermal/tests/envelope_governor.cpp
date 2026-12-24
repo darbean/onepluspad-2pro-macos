@@ -618,6 +618,46 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
     }
 }
 
+void testSkinFeedback()
+{
+    // ab5d574 cpu1-levels-khz differs from the generic kPrimeOpps fixture.
+    constexpr uint32_t devicePrime[16] = {
+        1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600,
+        2841600, 3072000, 3283200, 3513600, 3801600, 4089600, 4204800, 4320000,
+    };
+    const auto domain = makeDomain(devicePrime);
+    governor::SkinFeedback perf{}, prime{};
+    governor::PrimeSample busy{}, light{}, work{};
+    busy.wall = governor::kSlotOne;
+    light.input = governor::kInputBoostFloorPrimeKhz;
+    light.interactive = governor::kInteractiveFloorKhz;
+    light.load = kPrimeOpps[15]; // A jump alone must not count.
+    work.work = uint64_t(kPrimeOpps[15]) * governor::kSlotOne;
+    for (unsigned ms : {100u, 200u}) {
+        CHECK(!perf.update(true, ms, busy, kPerfOpps[15], true, 65000, 0));
+        CHECK(!prime.update(true, ms, work, kPrimeOpps[15], true, 65000, 1));
+    }
+    CHECK(!perf.update(true, 300, light, kPerfOpps[15], true, 65000, 0));
+    CHECK(!prime.update(true, 300, work, kPrimeOpps[15], true, 59999, 1));
+    const auto warm = prime.update(true, 400, work, kPrimeOpps[15], true, 60000, 1);
+    CHECK(warm == 3283200 && scmi::fastestAtMost(domain, warm) == 10);
+    const auto hot = prime.update(true, 500, work, kPrimeOpps[15], true, 65000, 1);
+    CHECK(hot == 3072000 && scmi::fastestAtMost(domain, hot) == 9);
+    CHECK(prime.update(true, 600, light, kPrimeOpps[15], false, 0, 1) == 3072000);
+    CHECK(!prime.samples);
+    CHECK(prime.update(true, 700, light, kPrimeOpps[15], true, 62001, 1) == 3072000);
+    CHECK(prime.update(true, 800, light, kPrimeOpps[15], true, 62000, 1) == 3283200);
+    CHECK(!prime.update(true, 900, light, kPrimeOpps[15], true, 57000, 1));
+    CHECK(!perf.update(true, 400, busy, kPerfOpps[15], true, 65000, 0));
+    CHECK(!perf.update(true, 700, busy, kPerfOpps[15], true, 65000, 0));
+    CHECK(!perf.update(true, 800, busy, kPerfOpps[15], true, 65000, 0));
+    CHECK(!perf.update(true, 900, busy, kPerfOpps[15], false, 65000, 0));
+    CHECK(perf.update(true, 1000, busy, kPerfOpps[15], true, 60000, 0) == 2918400);
+    CHECK(perf.update(true, 1100, busy, kPerfOpps[15], true, 65000, 0) == 2745600);
+    CHECK(!perf.update(false, 1200, busy, kPerfOpps[15], true, 65000, 0));
+    CHECK(!perf.samples && !perf.band);
+}
+
 void testPrimeProfiles()
 {
     governor::Tracker tr{};
@@ -896,6 +936,7 @@ void testNewThreadQuantumRampAndPeriodicShortWorkers()
 
 int main()
 {
+    testSkinFeedback();
     testPrimeProfiles();
     testCpuFullSpeedBelowPassiveTrip();
     testCpuStepsAtPassiveTrip();
