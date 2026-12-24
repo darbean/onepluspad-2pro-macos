@@ -28,6 +28,7 @@ import importlib.util
 import operator
 import struct
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path

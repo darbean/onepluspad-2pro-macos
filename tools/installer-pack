@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Prepare a private installation bundle; the receiving host needs only Python and fastboot."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,12 @@ def seed_bytes(seed):
 def inventory(disk):
     """The Mach-O records of the system disk, from the root-inventory.json the build wrote beside it."""
     found = json.loads((disk.parent / 'root-inventory.json').read_text())
-    need(found['root_stat'] == disk_stat(disk),
+    matches = found['root_stat'] == disk_stat(disk)
+    if matches and found.get('root_platform') == 'darwin':
+        content = found.get('root_sha256')
+        with Path(disk).open('rb') as stream:
+            matches = bool(content) and hashlib.file_digest(stream, 'sha256').hexdigest() == content
+    need(matches,
          f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
     return found['records']
 
@@ -101,7 +107,7 @@ def main():
     def add(role, path):
         destination = names.get(role, path.name)
         target = out / destination
-        if path != target:
+        if not (target.exists() and os.path.samefile(path, target)):
             shutil.copyfile(path, target)
         files[role] = dict(name=destination, bytes=target.stat().st_size, sha256=digest(target))
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
