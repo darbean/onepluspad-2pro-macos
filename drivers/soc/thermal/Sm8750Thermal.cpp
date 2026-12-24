@@ -48,8 +48,12 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+int extraSensors = 0;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
+SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_power, CTLFLAG_RW, 0, "Erhai board telemetry");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, extra_sensors, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
+                  &extraSensors, 0, config, "I", "Extra board ADC telemetry (0/1)");
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_erhai_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
@@ -62,7 +66,7 @@ CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
 struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cpu_mode,
     &sysctl__kern_erhai_cpu_fixed0_khz, &sysctl__kern_erhai_cpu_fixed1_khz,
     &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
-    &sysctl__kern_erhai_cpu_all_clusters};
+    &sysctl__kern_erhai_cpu_all_clusters, &sysctl__kern_erhai_power, &sysctl__kern_erhai_power_extra_sensors};
 uint64_t nowUs(void *) {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -128,7 +132,8 @@ int config SYSCTL_HANDLER_ARGS {
     int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
-    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
+    if (value < 0 || (arg1 == &cpuMode && value > 2)) return EINVAL;
+    if ((arg1 == &allClusters || arg1 == &extraSensors) && value > 1) return EINVAL;
     if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
         return EOPNOTSUPP;
     __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
@@ -211,6 +216,11 @@ class Sm8750Thermal : public IOService {
     void initScmi();
     void initAdc();
     void readConnectors();
+    static constexpr unsigned probeCount = sizeof(adc::probes) / sizeof(adc::probes[0]);
+    adc::Err probeErrors[probeCount]{};
+    unsigned probeIndex = 0;
+    bool probing = false;
+    void sampleProbe(bool due);
     void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
     void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical);
     void poll();
@@ -341,6 +351,46 @@ void Sm8750Thermal::initAdc() {
     if (adc.survey(survey) != Err::none) return;
     adc.enableWrites();
     adcReady = true;
+}
+
+// Optional telemetry runs after the charging checks, one channel per XO poll.
+void Sm8750Thermal::sampleProbe(bool due) {
+    const bool on = adcReady && __atomic_load_n(&extraSensors, __ATOMIC_RELAXED);
+    char key[48];
+    if (!on && probing) {
+        for (const auto &c : adc::probes) {
+            const char *suffixes[] = {"status", "code", "mC", "stamp-ms"};
+            for (const char *suffix : suffixes) {
+                snprintf(key, sizeof(key), "%s-%s", c.name, suffix);
+                removeProperty(key);
+            }
+        }
+        probeIndex = 0;
+        probing = false;
+    }
+    if (!on || !due) return;
+    probing = true;
+    const unsigned i = probeIndex;
+    probeIndex = (i + 1) % probeCount;
+    const auto &c = adc::probes[i];
+    auto &err = probeErrors[i];
+    adc::Reading r;
+    if (err == adc::Err::none) {
+        err = adc.convert(c, r);
+        if (err == adc::Err::none && (r.milliC < -40000 || r.milliC > 125000)) err = adc::Err::implausible;
+    }
+    snprintf(key, sizeof(key), "%s-status", c.name);
+    setProperty(key, adc::errName(err));
+    snprintf(key, sizeof(key), "%s-mC", c.name);
+    if (err == adc::Err::none) setProperty(key, uint64_t(uint32_t(r.milliC)), 32);
+    else removeProperty(key);
+    snprintf(key, sizeof(key), "%s-code", c.name);
+    if (err == adc::Err::none) setProperty(key, r.code, 32);
+    else removeProperty(key);
+    snprintf(key, sizeof(key), "%s-stamp-ms", c.name);
+    if (err == adc::Err::none) setProperty(key, nowUs(nullptr) / 1000, 64);
+    else removeProperty(key);
+    if (adc.stopped != adc::Err::none) adcReady = false;
 }
 
 // The connector thermistors (board.toml [thermal]), published for the charge pump's guard. A channel that fails stays
@@ -619,6 +669,7 @@ void Sm8750Thermal::poll() {
         }
         readConnectors();
     }
+    sampleProbe(doXo);
     const uint64_t now = mach_absolute_time();
     uint32_t speedPct = 100u;
     for (unsigned d = 0; d < 2; ++d) {
