@@ -248,6 +248,7 @@ private:
     /* policy state */
     uint8_t policy_=0;                  /* governor level before boosts */
     uint8_t sustainLevel_=1;            /* the highest level a burst reaches (A830DcvsConfig::sustainKhz) */
+    bool previousLight_=false;
     uint16_t down_=0,saturated_=0;      /* qualifying windows in a row: down rule, sustain rule */
     bool raisedLast_=false,idle_=false;
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */

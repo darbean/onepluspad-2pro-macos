@@ -902,6 +902,10 @@ static void testDesktopIdleAndPreIdleWakeBoost()
 
 static void testJointPowerProfile()
 {
+    CHECK(erhaiLightWindow(true,150,false));
+    CHECK(!erhaiLightWindow(true,151,false));
+    CHECK(!erhaiLightWindow(true,100,true));
+    CHECK(!erhaiLightWindow(false,0,false));
     CHECK(erhai_gpu_profile(3)==-1);  // no DCVS controller before first boot
     A830DcvsConfig c;
     c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;c.compareWake=true;

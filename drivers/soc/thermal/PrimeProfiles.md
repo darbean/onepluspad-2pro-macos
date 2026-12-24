@@ -154,3 +154,41 @@ Compute means the estimated work exceeded the preceding OPP below the new
 target. For jump-review compare the next transitions with frame times.
 A short jump may serve latency. Floor flags indicate activity only. Do not
 attribute a transition to a process solely from concurrent CPU usage.
+
+## Optional board probes and demand feedback
+
+Both runtime switches default to zero at boot. Read the current preset before
+testing. Allow one thermal poll for a policy change and at least six seconds
+for an entire ADC rotation. Use the last line to disable both experiments.
+
+```sh
+sysctl kern.erhai_power.profile kern.erhai_power.extra_sensors kern.erhai_power.adaptive_joint
+sudo sysctl kern.erhai_power.extra_sensors=1
+ioreg -r -c Sm8750Thermal -l | grep -E 'gpio2|subboard|svooc-mos|8550-die|adaptive-joint'
+sudo sysctl kern.erhai_power.adaptive_joint=1
+sudo sysctl kern.erhai_power.adaptive_joint=0 kern.erhai_power.extra_sensors=0
+```
+
+The five probes run one at a time after the existing charging checks, one
+per second. Inspect status, raw code, monotonic stamp-ms and signed 32-bit
+mC. A failed channel stays disabled until reboot. A shared ADC fault stops
+all conversions under the existing driver rule. Disabling clears probe
+properties. These channels have no control authority until board validation.
+The MOS channel assumes the stock pin configuration and the same 100 kΩ
+NTC curve as the connectors. Confirm this against Android before calibration.
+
+The policy requires preset 3 with Low Power Mode off. The IORegistry
+adaptive-joint-flags value is 0 when inactive, 1 for demand release and
+3 when sustained Prime work also qualifies for extra headroom. Three
+100 ms polls at or above 80% wall utilization, fresh Skin below 57 C,
+Prime at or below 82 C and no active board or cluster restriction qualify.
+The scheduler checks current and smoothed demand before using the 80%
+target. Below 25% with no interaction floor it uses 92%. Existing thermal,
+power and user ceilings still apply. Domain 0 keeps its existing governor.
+
+Two consecutive eligible GPU downshift windows at or below 15% busy can
+drop one level if both are outside boost intervals. Existing demand margin,
+deadline handling and idle rules remain. Compare with the same brightness,
+power source and initial temperature. Record idle power, scroll frame gaps,
+video frequency residency and repeated compute scores with probes held
+constant. Restore the original preset if changed.

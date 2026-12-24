@@ -663,6 +663,15 @@ void testPrimeProfiles()
     governor::Tracker tr{};
     tr.halfLife = 32000;
     governor::PrimePolicy policy{};
+    governor::PrimeSample sample{};
+    CHECK(policy.jointTarget(800, 1, 0, sample) == 920);
+    sample.input = 1;
+    CHECK(policy.jointTarget(800, 1, 0, sample) == 800);
+    sample.wall = governor::kSlotOne;
+    CHECK(policy.jointTarget(880, 3, sample.wall, sample) == 800);
+    CHECK(policy.jointTarget(880, 1, sample.wall, sample) == 880);
+    CHECK(policy.jointTarget(880, 3, 0, sample) == 880);
+    CHECK(policy.jointTarget(880, 0, sample.wall, sample) == 880);
     const uint32_t max = kPrimeOpps[15];
     const uint64_t mask = 1ULL << 6;
     for (uint32_t wall = 0; wall <= 1024; ++wall) {

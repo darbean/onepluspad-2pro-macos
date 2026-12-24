@@ -52,6 +52,7 @@ static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && 
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
 int powerProfile = 4;   // Personal A830 trial. Profile 0 restores stock Prime demand.
 int coolingHysteresis = 0;
+int extraSensors = 0, adaptiveJoint = 0;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 int jointProfile SYSCTL_HANDLER_ARGS;
@@ -61,6 +62,10 @@ SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, profile, CTLTYPE_INT|CTLFLAG_RW|C
                   0, 0, jointProfile, "I", "0 baseline, 1 daily, 2 adaptive, 3 feedback, -1 custom or unavailable");
 SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, startup_rails, CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,
                   0, 0, railStatus, "I", "S10 CX/MX host request: -1 failed, 0 skipped, 1 accepted");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, extra_sensors, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
+                  &extraSensors, 0, config, "I", "Extra board ADC telemetry (0/1)");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, adaptive_joint, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
+                  &adaptiveJoint, 0, config, "I", "Demand-aware CPU and GPU trial in profile 3 (0/1)");
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_erhai_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
@@ -77,7 +82,8 @@ struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cp
     &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
     &sysctl__kern_erhai_cpu_power_profile, &sysctl__kern_erhai_cpu_cooling_hysteresis,
     &sysctl__kern_erhai_cpu_all_clusters,
-    &sysctl__kern_erhai_power, &sysctl__kern_erhai_power_profile, &sysctl__kern_erhai_power_startup_rails};
+    &sysctl__kern_erhai_power, &sysctl__kern_erhai_power_extra_sensors, &sysctl__kern_erhai_power_adaptive_joint,
+    &sysctl__kern_erhai_power_profile, &sysctl__kern_erhai_power_startup_rails};
 uint64_t nowUs(void *) {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -185,7 +191,7 @@ int config SYSCTL_HANDLER_ARGS {
     if (arg1 == &powerProfile) value &= 7;
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
-    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
+    if (value < 0 || (arg1 == &cpuMode && value > 2) || ((arg1 == &allClusters || arg1 == &extraSensors || arg1 == &adaptiveJoint) && value > 1)) return EINVAL;
     if ((arg1 == &powerProfile && value > 4) || (arg1 == &coolingHysteresis && value > 1)) return EINVAL;
     if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
         return EOPNOTSUPP;
@@ -278,6 +284,12 @@ class Sm8750Thermal : public IOService {
     void initScmi();
     void initAdc();
     void readConnectors();
+    static constexpr unsigned probeCount = sizeof(adc::probes) / sizeof(adc::probes[0]);
+    adc::Err probeErrors[probeCount]{};
+    unsigned probeIndex = 0, computePolls = 0;
+    uint64_t computeStampMs = 0;
+    bool probing = false;
+    void sampleProbe(bool due);
     void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
     void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical);
     void poll();
@@ -434,6 +446,46 @@ void Sm8750Thermal::readConnectors() {
     }
 }
 
+// One optional conversion per second after the charge guard. Never retry a failed channel this boot.
+void Sm8750Thermal::sampleProbe(bool due) {
+    const bool on = adcReady && __atomic_load_n(&extraSensors, __ATOMIC_RELAXED);
+    char key[48];
+    if (!on && probing) {
+        for (const auto &c : adc::probes) {
+            const char *suffixes[] = {"status", "code", "mC", "stamp-ms"};
+            for (const char *suffix : suffixes) {
+                snprintf(key, sizeof(key), "%s-%s", c.name, suffix);
+                removeProperty(key);
+            }
+        }
+        probeIndex = 0;
+        probing = false;
+    }
+    if (!on || !due) return;
+    probing = true;
+    const unsigned i = probeIndex;
+    probeIndex = (i + 1) % probeCount;
+    const auto &c = adc::probes[i];
+    auto &err = probeErrors[i];
+    adc::Reading r;
+    if (err == adc::Err::none) {
+        err = adc.convert(c, r);
+        if (err == adc::Err::none && (r.milliC < -40000 || r.milliC > 125000)) err = adc::Err::implausible;
+    }
+    snprintf(key, sizeof(key), "%s-status", c.name);
+    setProperty(key, adc::errName(err));
+    snprintf(key, sizeof(key), "%s-mC", c.name);
+    if (err == adc::Err::none) setProperty(key, uint64_t(uint32_t(r.milliC)), 32);
+    else removeProperty(key);
+    snprintf(key, sizeof(key), "%s-code", c.name);
+    if (err == adc::Err::none) setProperty(key, r.code, 32);
+    else removeProperty(key);
+    snprintf(key, sizeof(key), "%s-stamp-ms", c.name);
+    if (err == adc::Err::none) setProperty(key, nowUs(nullptr) / 1000, 64);
+    else removeProperty(key);
+    if (adc.stopped != adc::Err::none) adcReady = false;
+}
+
 void Sm8750Thermal::applyClassPolicy() {
     const int value = __atomic_load_n(&allClusters, __ATOMIC_RELAXED);
     if (value == appliedClassPolicy) return;
@@ -526,6 +578,21 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (skinCap) {
         const unsigned limit = scmi::fastestAtMost(dom, skinCap);
         if (ceiling > limit) ceiling = limit;
+    }
+    if (d == 1) {
+        const bool trial = feedback && __atomic_load_n(&adaptiveJoint, __ATOMIC_RELAXED) &&
+                           !__atomic_load_n(&lowPower, __ATOMIC_RELAXED);
+        const bool cool = fresh && skinMilliC >= 0 && skinMilliC < 57000 && !skinCap &&
+                          primeSampleDeciC >= 0 && primeSampleDeciC <= 820 && !coolingState;
+        // Count actual busy time across distinct polls, independently of boosts and requested OPP.
+        if (pollMs <= computeStampMs || pollMs - computeStampMs > 250) computePolls = 0;
+        computeStampMs = pollMs;
+        if (!trial || !cool || decision.wall * 5 < governor::kSlotOne * 4) computePolls = 0;
+        else if (computePolls < 3) ++computePolls;
+        const unsigned flags = trial ? (computePolls == 3 ? 3u : 1u) : 0u;
+        __atomic_store_n(&primePolicy.joint, flags, __ATOMIC_RELEASE);
+        erhai_gpu_adaptive(trial);
+        setProperty("adaptive-joint-flags", flags, 32);
     }
     if (d == 1 && !critical) {
         int level = -1;
@@ -721,6 +788,7 @@ void Sm8750Thermal::poll() {
         }
         readConnectors();
     }
+    sampleProbe(doXo);
     if (!adcReady && skinStampMs) {
         skinStampMs = 0;
         removeProperty("skin-mC");
@@ -896,6 +964,8 @@ void Sm8750Thermal::stop(IOService *provider) {
         loop->removeEventSource(timer);
     }
     taskDemand = false;
+    erhai_gpu_adaptive(false);
+    __atomic_store_n(&primePolicy.joint, 0u, __ATOMIC_RELEASE);
     sysctl_unregister_oid(&primeOids[1]);
     sysctl_unregister_oid(&primeOids[0]);
     __atomic_store_n(&primeTrace.on, 0u, __ATOMIC_RELEASE);

@@ -42,6 +42,18 @@ struct PrimeFeedback {
 struct PrimePolicy {
   uint32_t busy = 0;
   PrimeFeedback feedback{};
+  // Published by the thermal work loop. Never query the GPU from scheduler callbacks.
+  unsigned joint = 0;
+  static unsigned jointTarget(unsigned normal, unsigned flags, unsigned slow, const PrimeSample &s)
+  {
+    if (!(flags & 1)) return normal;
+    // Cool, sustained work gets 20% headroom. An input floor cannot qualify by itself.
+    if ((flags & 2) && slow >= kSlotOne * 4 / 5 && s.wall >= kSlotOne * 4 / 5)
+      return 800;
+    // Release burst headroom as soon as actual work falls away.
+    if (!s.input && !s.interactive && s.wall < kSlotOne / 4) return 920;
+    return normal;
+  }
   uint64_t samples = 0, lower = 0, bursts = 0, top = 0;
   uint32_t suggested = 0, original = 0, target = 0;
   PrimeSample snapshot{};
@@ -85,6 +97,8 @@ struct PrimePolicy {
       return base;
     }
     target = profile == 1 ? 880 : profile == 2 ? 920 : feedback.target(now, tr.halfLife / 32, sample.wall);
+    if (profile == 4)
+      target = jointTarget(target, __atomic_load_n(&joint, __ATOMIC_ACQUIRE), feedback.slow, sample);
     const unsigned jump = target == 920 ? 980 : target == 880 ? 950 : 900;
     if (decision && profile != 3) {
       decision->jumpPermille = jump;

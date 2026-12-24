@@ -21,6 +21,7 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
+bool gAdaptiveJoint;
 // Two low bits encode the four modes.
 // The remaining bits distinguish a rapid 2 -> 0 -> 2 between service ticks.
 #ifdef ADRENO830_MACOS
@@ -671,7 +672,14 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,uint64_t demand,bool
     } else if(policy>floor_ && demand*1000<=lower*margin) {
         /* Past the sustain level no margin: a level the load no longer needs goes as soon as the next one holds it at the target, or
          * 470 MHz of work, which 734 MHz holds at 64 %, would stay at 832 MHz after every burst (demand 627 > 0.85 x 734). */
-        if(++down_>=(raisedLast_?config_.downWindowsAfterUp:config_.downWindows)) {
+        const bool adaptive=fast && feedbackMode() && __atomic_load_n(&gAdaptiveJoint,__ATOMIC_ACQUIRE);
+        const bool boosted=deadlineBoostActive(now) || now<wakeUntil_ || now<touchUntil_ || now<lateUntil_ ||
+            now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
+        const unsigned normal=raisedLast_?config_.downWindowsAfterUp:config_.downWindows;
+        const bool light=erhaiLightWindow(adaptive,busyPermille,boosted);
+        const bool pair=down_ && previousLight_ && light;
+        previousLight_=light;
+        if(++down_>=normal || pair) {
             --policy;down_=0;raisedLast_=false;
             reason=&downshift_.steps;
         } else reason=&downshift_.waiting;
@@ -1047,6 +1055,11 @@ extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t mode)
 extern "C" uint32_t adreno830_dcvs_deadline_boost_mode(void)
 {
     return __atomic_load_n(&gDeadlineControl,__ATOMIC_ACQUIRE)&DeadlineModeMask;
+}
+
+extern "C" void erhai_gpu_adaptive(bool enabled)
+{
+    __atomic_store_n(&gAdaptiveJoint,enabled,__ATOMIC_RELEASE);
 }
 
 static bool profileWriter;

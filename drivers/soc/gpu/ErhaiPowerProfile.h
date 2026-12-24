@@ -5,6 +5,11 @@
 // another's way without holding a lock over sysctl copyin/copyout or GPU work.
 extern "C" bool erhai_power_try_write();
 extern "C" void erhai_power_end_write();
+extern "C" void erhai_gpu_adaptive(bool enabled);
+inline bool erhaiLightWindow(bool adaptive, unsigned busyPermille, bool boosted)
+{
+    return adaptive && !boosted && busyPermille <= 150;
+}
 extern "C" int erhai_gpu_profile(int requested);
 extern "C" int erhai_gpu_startup_rails();
 

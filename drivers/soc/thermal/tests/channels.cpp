@@ -48,11 +48,21 @@ int main()
   // DIG_PARAM's other bits are kept as found (0xc3 here); ratiometric calibration, decimation index, one sample.
   const uint8_t found[kConfigBytes] = {0, 0, 0, 0xc3, 0, 0, 0};
   struct { const ChannelDesc &c; uint8_t bytes[kConfigBytes]; } expect[] = {
+    {probes[0], {1, 0x80, 1, 0xdb, 0x80, 0x49, 2}},
+    {probes[1], {7, 0x80, 1, 0xd7, 0x80, 0x4d, 2}},
+    {probes[2], {7, 0x80, 1, 0xd7, 0x80, 0x4b, 2}},
+    {probes[3], {0, 0x80, 1, 0xeb, 0x80, 3, 0}},
+    {probes[4], {1, 0x80, 1, 0xeb, 0x80, 3, 0}},
     {xo, {0x00, 0x80, 0x01, 0xdb, 0x80, 0x44, 0x02}},             // PMK8550 xo-therm, decimation 1360, settle 200 us
     {skin, {0x01, 0x80, 0x01, 0xdb, 0x80, 0x44, 0x02}},           // PM8550 (SID 1) skin-therm, as xo-therm
     {connectors[0], {0x07, 0x80, 0x01, 0xd7, 0x80, 0x47, 0x02}},  // PMIH0108 (SID 7) channel 0x47, decimation 340
     {connectors[1], {0x07, 0x80, 0x01, 0xd7, 0x80, 0x4c, 0x02}},  // PMIH0108 (SID 7) channel 0x4c, decimation 340
   };
+  Reading die{};
+  die.code = uint16_t(629300ULL * 0x70e4 / 1875000);
+  check(scale(probes[3], die) == Err::none && die.milliC > 39950 && die.milliC <= 40000, "PM7 near 40 C");
+  die.code = 0x8000;
+  check(scale(probes[4], die) == Err::invalidData, "PM7 invalid marker");
   for (const auto &e : expect) {
     uint8_t out[kConfigBytes];
     commandBytes(e.c, found, out);
