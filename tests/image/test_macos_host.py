@@ -141,6 +141,23 @@ class TrustGateVirtioFSTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS host tests')
+class TrustGateDigestCacheTest(unittest.TestCase):
+    def test_stable_digest_cached_reuses_and_invalidates(self):
+        import trust_gate
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / 'disk.img'
+            image.write_bytes(b'first')
+            stamp, digest = trust_gate.stable_digest_cached(image)
+            cache = image.parent / '.root-digest.json'
+            self.assertTrue(cache.is_file())
+            with mock.patch.object(trust_gate, 'stable_digest', side_effect=AssertionError('cache miss')):
+                self.assertEqual(trust_gate.stable_digest_cached(image), (stamp, digest))
+            image.write_bytes(b'second')
+            stamp2, digest2 = trust_gate.stable_digest_cached(image)
+            self.assertNotEqual(digest2, digest)
+            self.assertEqual(stamp2, trust_gate.input_stamp(image.stat()))
+
+
 class MacOSHostSupportTest(unittest.TestCase):
     def test_lzfse_uses_native_libcompression(self):
         import types
