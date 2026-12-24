@@ -24,6 +24,20 @@ sys.path.insert(0, str(REPO / 'tools'))
 sys.path.insert(0, str(REPO / 'tools/build-support'))
 
 
+def _local_apfsprogs_source():
+    """A local cached pinned apfsprogs tree, so the mkapfs tests do not need GitHub."""
+    for name in ('APFSPROGS_SOURCE', 'APFSPROGS_CACHE'):
+        value = os.environ.get(name)
+        if value and (Path(value) / 'mkapfs').is_dir():
+            return Path(value)
+    for pattern in ('build-*/ram-installer/tools/apfsprogs-*', 'build-*/desktop/volumes/tools/apfsprogs-*',
+                    'build-*/builder/tools/apfsprogs-*', 'inputs/apfsprogs-*'):
+        for path in sorted(REPO.parent.glob(pattern)):
+            if (path / 'mkapfs').is_dir() and (path / '.pinned').is_file():
+                return path
+    return None
+
+
 def _make_ar(members):
     buf = bytearray(b'!<arch>\n')
     for name, data in members:
@@ -189,7 +203,10 @@ class MacOSHostSupportTest(unittest.TestCase):
 
         subprocess.run([sys.executable, '-I', apfs_macos.__file__, '--help'],
                        stdout=subprocess.DEVNULL, check=True)
-        with tempfile.TemporaryDirectory() as folder, apfs_macos.mkapfs() as binary:
+        source = _local_apfsprogs_source()
+        if source is None:
+            self.skipTest('local apfsprogs cache not available')
+        with tempfile.TemporaryDirectory() as folder, apfs_macos.mkapfs(source) as binary:
             commit = apfs_vm.Tools(folder).lock['apfsprogs']['commit']
             self.assertEqual(subprocess.check_output([binary, '-v'], text=True).strip(), 'mkapfs ' + commit[:8])
             tools = system_disk.volume_tools(binary)
@@ -233,8 +250,11 @@ class MacOSHostSupportTest(unittest.TestCase):
 
     def test_darwin_mkapfs_rejects_non_scratch_targets(self):
         import apfs_macos
+        source = _local_apfsprogs_source()
+        if source is None:
+            self.skipTest('local apfsprogs cache not available')
         with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(RuntimeError, 'abort'):
-            with apfs_macos.mkapfs() as binary:
+            with apfs_macos.mkapfs(source) as binary:
                 image = Path(folder) / 'scratch'
                 image.write_bytes(b'preserve' * (1 << 17))
                 before = image.read_bytes()
