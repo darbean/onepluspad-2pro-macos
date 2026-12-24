@@ -63,7 +63,9 @@ int main()
   check(scale(probes[3], die) == Err::none && die.milliC > 39950 && die.milliC <= 40000, "PM7 near 40 C");
   die.code = 0x8000;
   check(scale(probes[4], die) == Err::invalidData, "PM7 invalid marker");
+  check(settleIndex(0) < 0, "zero microseconds must not alias settle code zero");
   for (const auto &e : expect) {
+    check(decimationIndex(e.c.decimation) >= 0 && settleIndex(e.c.settleUs) >= 0, e.c.name);
     uint8_t out[kConfigBytes];
     commandBytes(e.c, found, out);
     char what[64];
