@@ -142,6 +142,10 @@ private:
     Sm8750Thermal thermal_{};
     A830DcvsStats stats_{};
     A830Governor governor_;
+    A830ClockHistory clocks_;
+    A830Burst burst_;
+    uint64_t refreshNs_=0;
+    uint32_t probeArmed_=0;
     bool initialized_=false,started_=false;
     /* levels */
     uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1;

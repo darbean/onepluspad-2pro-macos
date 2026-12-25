@@ -12,7 +12,7 @@ extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
-uint32_t adaptiveGpu, peakBusy;
+uint32_t adaptiveGpu, peakBusy; // 0 stock, 1 adaptive, 2 adaptive with deadline probes
 // Low half counts raw misses, high half the reachable subset. Exchange
 // both at once so a frame cannot be charged to two different polls.
 uint64_t quietWindows, missedFrames, measuredUs, activity;
@@ -56,6 +56,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     setAcd(config.acd);
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
+    clocks_={};burst_={};refreshNs_=0;probeArmed_=0;frameDone_=0;
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
     submits_=seenSubmits_=inputEvents_=inputSeen_=0;
     lastSubmitNs_=touchUntil_=0;
@@ -98,6 +99,7 @@ IOReturn A830Dcvs::start()
     if(started_)return kIOReturnBusy;
     const uint64_t now=env_.nowNs(env_.context);
     lastAccount_=residencyStart_=levelSince_=now;
+    clocks_.record(now,khz(level_));
     nextStatus_=now+ms(config_.statusMs);
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
@@ -190,7 +192,9 @@ void A830Dcvs::noteSubmit()
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
-    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
+    const bool probe=config_.governor && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)==2 &&
+        !__atomic_exchange_n(&probeArmed_,1u,__ATOMIC_SEQ_CST);
+    if(probe || __atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
 }
 
 void A830Dcvs::noteInput()
@@ -206,9 +210,17 @@ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t peri
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
-    if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
-    const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
-    const bool adaptive=__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED);
+    const unsigned mode=__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED);
+    const bool adaptive=mode!=0;
+    if(period)__atomic_store_n(&refreshNs_,period,__ATOMIC_RELEASE);
+    uint32_t ran;
+    if(mode==2) {
+        ran=clocks_.average(since,done);
+        if(!ran)return;
+    } else {
+        if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;
+        ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    }
     const bool reachable=governor_.frame(ran,khz(ceiling()),since,done,due,period,sparse && adaptive);
     if(done>due && due>since && adaptive) {
         __atomic_fetch_add(&missedFrames,1ULL+(uint64_t(reachable)<<32),__ATOMIC_RELAXED);
@@ -293,11 +305,14 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 3. Slumber, pre-wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;
+    const bool probes=config_.governor && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)==2;
+    if(!active || !probes)burst_={};
     if(active) {
         /* After a wake or a recovery the GMU runs what it was started with. */
         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
             account(now);
             bus_=power_->votedBus();
+            clocks_.record(env_.nowNs(env_.context),khz(power_->votedLevel()));
             __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
         }
@@ -307,21 +322,39 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             measure(now,&clock);                       /* the pause is no part of the first window */
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
         }
-        const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
-        if(!haveSample_ || now-lastSample_>=period())window(now);
+        // While a fence is outstanding, check progress twice per refresh.
+        // Idle and light work retain their normal measurement cadence.
+        const uint64_t base=ms(config_.windowMs);
+        const uint64_t refresh=__atomic_load_n(&refreshNs_,__ATOMIC_ACQUIRE);
+        const uint64_t budget=refresh>=ms(2) && refresh<=base?refresh:base;
+        const uint32_t retired=probes?power_->retiredSeqno():0;
+        const uint32_t sent=probes?power_->submittedSeqno():0;
+        const bool pending=sent!=retired;
+        const uint64_t fast=budget/2;
+        // window() can enter idle, so evaluate again when scheduling.
+        const auto interval=[&] {
+            if(idle_ && config_.idleWindowMs)return ms(config_.idleWindowMs);
+            return pending?fast:base;
+        };
+        const uint64_t before=stats_.windows;
+        if(!haveSample_ || now-lastSample_>=interval())window(now);
+        if(probes)burst_.observe(now,retired,sent,budget,lastBusyPermille_,before!=stats_.windows);
+        if(!pending)__atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
         unsigned reason=A830Governor::Fixed;
         const uint8_t level=wanted(now,&reason);
         vote(now,level,busOf(level),lastBusyPermille_,reason);
         seenSubmits_=submits;
         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
-        lookAt(lastSample_+period());
+        lookAt(lastSample_+interval());
+        if(pending)lookAt(now+fast);
         lookAt(touchUntil_);
         lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
         /* A submission that still saw the GPU busy woke nobody. */
-        if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
+        if((idle_ || (probes && !pending)) && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
     } else {
         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+        __atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
         haveSample_=false;
         account(now);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
@@ -453,6 +486,7 @@ uint8_t A830Dcvs::wanted(uint64_t now,unsigned *reason) const
         const uint8_t boost=levelAtLeast(clock);
         if(boost>level){level=boost;why=cause;}
     };
+    if(burst_.boost && !idle_)lift(A830Governor::ResumeKhz,A830Governor::Backlog);
     if(now<touchUntil_)lift(config_.touchBoostKhz,A830Governor::Touch);
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))
         lift(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE),A830Governor::Explicit);
@@ -502,6 +536,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     (void)rising;
     (void)reason;
     bus_=bus;
+    clocks_.record(env_.nowNs(env_.context),khz(level));
     __atomic_store_n(&level_,level,__ATOMIC_RELEASE);
     __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
 #if !defined(ADRENO830_HOST_TEST)
@@ -638,9 +673,9 @@ extern "C" uint64_t erhai_gpu_activity()
     return __atomic_exchange_n(&activity,0ULL,__ATOMIC_RELAXED);
 }
 
-extern "C" uint32_t erhai_gpu_feedback(bool enabled,uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)
+extern "C" uint32_t erhai_gpu_feedback(unsigned policy,uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)
 {
-    __atomic_store_n(&adaptiveGpu,uint32_t(enabled),__ATOMIC_RELAXED);
+    __atomic_store_n(&adaptiveGpu,policy==3?2u:uint32_t(policy>=2),__ATOMIC_RELAXED);
     *times=__atomic_exchange_n(&measuredUs,0ULL,__ATOMIC_RELAXED);
     const uint64_t counts=__atomic_exchange_n(&missedFrames,0ULL,__ATOMIC_RELAXED);
     *reachable=(counts>>32)!=0;

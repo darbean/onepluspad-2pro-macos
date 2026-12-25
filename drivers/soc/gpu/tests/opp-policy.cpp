@@ -8,7 +8,7 @@
 #include "../../thermal/ThermalEnvelope.h"
 
 extern "C" uint64_t erhai_gpu_activity();
-extern "C" uint32_t erhai_gpu_feedback(bool,uint32_t *,uint64_t *,bool *,uint64_t *);
+extern "C" uint32_t erhai_gpu_feedback(unsigned,uint32_t *,uint64_t *,bool *,uint64_t *);
 
 static const Adreno830Level bins[][16] = {SM8750_GPU_BIN0_LEVELS, SM8750_GPU_BIN1_LEVELS,
     SM8750_GPU_BIN2_LEVELS, SM8750_GPU_BIN3_LEVELS, SM8750_GPU_BIN4_LEVELS, SM8750_GPU_BIN5_LEVELS};
@@ -365,12 +365,12 @@ static void testInputPrewakeAndBoost()
     uint32_t misses;
     uint64_t quiet,times;
     bool reachable;
-    erhai_gpu_feedback(true,&misses,&quiet,&reachable,&times);
+    erhai_gpu_feedback(2,&misses,&quiet,&reachable,&times);
     sm8750_gpu_input_boost();
     gEnv.now+=Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerSlumber);
-    erhai_gpu_feedback(false,&misses,&quiet,&reachable,&times);
+    erhai_gpu_feedback(0,&misses,&quiet,&reachable,&times);
     const uint32_t wakesSlumber=gEnv.wakes;
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesSlumber+1);
@@ -385,13 +385,44 @@ static void testInputPrewakeAndBoost()
     CHECK(dcvs.khz(dcvs.level())==525000);
     adreno830_dcvs_set_ceiling(0);
     erhai_gpu_activity();
-    erhai_gpu_feedback(true,&misses,&quiet,&reachable,&times);
+    erhai_gpu_feedback(2,&misses,&quiet,&reachable,&times);
     dcvs.noteSubmit();
     dcvs.noteSubmit();
     dcvs.noteFrame(gEnv.now,gEnv.now+Ms,gEnv.now+2*Ms,3*Ms);
     CHECK(erhai_gpu_activity()==((1ULL<<32)|2ULL));
     CHECK(!erhai_gpu_activity());
-    erhai_gpu_feedback(false,&misses,&quiet,&reachable,&times);
+    erhai_gpu_feedback(0,&misses,&quiet,&reachable,&times);
+}
+
+static void testDeadlineProbe()
+{
+    constexpr uint64_t Ms=1000000ull;
+    A830ClockHistory history;
+    history.record(0,160000);
+    history.record(4*Ms,342000);
+    history.record(8*Ms,734000);
+    CHECK(history.average(2*Ms,6*Ms)==251000);
+    CHECK(history.average(0,10*Ms)==347600);
+    CHECK(history.average(4*Ms,8*Ms)==342000);
+    CHECK(!history.average(8*Ms,8*Ms));
+    for(unsigned i=1;i<=16;++i)history.record((8+i)*Ms,525000);
+    CHECK(!history.average(0,25*Ms));
+    CHECK(history.average(10*Ms,25*Ms)==525000);
+
+    A830Burst b;
+    b.observe(0,4,5,8*Ms,1000,true);
+    b.observe(4*Ms,4,5,8*Ms,1000,true);
+    CHECK(!b.boost); // one job, still within the refresh
+    b.observe(5*Ms,4,6,8*Ms,200,true);
+    CHECK(!b.boost); // queued but not busy
+    b.observe(6*Ms,4,6,8*Ms,950,true);
+    CHECK(b.boost);
+    b.observe(7*Ms,5,6,8*Ms,950,false);
+    CHECK(!b.boost);
+    b.observe(15*Ms,5,6,8*Ms,950,true);
+    CHECK(b.boost);
+    b.observe(16*Ms,6,6,8*Ms,950,false);
+    CHECK(!b.pending && !b.boost);
 }
 
 static void testQuietRelease()
@@ -543,6 +574,7 @@ static void testQuietRelease()
 
 int main()
 {
+    testDeadlineProbe();
     testQuietRelease();
     testOppMaxPublication();
     testFullTableAndAcd();

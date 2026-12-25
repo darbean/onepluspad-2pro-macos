@@ -143,7 +143,7 @@ public:
         frame=last.frame;
         return missed_;
     }
-    enum Reason : unsigned { Floor, Work, Frame, Resume, Sustained, Touch, Explicit, Ceiling, Fixed };
+    enum Reason : unsigned { Floor, Work, Frame, Resume, Sustained, Touch, Explicit, Ceiling, Fixed, Backlog };
     uint32_t khz(unsigned *reason=nullptr) const
     {
         uint32_t most=0;
@@ -168,5 +168,54 @@ private:
     bool unhurried_=false;                             /* they are, and the GPU idles for more than a refresh between them */
     bool deaf_=false;                                  /* it did not: they get a refresh more for now */
     uint64_t deaf_until_=0;
+};
+// One writer (DCVS), one bounded snapshot on the display path. Never spin
+// in the frame callback if it interrupted publication of a vote.
+class A830ClockHistory {
+    static constexpr unsigned Size=16;
+    struct Step {uint64_t time;uint32_t khz;} steps_[Size]={};
+    uint64_t sequence_=0;
+public:
+    void record(uint64_t time,uint32_t khz) {
+        const uint64_t seq=__atomic_fetch_add(&sequence_,1ULL,__ATOMIC_ACQ_REL);
+        Step &step=steps_[(seq/2)%Size];
+        __atomic_store_n(&step.time,time,__ATOMIC_RELAXED);
+        __atomic_store_n(&step.khz,khz,__ATOMIC_RELAXED);
+        __atomic_store_n(&sequence_,seq+2,__ATOMIC_RELEASE);
+    }
+    uint32_t average(uint64_t since,uint64_t done) const {
+        const uint64_t seq=__atomic_load_n(&sequence_,__ATOMIC_ACQUIRE);
+        if((seq&1) || done<=since || done-since>A830Governor::GiveUpNs)return 0;
+        uint64_t end=done,sum=0;
+        for(unsigned i=0;i<Size && i<seq/2;++i) {
+            const Step &step=steps_[(seq/2-1-i)%Size];
+            const uint64_t t=__atomic_load_n(&step.time,__ATOMIC_RELAXED);
+            if(t>=end)continue;
+            const uint32_t clock=__atomic_load_n(&step.khz,__ATOMIC_RELAXED);
+            if(!clock)return 0;
+            const uint64_t begin=t>since?t:since;
+            sum+=(end-begin)*clock;
+            end=begin;
+            if(end==since)break;
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return end==since && seq==__atomic_load_n(&sequence_,__ATOMIC_RELAXED)?uint32_t(sum/(done-since)):0;
+    }
+};
+
+// Check a pending fence halfway through the refresh budget. A short
+// submission or a stalled but non-busy GPU alone cannot request a floor.
+struct A830Burst {
+    uint64_t since=0;
+    uint32_t retired=0;
+    bool pending=false,boost=false;
+    void observe(uint64_t now,uint32_t done,uint32_t sent,uint64_t period,uint32_t busy,bool sampled) {
+        if(done==sent){*this={};return;}
+        if(!pending || retired!=done) {
+            since=now;retired=done;pending=true;boost=false;
+        }
+        if(sampled)boost=busy>=A830Governor::BusyTarget && now>=since &&
+            now-since>=period/2 && (sent-done>1 || now-since>=period);
+    }
 };
 #endif

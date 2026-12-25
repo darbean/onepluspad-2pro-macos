@@ -31,7 +31,7 @@ using namespace sm8750thermal;
 
 extern "C" {
 uint64_t erhai_gpu_activity();
-uint32_t erhai_gpu_feedback(bool enabled, uint32_t *misses, uint64_t *quiet, bool *reachable, uint64_t *times);
+uint32_t erhai_gpu_feedback(unsigned policy, uint32_t *misses, uint64_t *quiet, bool *reachable, uint64_t *times);
 void adreno830_dcvs_park(void);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
 // The fused bin's GPU levels in kHz, lowest first, up to the effective top; returns how many.
@@ -672,7 +672,7 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     bool reachable;
     uint64_t times;
     const uint64_t activity = erhai_gpu_activity();
-    const unsigned gpu = erhai_gpu_feedback(policy >= 2, &misses, &quiet, &reachable, &times);
+    const unsigned gpu = erhai_gpu_feedback(policy, &misses, &quiet, &reachable, &times);
     const unsigned cpu = policy ? tracker.peakWall(schedState.domainMask[1], now) * 1000 / governor::kSlotOne : 0;
     const uint64_t ms = nowUs(nullptr)/1000;
     if (policy == 4 && due) {
@@ -995,7 +995,7 @@ void Sm8750Thermal::stop(IOService *provider) {
     uint64_t quiet;
     bool reachable;
     uint64_t times;
-    erhai_gpu_feedback(false, &misses, &quiet, &reachable, &times);
+    erhai_gpu_feedback(0, &misses, &quiet, &reachable, &times);
     __atomic_store_n(&tracker.adaptive, 0u, __ATOMIC_RELEASE);
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {
