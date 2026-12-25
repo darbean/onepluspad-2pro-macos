@@ -13,14 +13,13 @@ __attribute__((visibility("default")))
 
 namespace {
 
-// Core Animation asks its settings and not the device whether to compress the surfaces it makes. The display reads the compositor's
-// compressed; an application's stay in plain rows, which the CPU reads as well.
-void keepApplicationSurfacesPlain() {
+// Core Animation consults its own preferences when choosing IOSurface layouts.
+// Match the Native Metal trial for both the compositor and application surfaces.
+void requestPlainSurfaces() {
     if (!strcmp(getprogname(), "WindowServer")) {
         // Diagnostic build only. Keep this request local to the compositor process.
         if (setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1) != 0)
             os_log_error(OS_LOG_DEFAULT, "TurnipMetal: failed to request plain compositor framebuffers");
-        return;
     }
     CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
@@ -35,7 +34,7 @@ void keepApplicationSurfacesPlain() {
     static NSMutableArray *shells = [NSMutableArray array];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        keepApplicationSurfacesPlain();
+        requestPlainSurfaces();
         device = [[AdrenoDevice alloc] initWithAccelerator:port];
         if (!device) os_log_error(OS_LOG_DEFAULT, "Adreno Metal: no device in %{public}s", getprogname());
     });
