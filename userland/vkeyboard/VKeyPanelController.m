@@ -715,13 +715,13 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     }
     if (!autoPopup && !secure) return;
     if (editable) {
+        [_autoHideTimer invalidate];
+        _autoHideTimer = nil;
         if (!userClicked) {
             if (self.visible) [self raiseIfVisible];
             return;
         }
         _manualDismissed = NO;
-        [_autoHideTimer invalidate];
-        _autoHideTimer = nil;
         if (!self.visible) [self showAutomatic:YES];
         else [self raiseIfVisible];
     } else {

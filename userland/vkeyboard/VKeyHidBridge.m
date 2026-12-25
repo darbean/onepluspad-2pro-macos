@@ -56,7 +56,8 @@ static const NSTimeInterval kVKeyMinimumKeyHold = 0.022;
     pid_t _lastFocusPid;
     NSTimer *_focusPollTimer;
     NSString *_lastLoggedRole;
-    NSTimeInterval _lastEditableClickAt;
+    NSTimeInterval _clickAt;
+    CGPoint _clickPoint;
 }
 - (void)coverMatched:(io_iterator_t)iterator;
 - (void)coverChanged:(natural_t)type;
@@ -64,7 +65,7 @@ static const NSTimeInterval kVKeyMinimumKeyHold = 0.022;
 - (void)removeExtKbd:(IOHIDDeviceRef)dev;
 - (void)refreshFrontmostAppForced:(BOOL)force;
 - (void)evaluateFocusNowForce:(BOOL)force;
-- (BOOL)isEditableAtCocoaPoint:(NSPoint)point;
+
 - (void)scheduleDeviceRestart;
 @property (nonatomic, readwrite) BOOL hidConnected;
 @property (nonatomic, readwrite) BOOL hasExternalKeyboard;
@@ -229,13 +230,15 @@ static void onExtRemoved(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     if (!_mouseMonitor) {
         _mouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
                                                                handler:^(NSEvent * _Nonnull ev) {
-            (void)ev;
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
-            NSPoint pt = NSEvent.mouseLocation;
-            BOOL clickedEditable = [s isEditableAtCocoaPoint:pt];
-            s->_lastEditableClickAt = clickedEditable ? CACurrentMediaTime() : 0;
-            fprintf(stderr, "ErhaiVKeyboard: click editable=%d\n", clickedEditable ? 1 : 0);
+            // Touch emulation can move the cursor back before this handler runs.
+            CGEventRef event = ev.CGEvent;
+            if (!event) { s->_clickAt = 0; return; }
+            // Re-read the cover before suppressing a tap after detachment.
+            if (s->_coverAttached) [s coverChanged:kIOMessageServicePropertyChange];
+            s->_clickPoint = CGEventGetLocation(event);
+            s->_clickAt = CACurrentMediaTime();
             const int64_t delaysMs[4] = {40, 120, 260, 520};
             for (int i = 0; i < 4; ++i) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delaysMs[i] * NSEC_PER_MSEC),
@@ -343,7 +346,7 @@ static void onExtRemoved(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     self.hasExternalKeyboard = NO;
     _lastEditable = _lastSecure = NO;
     _lastLoggedRole = nil;
-    _lastEditableClickAt = 0;
+    _clickAt = 0;
 }
 
 - (void)coverMatched:(io_iterator_t)iterator {
@@ -691,21 +694,32 @@ static BOOL isElementEditable(AXUIElementRef el, NSString **outRole) {
     return result;
 }
 
-- (BOOL)isEditableAtCocoaPoint:(NSPoint)point {
-    if (!AXIsProcessTrusted()) return NO;
-    NSScreen *primary = NSScreen.screens.firstObject;
-    CGFloat primaryHeight = primary ? NSHeight(primary.frame) : 0;
-    CGPoint cgPoint = CGPointMake(point.x, primaryHeight - point.y);
-    AXUIElementRef sys = AXUIElementCreateSystemWide();
+// Both AX and CGEvent use global coordinates with a top-left origin.
+// Recheck after focus settles. A browser can hit a child or a wrapper
+// while its focused text control already exposes the correct bounds.
+static BOOL clickedField(CGPoint point, AXUIElementRef focused, BOOL secure) {
+    if (!focused && !secure) return NO;
+    if (focused) {
+        CFTypeRef pos = NULL, size = NULL;
+        CGRect rect = CGRectZero;
+        BOOL known = AXUIElementCopyAttributeValue(focused, kAXPositionAttribute, &pos) == kAXErrorSuccess &&
+            pos && CFGetTypeID(pos) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)pos, kAXValueCGPointType, &rect.origin) &&
+            AXUIElementCopyAttributeValue(focused, kAXSizeAttribute, &size) == kAXErrorSuccess &&
+            size && CFGetTypeID(size) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)size, kAXValueCGSizeType, &rect.size);
+        if (pos) CFRelease(pos);
+        if (size) CFRelease(size);
+        if (known && !CGRectIsEmpty(rect)) return CGRectContainsPoint(rect, point);
+    }
+    AXUIElementRef sys = AXUIElementCreateSystemWide(), hit = NULL;
     if (!sys) return NO;
-    AXUIElementRef el = NULL;
-    AXError err = AXUIElementCopyElementAtPosition(sys, (float)cgPoint.x, (float)cgPoint.y, &el);
+    AXError err = AXUIElementCopyElementAtPosition(sys, point.x, point.y, &hit);
     CFRelease(sys);
-    if (err != kAXErrorSuccess || !el) return NO;
-    NSString *role = nil;
-    BOOL editable = isElementEditable(el, &role);
-    CFRelease(el);
-    return editable;
+    if (err != kAXErrorSuccess || !hit) return NO;
+    BOOL matched = (focused && CFEqual(hit, focused)) || isElementEditable(hit, NULL);
+    CFRelease(hit);
+    return matched;
 }
 
 - (void)requestAccessibilityPermission {
@@ -833,9 +847,11 @@ static BOOL isElementEditable(AXUIElementRef el, NSString **outRole) {
                 roleStr ? roleStr.UTF8String : "(none)", editable ? 1 : 0, secure ? 1 : 0,
                 focusChanged ? 1 : 0);
     }
-    BOOL userClicked = editable && _lastEditableClickAt > 0 &&
-                       (CACurrentMediaTime() - _lastEditableClickAt) < 0.75;
-    BOOL changed = (editable != _lastEditable) || (secure != _lastSecure) ||
+    BOOL userClicked = editable && trusted && _clickAt > 0 &&
+                       CACurrentMediaTime() - _clickAt < 0.75 &&
+                       clickedField(_clickPoint, _lastFocusedElem, secure);
+    if (userClicked) _clickAt = 0;
+    BOOL changed = userClicked || (editable != _lastEditable) || (secure != _lastSecure) ||
                    focusChanged || (force && editable);
     _lastEditable = editable;
     _lastSecure = secure;
