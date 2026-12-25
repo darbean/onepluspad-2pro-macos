@@ -29,7 +29,10 @@ inline unsigned gpuDuty(uint64_t times, uint64_t elapsedMs) {
     const uint64_t span = times >> 32, busy = uint32_t(times);
     if (!elapsedMs || elapsedMs > 350 || span < elapsedMs * gpuThreshold ||
         span > 350000 || busy > span) return 0;
-    return unsigned(busy * 1000 / span);
+    // A partially covered poll cannot establish demand in the missing time.
+    // For overlapping measurements keep the full measured denominator.
+    const uint64_t pollUs = elapsedMs * 1000;
+    return unsigned(busy * 1000 / (span > pollUs ? span : pollUs));
 }
 // Count only consecutive polls with unchanged fast-channel requests.
 // A lower readback alone does not identify a thermal or electrical limit.

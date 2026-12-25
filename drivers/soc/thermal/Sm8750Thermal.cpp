@@ -188,7 +188,7 @@ extern "C" void sm8750_cpu_input_boost(void) { boostInputNow(); }
 class Sm8750Thermal : public IOService {
     OSDeclareDefaultStructors(Sm8750Thermal)
     Region tm[4], shm, mbox, spmi[4];
-    MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2];
+    MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2], fcLimitsMap[2];
     adc::Adc adc;
     bool adcReady = false;
     scmi::Channel channel;
@@ -340,6 +340,18 @@ void Sm8750Thermal::initScmi() {
               fcGet[d].ready() ? 1 : 0, fcGet[d].ready() ? "ready" : "msg");
     }
     fastSwitchReady = anyDomain && allFast;
+    // Optional read-only diagnostics after both mandatory domains are ready.
+    // Never issue blocking limits queries in the thermal poll.
+    for (unsigned d = 0; fastSwitchReady && d < 2; ++d) {
+        if (!domains[d].count || !fcGet[d].ready()) continue;
+        scmi::FastChannelDesc desc{};
+        const auto status = scmi::describeFastChannel(channel, d, scmi::kLimitsGet, 8, false, false, desc);
+        const bool mapped = !status && desc.valid && !(desc.chanAddr & 3) &&
+                            fcLimitsMap[d].open(desc.chanAddr, desc.chanSize);
+        char key[48];
+        snprintf(key, sizeof(key), "cpu%u-fc-limits", d);
+        setProperty(key, mapped);
+    }
     if (fastSwitchReady) {
         __atomic_store_n(&schedState.fastSwitchReady, 1u, __ATOMIC_RELEASE);
         setProperty("cpu-fast-switch", true);
@@ -577,6 +589,16 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
+    if (fcLimitsMap[d].addr) {
+        auto *limits = static_cast<const volatile uint32_t *>(fcLimitsMap[d].addr);
+        const uint32_t maximum = limits[0], minimum = limits[1];
+        scmi::ioBarrier();
+        const int hi = scmi::indexOfKey(dom, maximum), lo = scmi::indexOfKey(dom, minimum);
+        const uint64_t values[] = {maximum, minimum, hi < 0 ? 0u : dom.levels[hi].khz,
+                                   lo < 0 ? 0u : dom.levels[lo].khz};
+        snprintf(name, sizeof(name), "cpu%u-scmi-limits", d);
+        setArray(this, name, values, 4);
+    }
     snprintf(name, sizeof(name), "cpu%u-delivery", d);
     if (policy) {
         auto &v = delivery[d];
@@ -648,13 +670,17 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     occupancy[0] = perf;
     occupancy[1] = prime;
     if (policy == 4 && !invalid) {
-        const unsigned duty = budget.lastMs ? joint::gpuDuty(times, ms-budget.lastMs) : 0;
+        const uint64_t elapsed = budget.lastMs && ms > budget.lastMs ? ms-budget.lastMs : 0;
+        const unsigned duty = joint::gpuDuty(times, elapsed);
+        const uint64_t window[] = {elapsed, times >> 32, uint32_t(times), reachable ? 1u : 0u};
+        setArray(this, "joint-gpu-window", window, 4);
         budget.update(sensors, ms, prime, duty, reachable, perf);
         setProperty("joint-gpu-duty-permille", duty, 32);
     }
     else {
         budget = {};
         removeProperty("joint-gpu-duty-permille");
+        removeProperty("joint-gpu-window");
     }
     setProperty("joint-effective-mode", invalid ? 3u : policy, 32);
     setProperty("joint-invalid-mask", invalid, 32);
@@ -841,6 +867,7 @@ void Sm8750Thermal::cleanup() {
         fcSetChanMap[d].close();
         fcSetDbMap[d].close();
         fcGetMap[d].close();
+        fcLimitsMap[d].close();
     }
     for (auto &r : tm) r.close();
     for (auto &r : spmi) r.close();

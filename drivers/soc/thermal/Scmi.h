@@ -20,6 +20,7 @@ enum : uint8_t {
   kMessageAttributes = 0x2,
   kDomainAttributes = 0x3,
   kDescribeLevels = 0x4,
+  kLimitsGet = 0x6,
   kLevelSet = 0x7,
   kLevelGet = 0x8,
   kDescribeFastchannel = 0xb,
