@@ -152,3 +152,20 @@ PERF_LIMITS_GET 消息。`cpu*-limits-boot-status` 为 0 时，`cpu*-limits-boot
 `joint-activity` 四列依次为 GPU 提交次数、显示帧回调次数、六核簇暂缓标志、
 Prime 暂缓标志。事件按轮询取差，提交和回调没有一一对应关系，不能相减来推算
 计算任务数。切换模式后的首个窗口不参与分析。
+
+### GCLK 只读预检
+
+在平板运行 `python3 -B tools/gclk_preflight.py`。resources 只列 IODeviceTree 中
+声明 qcom,gclk 的节点。sun-candidate 表示原始地址和长度与一加 Android 16
+平板分支 sun-walt.dtsi（blob 05e6ce34e045f0b4c4689149c8b88b5dd897c691）相符。
+空数组表示未发现声明，不代表硬件不存在。access 始终为 unverified。
+
+domains 按本机 SCMI 域序列出已有读数。mask 是调度器使用的逻辑 CPU 位图，
+缺字段输出 null。Android walt_gclk_cycle_counter_driver.c（blob
+c0d0b34afbcb04a666eb51af9bc61ebc0e803e11）按 topology_cluster_id 选择资源。
+不能用逻辑 CPU 编号直接索引资源。工具不读取寄存器，不把 SCMI 回读换算为 GCLK。
+
+接入前须确认目标启动链的 EL2 资源授权、簇序、上电条件和访问故障恢复。
+XNU 的 DRAM 探测限定指令与故障地址，不能保护驱动的普通寄存器读取。
+仅在这些前提有证据后，才可独立验证单簇计数增量和倍率。跨休眠、计数回退、
+空闲或跨簇的样本不能用于验证频率。当前版本没有启用 GCLK 采样。

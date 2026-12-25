@@ -946,6 +946,8 @@ bool Sm8750Thermal::prepareHardware() {
                 schedState.domainMask[d] |= uint64_t(1) << cid;
             }
         }
+        setProperty("cpu0-mask", schedState.domainMask[0], 64);
+        setProperty("cpu1-mask", schedState.domainMask[1], 64);
         tracker = {};  // Packed per-core stamps are relative to this registration.
         nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
         tracker.base = mach_absolute_time();

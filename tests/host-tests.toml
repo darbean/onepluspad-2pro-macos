@@ -1996,3 +1996,8 @@ paths = [
   "tests/adt/test_cpu_topology.py",
 ]
 run = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/adt/test_cpu_topology.py"
+
+[[test]]
+name = "gclk-preflight"
+paths = ["tools/gclk_preflight.py", "tests/tools/test_gclk_preflight.py"]
+run = "python3 -B tests/tools/test_gclk_preflight.py"
