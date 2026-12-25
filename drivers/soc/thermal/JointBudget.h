@@ -31,6 +31,23 @@ inline unsigned gpuDuty(uint64_t times, uint64_t elapsedMs) {
         span > 350000 || busy > span) return 0;
     return unsigned(busy * 1000 / span);
 }
+// Count only consecutive polls with unchanged fast-channel requests.
+// A lower readback alone does not identify a thermal or electrical limit.
+struct Delivery {
+    uint64_t changes = 0, stable = 0, below = 0;
+    unsigned target = 0, streak = 0;
+    void sample(unsigned requested, unsigned actual, uint64_t writes) {
+        if (requested && actual && requested == target && writes == changes) {
+            ++stable;
+            if (uint64_t(actual)*10 < uint64_t(requested)*9) {
+                ++below;
+                if (streak < 3) ++streak;
+            } else streak = 0;
+        } else streak = 0;
+        target = actual ? requested : 0;
+        changes = writes;
+    }
+};
 struct Budget {
     int board = 0, rail = 0, battery = 0, trend = 0, anchor[3]{};
     int rise[3]{};

@@ -25,8 +25,8 @@
 
 ## TurnipMetal 调频实验
 
-新版 kern.erhai_power.profile 的编号不同于 0.14.1。启动值为 0。通过
-`sudo sysctl -w kern.erhai_power.profile=3` 选择组合，结束恢复此前值。
+新版 kern.erhai_power.profile 的编号不同于 0.14.1。启动默认请求模式 3（动态 CPU 和 GPU），五路额外探头仍默认关闭。通过
+`sudo sysctl -w kern.erhai_power.profile=0` 切回原生策略，测试结束恢复此前值。
 固定频率、调度回调不可用或低电量模式下暂停实验。约 100 ms 后检查实际状态。
 
 | 请求 | Prime | GPU | 温度预算 |
@@ -99,3 +99,20 @@ joint-stats 前七项为 Prime 最忙核千分比、轮询间 GPU 窗口忙碌�
 cpu0-switch-causes 和 cpu1-switch-causes 按区间取差。前七项为升档，后七项为降档，顺序为常规、饱和、交互、输入、上限、预测、持续满载。
 GPU trace 类型 3 的 c 位 16 标识 GMU 确认。位 17 至 20 编码 0 下限、1 工作量、2 帧、3 恢复、4 持续满载、
 5 触控或亮屏、6 显式提升、7 上限、8 固定。位 21 表示升档。两侧记录的是成功请求，硬件实际驻留需另测。
+
+### 高负载回读与回落验证
+
+模式 1–4 的 `cpu0-delivery`、`cpu1-delivery` 分别对应六核簇和双核簇。
+三列依次为连续两次轮询负载均达到 95% 且目标及切档计数未变的区间数、
+其中 SCMI 回读低于目标 90% 的区间数，以及连续偏低次数（最多 3）。
+切换策略后清零。读失败或回读期间切档的样本不参与统计。计数只用于诊断，
+不覆盖硬件或软件温控。对比八线程短负载与持续多核负载时同时记录
+`cpu*-ceiling-khz`、`cpu*-target-khz`、`cpu*-current-khz` 和温度。
+
+动态 GPU 模式下连续三个窗口忙碌率均低于 65%、没有迟帧积压且帧请求
+未高于当前频率时，仅保留最近三个窗口的工作量请求。帧请求仍遵循原有规则。
+高忙碌率滚动不应强制降档。验证时同时比较各档驻留时间与 DPU 新完整帧间隔。
+
+WindowServer 在 Metal 插件加载时请求关闭帧缓冲压缩。检查系统日志中的
+`plain framebuffer flag=1` 只能确认创建设备时的环境变量。仍须比较
+`sm8750-dpu-compressed-flips` 与 `sm8750-dpu-flips` 增量来判断实际布局。

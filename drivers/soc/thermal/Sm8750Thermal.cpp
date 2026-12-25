@@ -50,7 +50,7 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
-int extraSensors = 0, tuningProfile = 0;
+int extraSensors = 0, tuningProfile = 3;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_power, CTLFLAG_RW, 0, "Erhai board telemetry");
@@ -226,6 +226,8 @@ class Sm8750Thermal : public IOService {
     adc::Err probeErrors[probeCount]{};
     unsigned probeIndex = 0;
     bool probing = false;
+    joint::Delivery delivery[2]{};
+    unsigned occupancy[2]{};
     unsigned policy = 0, epoch = 0;
     joint::Sensors sensors{};
     joint::Budget budget{};
@@ -557,6 +559,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (residencyLevel[d] >= 0 && now > residencyStamp[d]) residency[d][residencyLevel[d]] += now - residencyStamp[d];
     residencyStamp[d] = now;
 
+    const auto beforeRead = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
     int current = -1;
     int readStatus = 0;
     if (fcGet[d].ready()) {
@@ -574,6 +577,16 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
+    snprintf(name, sizeof(name), "cpu%u-delivery", d);
+    if (policy) {
+        auto &v = delivery[d];
+        const unsigned target = occupancy[d] >= 950 ? dom.levels[publishedTarget].khz : 0;
+        const auto writes = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
+        const bool valid = residencyLevel[d] >= 0 && beforeRead == writes;
+        v.sample(target, valid ? dom.levels[current].khz : 0, writes);
+        const uint64_t values[] = {v.stable, v.below, v.streak};
+        setArray(this, name, values, 3);
+    } else removeProperty(name);
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
@@ -632,6 +645,8 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     if (policy == 4 && (!adcReady || !gpuLevels)) invalid |= 1u << 10;
     const unsigned perf = tracker.occupancy(schedState.domainMask[0], now);
     const unsigned prime = tracker.occupancy(schedState.domainMask[1], now);
+    occupancy[0] = perf;
+    occupancy[1] = prime;
     if (policy == 4 && !invalid) {
         const unsigned duty = budget.lastMs ? joint::gpuDuty(times, ms-budget.lastMs) : 0;
         budget.update(sensors, ms, prime, duty, reachable, perf);
@@ -672,6 +687,7 @@ void Sm8750Thermal::poll() {
     const unsigned next = eligible ? requested : 0;
     const bool changed = next != policy;
     if (changed) {
+        delivery[0] = delivery[1] = {};
         policy = next;
         if (!++epoch) ++epoch;
         __atomic_store_n(&tracker.adaptive, policy && policy != 2 ? epoch : 0u, __ATOMIC_RELEASE);

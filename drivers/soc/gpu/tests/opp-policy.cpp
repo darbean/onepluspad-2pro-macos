@@ -420,6 +420,15 @@ static void testQuietRelease()
     CHECK(cause == A830Governor::Sustained);
     trial.window(6, 840000, 1000, true);
     CHECK(trial.khz() >= 1100000);
+    A830Governor easing;
+    easing.window(0,600000,950,true);
+    easing.window(1,600000,600,true);
+    easing.window(2,600000,600,true);
+    CHECK(easing.khz()==760000);
+    easing.window(3,600000,600,true);
+    CHECK(easing.khz()==480000);
+    easing.window(4,600000,900,true);
+    CHECK(easing.khz()==720000);
     A830Governor grid;
     grid.frame(525000,1100000,10,20,90,100);
     grid.window(100,525000,100,true);

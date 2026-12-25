@@ -722,6 +722,15 @@ static void testShortDemand()
     CHECK(tr.domainDemandKhz(4, 400, 1600000, 3500000) == 0);
     joint::Sensors s{};
     for (auto &v : s.value) v.mc = 30000;
+    joint::Delivery v{};
+    for (unsigned i = 0; i < 4; ++i) v.sample(4000, 3100, 1);
+    CHECK(v.stable == 3 && v.below == 3 && v.streak == 3);
+    v.sample(4000, 3600, 1);
+    CHECK(v.stable == 4 && v.below == 3 && !v.streak);
+    v.sample(4000, 3100, 2);
+    v.sample(4000, 0, 2);
+    v.sample(4000, 3100, 2);
+    CHECK(v.stable == 4 && !v.streak);
     s.value[joint::Skin].mc = 66000;
     joint::Budget b{};
     for (unsigned ms = 100; ms <= 1100; ms += 100) b.update(s, ms, 0, 0, false, 1000);

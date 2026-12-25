@@ -56,6 +56,17 @@ public:
             const unsigned keep=(next_+Windows-1)%Windows;
             for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i]={};
         }
+        // Three windows with headroom retire only old work estimates.
+        // Keep display votes intact, including those from earlier windows.
+        if(adaptive && khz && busy_permille<650 && frame<=khz && !late) {
+            if(headroom_<3)++headroom_;
+            if(headroom_==3) {
+                const unsigned slot=next_%Windows;
+                for(unsigned i=0;i<Windows;++i)
+                    if(i!=(slot+Windows-1)%Windows && i!=(slot+Windows-2)%Windows)
+                        asks_[i].work=0;
+            }
+        } else headroom_=0;
         previousQuiet_=quiet;
         const bool full=adaptive && busy_permille>=BusyFull;
         // Two saturated windows: project the next proportional step now.
@@ -105,6 +116,7 @@ public:
     {
         resuming_=true;
         previousQuiet_=full_=false;
+        headroom_=0;
         __atomic_store_n(&light_,false,__ATOMIC_RELEASE);
         // Keep the first-frame floor, without replaying the previous workload.
         if(adaptive) {
@@ -128,7 +140,7 @@ public:
 private:
     bool full_=false,light_=false;
     struct Ask {uint32_t work,frame;bool sustained;} asks_[Windows]={};
-    uint32_t next_=0;
+    uint32_t next_=0,headroom_=0;
     bool resuming_=false, previousQuiet_=false;
     uint64_t frame_=0;                                 /* low: all frames, high: reachable missed deadlines */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
