@@ -190,7 +190,7 @@ class Tracker {
   static constexpr unsigned kCores = 64;
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
-  uint64_t inputBoostUntilAbs = 0;
+  uint64_t inputBoostUntilAbs = 0, lastInputAbs = 0;
   CoreLoad cores[kCores]{};
   unsigned adaptive = 0;
   mutable unsigned gate = 0, generation = 0;
@@ -211,14 +211,26 @@ class Tracker {
     return peak;
   }
 
-  void boostInput(uint64_t now, uint64_t durationAbs)
+  bool boostInput(uint64_t now, uint64_t durationAbs)
   {
-    if (!durationAbs) return;
+    if (!durationAbs) return false;
+    if (__atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) && halfLife) {
+      // Overlapping stock holds form one stream. Give its leading edge
+      // one utilization half-life, then let runnable work set both clocks.
+      uint64_t last = __atomic_load_n(&lastInputAbs, __ATOMIC_RELAXED);
+      do {
+        if (now <= last) return false;
+      } while (!__atomic_compare_exchange_n(&lastInputAbs, &last, now, true,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+      if (last && now - last < durationAbs) return false;
+      if (durationAbs > halfLife) durationAbs = halfLife;
+    }
     const uint64_t until = now + durationAbs;
     uint64_t prev = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_RELAXED);
     while (until > prev &&
            !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+    return true;
   }
 
   uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now) const
@@ -414,7 +426,8 @@ class Tracker {
                            uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
     uint32_t peak = 0;
-    bool confirmed = true, quickIdle = false;
+    uint32_t demandLimit = maxKhz;
+    bool quickIdle = false;
     unsigned target = kTargetPermille, jump = kBoostPermille;
     const unsigned epoch = domain == 1 ? __atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) : 0;
     // A racing scheduler callback uses stock demand, never spins at splsched.
@@ -427,7 +440,11 @@ class Tracker {
       // Require the existing 8 ms estimate to confirm saturation, including
       // requests reaching max via invariant utilization rather than the jump.
       quickIdle = true;
-      confirmed = feedback.fast * 1000 >= kSlotOne * kBoostPermille;
+      if (feedback.fast * 1000 < kSlotOne * kBoostPermille) {
+        const uint32_t scaled = uint32_t(uint64_t(maxKhz) * feedback.fast / kSlotOne);
+        // This is a ceiling on speculative demand, never a minimum vote.
+        demandLimit = scaled > kInputBoostFloorPrimeKhz ? scaled : kInputBoostFloorPrimeKhz;
+      }
       jump = target == 920 ? 980 : target == 880 ? 950 : kBoostPermille;
       __atomic_store_n(&gate, 0u, __ATOMIC_RELEASE);
     }
@@ -436,10 +453,7 @@ class Tracker {
       const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump, quickIdle);
       if (req > peak) peak = req;
     }
-    if (!confirmed) {
-      const uint32_t limit = uint32_t(uint64_t(maxKhz) * kBoostPermille / 1000);
-      if (peak > limit) peak = limit;
-    }
+    if (peak > demandLimit) peak = demandLimit;
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;

@@ -126,7 +126,7 @@ void boostInputNow() {
     const uint64_t duration = __atomic_load_n(&schedState.inputBoostDurationAbs, __ATOMIC_RELAXED);
     if (!duration) return;
     const uint64_t now = mach_absolute_time();
-    tracker.boostInput(now, duration);
+    if (!tracker.boostInput(now, duration)) return;
     __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
     for (unsigned d = 0; d < 2; ++d) {
         const auto &dom = schedState.domains[d];

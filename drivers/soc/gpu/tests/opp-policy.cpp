@@ -402,12 +402,33 @@ static void testQuietRelease()
         const unsigned busy = i ? 150 : 950;
         stock.window(i, 600000, busy);
         trial.window(i, 600000, busy, true);
-        if (i < 2) CHECK(trial.khz() == stock.khz());
+        if (i < 2) CHECK(trial.khz() == 760000);
     }
     CHECK(stock.khz() == 1200000);
     CHECK(trial.khz() == 120000);
     trial.window(3, 600000, 950, true);
-    CHECK(trial.khz() == stock.khz());
+    CHECK(trial.khz() == 760000);
+    trial.pause(true);
+    stock.pause();
+    CHECK(trial.khz() == A830Governor::ResumeKhz && stock.khz() == 2400000);
+    trial.window(4, 525000, 900, true);
+    CHECK(trial.khz() == 630000);
+    trial.window(5, 630000, 1000, true);
+    CHECK(trial.khz() == 840000);
+    trial.window(6, 840000, 1000, true);
+    CHECK(trial.khz() >= 1100000);
+    A830Governor light;
+    // First deadline impossible, but the next refresh yields a high request.
+    CHECK(!light.frame(300000, 1100000, 100, 300, 120, 100));
+    light.window(310, 300000, 150, true);
+    CHECK(light.khz() == 330000);
+    CHECK(light.frame(300000, 1100000, 320, 400, 360, 100));
+    // The unreachable 825 MHz vote must not inherit the 660 MHz vote's
+    // urgency, even with an on-time third frame resetting the late streak.
+    CHECK(!light.frame(300000, 1100000, 410, 710, 430, 100));
+    CHECK(!light.frame(300000, 1100000, 720, 730, 790, 100));
+    light.window(800, 300000, 150, true);
+    CHECK(light.khz() == 660000);
 }
 
 int main()

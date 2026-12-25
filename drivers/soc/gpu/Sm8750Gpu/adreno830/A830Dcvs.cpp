@@ -319,7 +319,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         haveSample_=false;
         account(now);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
-        governor_.pause();
+        governor_.pause(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED));
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
         power_->setTarget(level,busOf(level));
@@ -407,7 +407,7 @@ void A830Dcvs::window(uint64_t now)
     if(idle_)return;
     const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!power_->inFlight() && now>submitted && now-submitted>=ms(config_.idleMs)) {
-        governor_.pause();
+        governor_.pause(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED));
         updateWakeTargets();
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
         return;

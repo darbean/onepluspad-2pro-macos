@@ -29,7 +29,8 @@ public:
     void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool adaptive=false)
     {
         resuming_=false;
-        const uint32_t frame=__atomic_exchange_n(&frame_,0u,__ATOMIC_ACQ_REL);
+        const uint64_t votes=__atomic_exchange_n(&frame_,0ULL,__ATOMIC_ACQ_REL);
+        uint32_t frame=uint32_t(votes);
         if(__atomic_load_n(&late_,__ATOMIC_ACQUIRE)>=LateFrames) {
             deaf_until_=now+GiveUpNs;
             __atomic_store_n(&late_,0u,__ATOMIC_RELEASE);
@@ -39,16 +40,23 @@ public:
         const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
         __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
         const uint32_t target=slow?BusySlow:BusyTarget;
+        // Under light load, a long queue interval alone is weak evidence.
+        // Preserve the full vote for a deadline the GPU could have met.
+        const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
+        if(adaptive && busy_permille<BusySlow && khz) {
+            const uint32_t margin=uint32_t(uint64_t(khz)*FrameMargin/1000);
+            const uint32_t reachable=uint32_t(votes>>32);
+            if(frame>margin)frame=reachable>margin?reachable:margin;
+        }
         // Keep the two newest votes. Even a tiny compositor frame used
         // to pin an unrelated heavy frame for all six windows.
-        const bool quiet=adaptive && busy_permille<BusySlow && frame<=khz &&
-                         !__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
+        const bool quiet=adaptive && busy_permille<BusySlow && frame<=khz && !late;
         if(quiet && previousQuiet_) {
             const unsigned keep=(next_+Windows-1)%Windows;
             for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i]={};
         }
         previousQuiet_=quiet;
-        asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
+        asks_[next_++%Windows]={!adaptive && busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
     }
     /* A frame the display wanted by due, or else a period later. From one thread, any. */
     bool frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
@@ -67,14 +75,30 @@ public:
         __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
         if(ask>top_khz)ask=top_khz;
-        if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
-        // Only grant thermal priority if a faster legal clock could have
-        // reached the original deadline under the same cycle estimate.
-        return done>originalDue && khz<top_khz && soonest<=originalDue && by==originalDue;
+        const bool reachable=done>originalDue && khz<top_khz && soonest<=originalDue && by==originalDue;
+        // Publish both maxima together. If window() closes concurrently,
+        // recompute against the empty window rather than reviving old votes.
+        uint64_t old=__atomic_load_n(&frame_,__ATOMIC_RELAXED);
+        for(;;) {
+            const uint64_t all=ask>uint32_t(old)?ask:uint32_t(old);
+            const uint64_t urgent=reachable && ask>(old>>32)?ask:old>>32;
+            const uint64_t next=(urgent<<32)|all;
+            if(next==old || __atomic_compare_exchange_n(&frame_,&old,next,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))break;
+        }
+        return reachable;
     }
     /* The GPU went idle: the next work starts at twice what the last asked for, until a window has measured it (Linux msm_devfreq_active).
      * An animation opens with its heaviest frame, so never below ResumeKhz. */
-    void pause() {resuming_=true;previousQuiet_=false;}
+    void pause(bool adaptive=false)
+    {
+        resuming_=true;
+        previousQuiet_=false;
+        // Keep the first-frame floor, without replaying the previous workload.
+        if(adaptive) {
+            for(Ask &ask:asks_)ask={};
+            __atomic_store_n(&frame_,0ULL,__ATOMIC_RELEASE);
+        }
+    }
     uint32_t khz() const
     {
         uint32_t most=0;
@@ -86,7 +110,7 @@ private:
     struct Ask {uint32_t work,frame;} asks_[Windows]={};
     uint32_t next_=0;
     bool resuming_=false, previousQuiet_=false;
-    uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
+    uint64_t frame_=0;                                 /* low: all frames, high: reachable missed deadlines */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */
     uint32_t slow_=0;                                  /* frames in a row far apart, up to SlowFrames */
