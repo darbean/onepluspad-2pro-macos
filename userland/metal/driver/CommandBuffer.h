@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 // The commands between two events: a submission waits before it starts and signals once it is done.
 struct Segment {
     VkCommandBuffer _Nullable commands;
+    uint32_t timing = UINT32_MAX;
     std::vector<adreno::EventPoint> waits, signals;
 };
 
@@ -27,7 +28,7 @@ struct EncodedPasses {
         unsigned active, surfaces, loads, stores, clears, resolves;
     } entries[Limit];
     unsigned count = 0;
-    void report(uint64_t start, uint64_t end) const;
+    void report(uint64_t idNumber, uint64_t start, uint64_t end) const;
 };
 
 // Logical texels encoded by this command buffer, independent of compression.

@@ -39,6 +39,11 @@ static int areaSink() {
     return sink;
 }
 
+static os_log_t segmentLog() {
+    static os_log_t log = os_log_create("org.erhai.TurnipMetal", "EncodedSegment");
+    return log;
+}
+
 static os_log_t passLog() {
     static os_log_t log = os_log_create("org.erhai.TurnipMetal", "EncodedPass");
     return log;
@@ -46,10 +51,8 @@ static os_log_t passLog() {
 
 // Six rows fit in a debug message even with ten-digit dimensions.
 // tools/metal-passes.py checks the prefix against the uncapped count.
-void EncodedPasses::report(uint64_t start, uint64_t end) const {
+void EncodedPasses::report(uint64_t idNumber, uint64_t start, uint64_t end) const {
     if (!count) return;
-    static std::atomic<uint64_t> serial{0};
-    const uint64_t idNumber = serial.fetch_add(1, std::memory_order_relaxed);
     const unsigned limit = std::min(count, Limit);
     for (unsigned i = 0; i < limit;) {
         char rows[768];
@@ -121,6 +124,55 @@ Timestamps &timestamps() {
     return *all;
 }
 
+// Never consume a client's normal timing slots for diagnostics.
+Timestamps &segmentTimes() {
+    static auto *all = new Timestamps;
+    return *all;
+}
+
+void releaseSegmentTimes(const std::vector<Segment> &segments) {
+    for (const auto &part : segments)
+        if (part.timing != Timestamps::none) segmentTimes().give(part.timing);
+}
+
+// A pair on a segment brackets the gap before it. Use the existing
+// command-buffer endpoints for the first and last commands.
+void reportSegments(adreno::Device *gpu, const std::vector<Segment> &segments, uint64_t serial,
+                    uint64_t start, uint64_t end, bool timed) {
+    uint64_t resume = start;
+    bool available = timed;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const auto &part = segments[i];
+        uint64_t begin = 0, finish = 0;
+        unsigned status = 0; // 0 event-only, 1 timed, 2 unavailable
+        if (part.commands) {
+            begin = resume;
+            const bool known = available;
+            size_t next = i + 1;
+            while (next < segments.size() && !segments[next].commands) ++next;
+            if (next == segments.size()) {
+                finish = end;
+                available = timed;
+            } else {
+                uint64_t ticks[2];
+                const uint32_t pair = segments[next].timing;
+                available = pair != Timestamps::none &&
+                    vkGetQueryPoolResults(gpu->handle, segmentTimes().pool(), pair, 2, sizeof ticks, ticks,
+                                          sizeof ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+                if (available) {
+                    finish = adreno::hostTime(gpu, ticks[0]);
+                    resume = adreno::hostTime(gpu, ticks[1]);
+                }
+            }
+            status = known && available && finish >= begin ? 1 : 2;
+            if (status == 2) begin = finish = 0;
+        }
+        os_log_debug(segmentLog(), "v1 %{public}llu %{public}zu %{public}zu %{public}zu %{public}zu "
+                     "%{public}u %{public}llu %{public}llu", serial, i, segments.size(),
+                     part.waits.size(), part.signals.size(), status, begin, finish);
+    }
+}
+
 }  // namespace
 
 NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
@@ -129,6 +181,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 @implementation AdrenoCommandBuffer {
     uint32_t _times;                                   // the first of its two queries
+    bool _traceSegments;
     bool _clientHandles;                               // it has scheduled handlers of the client's
 }
 
@@ -136,6 +189,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
     _upkeep.begin(device);
+    _traceSegments = os_log_type_enabled(segmentLog(), OS_LOG_TYPE_DEBUG);
     if (os_log_type_enabled(passLog(), OS_LOG_TYPE_DEBUG))
         _encodedPasses.reset(new (std::nothrow) EncodedPasses{});
     _encodedArea.enabled = areaSink() >= 0 || os_log_type_enabled(areaLog(), OS_LOG_TYPE_DEBUG);
@@ -144,6 +198,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 }
 
 - (void)dealloc {
+    if (_traceSegments) releaseSegmentTimes(_segments);
     if (_times != Timestamps::none) timestamps().give(_times);
 }
 
@@ -158,6 +213,23 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     if (_times == Timestamps::none && (_times = timestamps().take(_device->_gpu)) != Timestamps::none) {
         vkCmdResetQueryPool(commands, timestamps().pool(), _times, 2);
         vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestamps().pool(), _times);
+    }
+    if (_traceSegments && commands && _segments.size() > 1) {
+        // Earlier segments stay open until close(). Skip pure event segments.
+        for (size_t i = _segments.size() - 1; i; --i) {
+            VkCommandBuffer prior = _segments[i - 1].commands;
+            if (!prior) continue;
+            auto &times = segmentTimes();
+            auto &pair = _segments.back().timing;
+            pair = times.take(_device->_gpu);
+            if (pair != Timestamps::none) {
+                vkCmdResetQueryPool(prior, times.pool(), pair, 1);
+                vkCmdWriteTimestamp2(prior, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times.pool(), pair);
+                vkCmdResetQueryPool(commands, times.pool(), pair + 1, 1);
+                vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times.pool(), pair + 1);
+            }
+            break;
+        }
     }
     return commands;
 }
@@ -227,8 +299,19 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         end = adreno::hostTime(_device->_gpu, ticks[1]);
         timed = end >= start;
     }
-    if (_encodedPasses) {
-        if (timed) _encodedPasses->report(start, end);
+    if (_encodedPasses || _traceSegments) {
+        static std::atomic<uint64_t> serial{0};
+        const uint64_t idNumber = serial.fetch_add(1, std::memory_order_relaxed);
+        if (_traceSegments) {
+            // A refused final submission may follow an accepted prefix.
+            // Do not recycle diagnostic slots while its writes may be pending.
+            if (!error && !_failure) {
+                reportSegments(_device->_gpu, _segments, idNumber, start, end, timed);
+                releaseSegmentTimes(_segments);
+            }
+            _traceSegments = false;
+        }
+        if (timed && _encodedPasses) _encodedPasses->report(idNumber, start, end);
         _encodedPasses.reset();
     }
     if (_encodedArea.enabled) {
