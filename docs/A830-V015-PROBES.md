@@ -128,3 +128,16 @@ WindowServer 在 Metal 插件加载时请求关闭帧缓冲压缩。检查系统
 忙碌时间（微秒）和是否有可挽回的迟帧。联合预算以轮询时长和测量跨度中的
 较大值为分母，保留原有的无效窗口检查。此值不区分提交来源，不能仅凭它
 判断计算或合成负载。比较时保留每个轮询窗口，避免半秒采样遗漏中间变化。
+
+#### 快速通道不可用时
+
+启动时读取 `cpu0-limits-stage` 和 `cpu1-limits-stage`。attributes 表示消息属性查询失败，
+not-advertised 表示没有声明快速通道，descriptor 表示描述请求或返回格式异常，
+alignment 表示地址未对齐，mapping 表示映射失败，ready 表示可读取实时限制。
+`cpu*-limits-probe-status` 是探测函数的返回值，按有符号 32 位解释。
+not-advertised 的 -1 由驱动生成。未进入探测或传输故障导致后续探测停止时可能没有属性。
+
+若属性查询成功但未映射，且通道没有传输故障，启动阶段对该簇只发一次
+PERF_LIMITS_GET 消息。`cpu*-limits-boot-status` 为 0 时，`cpu*-limits-boot-keys`
+依次保存启动时的最大、最小原始键，不能用来推断持续负载时的动态上限。
+该回退不在轮询或调度回调中执行。

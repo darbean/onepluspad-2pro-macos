@@ -343,14 +343,32 @@ void Sm8750Thermal::initScmi() {
     // Optional read-only diagnostics after both mandatory domains are ready.
     // Never issue blocking limits queries in the thermal poll.
     for (unsigned d = 0; fastSwitchReady && d < 2; ++d) {
+        if (channel.lastError) break;
         if (!domains[d].count || !fcGet[d].ready()) continue;
         scmi::FastChannelDesc desc{};
         const auto status = scmi::describeFastChannel(channel, d, scmi::kLimitsGet, 8, false, false, desc);
-        const bool mapped = !status && desc.valid && !(desc.chanAddr & 3) &&
-                            fcLimitsMap[d].open(desc.chanAddr, desc.chanSize);
+        const bool aligned = desc.valid && !(desc.chanAddr & 3);
+        const bool mapped = aligned && fcLimitsMap[d].open(desc.chanAddr, desc.chanSize);
         char key[48];
         snprintf(key, sizeof(key), "cpu%u-fc-limits", d);
         setProperty(key, mapped);
+        const char *stage = !desc.attributesRead ? "attributes" : !desc.advertised ? "not-advertised" :
+                            status ? "descriptor" : !aligned ? "alignment" : !mapped ? "mapping" : "ready";
+        snprintf(key, sizeof(key), "cpu%u-limits-stage", d);
+        setProperty(key, stage);
+        snprintf(key, sizeof(key), "cpu%u-limits-probe-status", d);
+        setProperty(key, uint32_t(status), 32);
+        if (!mapped && desc.attributesRead && !channel.lastError) {
+            uint32_t hi, lo;
+            const auto result = scmi::limitsGet(channel, d, hi, lo);
+            snprintf(key, sizeof(key), "cpu%u-limits-boot-status", d);
+            setProperty(key, uint32_t(result), 32);
+            if (!result) {
+                const uint64_t keys[] = {hi, lo};
+                snprintf(key, sizeof(key), "cpu%u-limits-boot-keys", d);
+                setArray(this, key, keys, 2);
+            }
+        }
     }
     if (fastSwitchReady) {
         __atomic_store_n(&schedState.fastSwitchReady, 1u, __ATOMIC_RELEASE);

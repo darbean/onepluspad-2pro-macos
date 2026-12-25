@@ -326,6 +326,10 @@ int main()
           else if (msgId == scmi::kLevelGet) out[1] = m->levelGetAttrBit ? scmi::kMsgFastChannel : 0u;
           else out[1] = 0u;
           words = 2;
+        } else if (h.message == scmi::kLimitsGet) {
+          out[1] = 130;
+          out[2] = 100;
+          words = in0 == 0 ? 3 : 2;
         } else if (h.message == scmi::kDescribeFastchannel) {
           const uint32_t msgId = in1;
           if (msgId == scmi::kLevelSet && m->hasFastAttr && m->levelSetSupported) {
@@ -366,6 +370,13 @@ int main()
       dom.levels[i] = {100u + i * 10u, 100u + i * 10u, 1000000u + i * 500000u, 30u};
     }
 
+    scmi::FastChannelDesc limits{};
+    check(scmi::describeFastChannel(ch, 0, scmi::kLimitsGet, 8, false, false, limits) == -1 &&
+          limits.attributesRead && !limits.advertised && !limits.valid,
+          "SCMI limits: no fast channel advertised");
+    uint32_t hi = 0, lo = 0;
+    check(!scmi::limitsGet(ch, 0, hi, lo) && hi == 130 && lo == 100, "SCMI limits: maximum first");
+    check(scmi::limitsGet(ch, 1, hi, lo) == scmi::kErrShort && !hi && !lo, "SCMI limits: discard short reply");
     scmi::DomainFastChannels fcs{};
     scmi::describeDomainFastChannels(ch, dom, 0, fcs);
     check(fcs.setStatus == 0 && fcs.set.valid && fcs.set.chanAddr == mock.setChanAddr &&

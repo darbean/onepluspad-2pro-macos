@@ -744,6 +744,15 @@ int main()
     testJointBudget();
     testShortDemand();
     using namespace sm8750thermal;
+    {
+        scmi::Channel offline{};
+        uint32_t maximum = 130, minimum = 100;
+        CHECK(scmi::limitsGet(offline, 0, maximum, minimum) == scmi::kErrNoChannel);
+        CHECK(maximum == 0 && minimum == 0);
+        scmi::FastChannelDesc probe{};
+        CHECK(scmi::describeFastChannel(offline, 0, scmi::kLimitsGet, 8, false, false, probe) == scmi::kErrNoChannel);
+        CHECK(!probe.attributesRead && !probe.advertised && !probe.valid);
+    }
     CHECK(joint::gpuDuty((96000ULL << 32) | 67200, 100) == 672);
     CHECK(joint::gpuDuty((112000ULL << 32) | 78400, 100) == 700);
     CHECK(joint::gpuDuty((96000ULL << 32) | 16000, 100) == 160);

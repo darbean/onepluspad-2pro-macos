@@ -306,7 +306,21 @@ inline void ioBarrier()
 #endif
 }
 
+inline int32_t limitsGet(Channel &ch, uint32_t domain, uint32_t &maximum, uint32_t &minimum)
+{
+  maximum = minimum = 0;
+  uint32_t out[2]{};
+  unsigned n = 2;
+  const int32_t status = ch.call(kLimitsGet, &domain, 1, out, &n);
+  if (status) return status;
+  if (n != 2) return kErrShort;
+  maximum = out[0];
+  minimum = out[1];
+  return 0;
+}
+
 struct FastChannelDesc {
+  bool attributesRead = false, advertised = false;
   bool valid = false;
   bool hasDoorbell = false;
   uint8_t dbWidth = 0;        // 1, 2, 4, or 8 bytes
@@ -346,9 +360,10 @@ inline int32_t describeFastChannel(Channel &ch, uint32_t domain, uint8_t message
   fc = {};
   uint32_t msgAttr = 0;
   int32_t r = messageAttributes(ch, messageId, msgAttr);
-  if (!r && force) msgAttr |= kMsgFastChannel;
   if (r) return r;
-  if (!(msgAttr & kMsgFastChannel)) return -1;
+  fc.attributesRead = true;
+  fc.advertised = (msgAttr & kMsgFastChannel) != 0;
+  if (!force && !fc.advertised) return -1;
 
   const uint32_t in[2] = {domain, messageId};
   uint32_t out[11]{};
