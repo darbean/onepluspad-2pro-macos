@@ -15,7 +15,7 @@ A830Dcvs *gDcvs;
 uint32_t adaptiveGpu, peakBusy;
 // Low half counts raw misses, high half the reachable subset. Exchange
 // both at once so a frame cannot be charged to two different polls.
-uint64_t quietWindows, missedFrames, measuredUs;
+uint64_t quietWindows, missedFrames, measuredUs, activity;
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -183,6 +183,8 @@ void A830Dcvs::noteSubmit()
 {
     const uint64_t now=env_.nowNs(env_.context);
     __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
+        __atomic_fetch_add(&activity,1ULL,__ATOMIC_RELAXED);
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.sm8750_gpu_busy). */
     const bool burst=now-previous>=ms(config_.burstGapMs);
@@ -199,6 +201,8 @@ void A830Dcvs::noteInput()
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period,bool sparse)
 {
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
+        __atomic_fetch_add(&activity,1ULL<<32,__ATOMIC_RELAXED);
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
@@ -612,6 +616,11 @@ extern "C" void adreno830_dcvs_submit(void)
 extern "C" void sm8750_gpu_input_boost(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
+}
+
+extern "C" uint64_t erhai_gpu_activity()
+{
+    return __atomic_exchange_n(&activity,0ULL,__ATOMIC_RELAXED);
 }
 
 extern "C" uint32_t erhai_gpu_feedback(bool enabled,uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)

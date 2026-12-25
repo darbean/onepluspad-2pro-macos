@@ -735,6 +735,15 @@ static void testShortDemand()
     joint::Budget b{};
     for (unsigned ms = 100; ms <= 1100; ms += 100) b.update(s, ms, 0, 0, false, 1000);
     CHECK(b.pressure == 2 && b.perfSteps == 1 && b.cpuSteps == 0);
+    auto mixed = b;
+    for (unsigned ms = 1200; ms <= 1600; ms += 100)
+        mixed.update(s, ms, 1000, ms == 1200 ? 0 : 850, false, 1000, 0, 3);
+    CHECK(mixed.perfSteps == 2 && mixed.cpuSteps == 1 && mixed.deferred[1]);
+    auto urgent = mixed;
+    urgent.update(s, 1650, 1000, 850, true, 1000, 0, 3);
+    CHECK(urgent.cpuSteps == 2 && !urgent.deferred[1]);
+    mixed.update(s, 1700, 1000, 850, false, 1000, 0, 3);
+    CHECK(mixed.cpuSteps == 2 && !mixed.deferred[1]);
     b.update(s, 1200, 0, 0, false, 0);
     CHECK(!b.perfSteps && !b.gpuSteps);
 }

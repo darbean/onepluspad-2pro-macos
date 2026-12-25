@@ -30,6 +30,7 @@
 using namespace sm8750thermal;
 
 extern "C" {
+uint64_t erhai_gpu_activity();
 uint32_t erhai_gpu_feedback(bool enabled, uint32_t *misses, uint64_t *quiet, bool *reachable, uint64_t *times);
 void adreno830_dcvs_park(void);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
@@ -670,6 +671,7 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     uint64_t quiet = 0;
     bool reachable;
     uint64_t times;
+    const uint64_t activity = erhai_gpu_activity();
     const unsigned gpu = erhai_gpu_feedback(policy >= 2, &misses, &quiet, &reachable, &times);
     const unsigned cpu = policy ? tracker.peakWall(schedState.domainMask[1], now) * 1000 / governor::kSlotOne : 0;
     const uint64_t ms = nowUs(nullptr)/1000;
@@ -692,13 +694,16 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
         const unsigned duty = joint::gpuDuty(times, elapsed);
         const uint64_t window[] = {elapsed, times >> 32, uint32_t(times), reachable ? 1u : 0u};
         setArray(this, "joint-gpu-window", window, 4);
-        budget.update(sensors, ms, prime, duty, reachable, perf);
+        budget.update(sensors, ms, prime, duty, reachable, perf, delivery[0].streak, delivery[1].streak);
+        const uint64_t events[] = {uint32_t(activity), activity >> 32, budget.deferred[0], budget.deferred[1]};
+        setArray(this, "joint-activity", events, 4);
         setProperty("joint-gpu-duty-permille", duty, 32);
     }
     else {
         budget = {};
         removeProperty("joint-gpu-duty-permille");
         removeProperty("joint-gpu-window");
+        removeProperty("joint-activity");
     }
     setProperty("joint-effective-mode", invalid ? 3u : policy, 32);
     setProperty("joint-invalid-mask", invalid, 32);

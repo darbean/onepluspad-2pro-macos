@@ -7,6 +7,7 @@
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
 
+extern "C" uint64_t erhai_gpu_activity();
 extern "C" uint32_t erhai_gpu_feedback(bool,uint32_t *,uint64_t *,bool *,uint64_t *);
 
 static const Adreno830Level bins[][16] = {SM8750_GPU_BIN0_LEVELS, SM8750_GPU_BIN1_LEVELS,
@@ -383,6 +384,14 @@ static void testInputPrewakeAndBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.khz(dcvs.level())==525000);
     adreno830_dcvs_set_ceiling(0);
+    erhai_gpu_activity();
+    erhai_gpu_feedback(true,&misses,&quiet,&reachable,&times);
+    dcvs.noteSubmit();
+    dcvs.noteSubmit();
+    dcvs.noteFrame(gEnv.now,gEnv.now+Ms,gEnv.now+2*Ms,3*Ms);
+    CHECK(erhai_gpu_activity()==((1ULL<<32)|2ULL));
+    CHECK(!erhai_gpu_activity());
+    erhai_gpu_feedback(false,&misses,&quiet,&reachable,&times);
 }
 
 static void testQuietRelease()

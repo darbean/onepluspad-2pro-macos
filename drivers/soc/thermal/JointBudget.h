@@ -56,8 +56,12 @@ struct Budget {
     int rise[3]{};
     unsigned pressure = 0, cpuSteps = 0, gpuSteps = 0, cpuRun = 0, gpuRun = 0;
     unsigned perfRun = 0, perfSteps = 0;
+    unsigned mixed = 0;
+    bool deferred[2]{};
+    uint64_t mixedSince = 0;
     uint64_t anchorMs = 0, lastMs = 0, changeMs = 0;
-    void update(const Sensors &s, uint64_t now, unsigned cpu, unsigned gpu, bool miss, unsigned perf = 0) {
+    void update(const Sensors &s, uint64_t now, unsigned cpu, unsigned gpu, bool miss, unsigned perf = 0,
+                unsigned perfGap = 0, unsigned primeGap = 0) {
         if (now <= lastMs || now - lastMs > 350) *this = {};
         lastMs = now;
         auto t = [&](Input i) { return s.value[i].mc; };
@@ -94,7 +98,13 @@ struct Budget {
         cpuRun = cpu >= 800 ? (cpuRun < 3 ? cpuRun+1 : 3) : 0;
         gpuRun = gpu >= gpuThreshold ? (gpuRun < 3 ? gpuRun+1 : 3) : 0;
         perfRun = perf >= 800 ? (perfRun < 3 ? perfRun+1 : 3) : 0;
+        const unsigned previous[] = {perfSteps, cpuSteps};
         cpuSteps = gpuSteps = perfSteps = 0;
+        const bool shared = pressure == 2 && gpuRun == 3 && (cpuRun == 3 || perfRun == 3);
+        if (!shared) mixed = 0;
+        else if (mixed < 3) ++mixed;
+        if (mixed == 1) mixedSince = now;
+        deferred[0] = deferred[1] = false;
         // Only charge the six-core domain after its own sustained run.
         if (pressure && perfRun == 3)
             perfSteps = pressure - unsigned(gpuRun < 3);
@@ -106,6 +116,15 @@ struct Budget {
         const bool favorCpu = cpuRun == 3 && gpuRun < 3;
         if (cpuRun == 3 || gpuRun == 3) cpuSteps = pressure - unsigned(favorCpu);
         gpuSteps = pressure - unsigned(favorGpu);
+        // Keep an existing one-step cap for up to two polls on a board-only
+        // transition. Never undo a tighter cap or defer a power constraint.
+        if (shared && mixed < 3 && now-mixedSince < 200 && !miss &&
+            rail+rise[1] < 0 && battery+rise[2] < 0) {
+            deferred[0] = perfSteps == 2 && previous[0] == 1 && perfGap >= 2;
+            deferred[1] = cpuSteps == 2 && previous[1] == 1 && primeGap >= 2;
+            if (deferred[0]) perfSteps = 1;
+            if (deferred[1]) cpuSteps = 1;
+        }
     }
 };
 }
