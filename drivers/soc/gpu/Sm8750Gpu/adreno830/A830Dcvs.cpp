@@ -12,8 +12,10 @@ extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
-uint32_t adaptiveGpu, peakBusy, missedFrames;
-uint64_t quietWindows;
+uint32_t adaptiveGpu, peakBusy;
+// Low half counts raw misses, high half the reachable subset. Exchange
+// both at once so a frame cannot be charged to two different polls.
+uint64_t quietWindows, missedFrames, measuredUs;
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -202,9 +204,10 @@ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t peri
     if(done>frameDone_)frameDone_=done;
     if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
     const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
-    if(done>due && due>since && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
-        __atomic_fetch_add(&missedFrames,1u,__ATOMIC_RELAXED);
-    governor_.frame(ran,khz(ceiling()),since,done,due,period);
+    const bool reachable=governor_.frame(ran,khz(ceiling()),since,done,due,period);
+    if(done>due && due>since && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&missedFrames,1ULL+(uint64_t(reachable)<<32),__ATOMIC_RELAXED);
+    }
 #if !defined(ADRENO830_HOST_TEST)
     if(done>since && due>since)
         erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
@@ -340,6 +343,8 @@ void A830Dcvs::sampleInput(uint64_t now)
     inputSeen_=inputs;
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
+    // Adaptive wake follows a real submit, not a CPU input event.
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))return;
     touchUntil_=now+ms(config_.touchHoldMs);
     power_->noteTouch();
 }
@@ -384,6 +389,10 @@ bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
     __atomic_store_n(&stats_.busyNs,stats_.busyNs+busyNs,__ATOMIC_RELAXED);
     if(level_<=1)__atomic_store_n(&stats_.lowBusyNs,stats_.lowBusyNs+busyNs,__ATOMIC_RELAXED);
     statusBusyNs_+=busyNs;statusNs_+=span;
+    // One snapshot per thermal interval, including measured idle windows.
+    // High half is elapsed us, low half is busy us (100 ms nominal poll).
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
+        __atomic_fetch_add(&measuredUs,((span/1000)<<32)+busyNs/1000,__ATOMIC_RELAXED);
     lastBusyPermille_=uint32_t(busyNs*1000/span);
     *clock=uint32_t(khzNs/span);
     return true;
@@ -591,10 +600,13 @@ extern "C" void sm8750_gpu_input_boost(void)
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
 }
 
-extern "C" uint32_t erhai_gpu_feedback(bool enabled,uint32_t *misses,uint64_t *quiet)
+extern "C" uint32_t erhai_gpu_feedback(bool enabled,uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)
 {
     __atomic_store_n(&adaptiveGpu,uint32_t(enabled),__ATOMIC_RELAXED);
-    *misses=__atomic_exchange_n(&missedFrames,0u,__ATOMIC_RELAXED);
+    *times=__atomic_exchange_n(&measuredUs,0ULL,__ATOMIC_RELAXED);
+    const uint64_t counts=__atomic_exchange_n(&missedFrames,0ULL,__ATOMIC_RELAXED);
+    *reachable=(counts>>32)!=0;
+    *misses=uint32_t(counts);
     *quiet=__atomic_load_n(&quietWindows,__ATOMIC_RELAXED);
     return __atomic_exchange_n(&peakBusy,0u,__ATOMIC_RELAXED);
 }

@@ -660,6 +660,8 @@ void testJointBudget()
     CHECK(b.pressure == 1 && !b.cpuSteps && !b.gpuSteps);
     b.update(s, 10200, 1000, 0, false);
     CHECK(!b.cpuSteps && b.gpuSteps == 1);
+    b.update(s, 10250, 1000, 0, true);
+    CHECK(!b.cpuSteps && b.gpuSteps == 1);
     for (unsigned ms : {10300u, 10400u, 10500u}) b.update(s, ms, 1000, 800, false);
     CHECK(b.cpuSteps == 1 && b.gpuSteps == 1);
     b.update(s, 10600, 1000, 800, true);
@@ -682,6 +684,43 @@ void testJointBudget()
 int main()
 {
     testJointBudget();
+    using namespace sm8750thermal;
+    CHECK(joint::gpuDuty((96000ULL << 32) | 67200, 100) == 700);
+    CHECK(joint::gpuDuty((112000ULL << 32) | 78400, 100) == 700);
+    CHECK(joint::gpuDuty((96000ULL << 32) | 16000, 100) == 166);
+    CHECK(!joint::gpuDuty((16000ULL << 32) | 16000, 100));
+    CHECK(!joint::gpuDuty(0, 100));
+    CHECK(joint::gpuDuty((350000ULL << 32) | 350000, 350) == 1000);
+    CHECK(!joint::gpuDuty((350000ULL << 32) | 350000, 351));
+    CHECK(!joint::gpuDuty((69999ULL << 32) | 69999, 100));
+    CHECK(joint::gpuDuty((70000ULL << 32) | 49000, 100) == 700);
+    joint::Sensors sensors{};
+    for (auto &v : sensors.value) v.mc = 30000;
+    sensors.value[joint::Pack].mc = 41500;
+    sensors.value[joint::Pm].mc = 75000;
+    joint::Budget budget{};
+    for (unsigned ms = 100; ms <= 5100; ms += 100) {
+        if (ms == 5100) sensors.value[joint::Pm].mc = 79000;
+        budget.update(sensors, ms, 0, 0, false);
+    }
+    CHECK(budget.pressure == 1 && !budget.cpuSteps && !budget.gpuSteps);
+
+    governor::Tracker tracker{};
+    tracker.halfLife = 32;
+    tracker.adaptive = 1;
+    tracker.cores[0].slot = (1ULL << 12) | 2048 | 1024;
+    CHECK(tracker.domainDemandKhz(1, 1, 4000000, 4000000, 0, 1) == 3600000);
+    tracker.cores[0].slot = (2ULL << 12) | 2048 | 1024;
+    CHECK(tracker.domainDemandKhz(1, 2, 4000000, 4000000, 0, 1) == 3600000);
+    CHECK(tracker.domainDemandKhz(1, 66, 4000000, 4000000, 0, 1) == 4000000);
+    CHECK(tracker.domainDemandKhz(1, 67, 4000000, 4000000, 3000000, 1) == 3000000);
+    tracker.cores[0].slot = tracker.cores[0].fiSlot = (68ULL << 12) | 1024;
+    tracker.gate = 1;
+    CHECK(tracker.domainDemandKhz(1, 84, 4000000, 4000000, 0, 1) ==
+          tracker.domainDemandKhz(1, 84, 4000000, 4000000));
+    tracker.gate = 0;
+    CHECK(tracker.domainDemandKhz(1, 84, 4000000, 4000000, 0, 1) <
+          tracker.domainDemandKhz(1, 84, 4000000, 4000000));
     sm8750thermal::governor::PrimeFeedback feedback{};
     CHECK(feedback.target(1, 1, 0) == 920);
     CHECK(feedback.target(9, 1, 1024) == 800);

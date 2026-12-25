@@ -39,20 +39,22 @@ public:
         const bool slow=busy_permille<500 && __atomic_load_n(&slow_,__ATOMIC_ACQUIRE)>=SlowFrames;
         __atomic_store_n(&unhurried_,slow,__ATOMIC_RELEASE);
         const uint32_t target=slow?BusySlow:BusyTarget;
-        // Two quiet windows retire stale work votes. Keep every frame deadline
-        // and the newest work request, including any burst in the previous window.
-        if(adaptive && busy_permille<BusySlow && previousQuiet_ && !frame &&
-           !__atomic_load_n(&late_,__ATOMIC_ACQUIRE)) {
+        // Keep the two newest votes. Even a tiny compositor frame used
+        // to pin an unrelated heavy frame for all six windows.
+        const bool quiet=adaptive && busy_permille<BusySlow && frame<=khz &&
+                         !__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
+        if(quiet && previousQuiet_) {
             const unsigned keep=(next_+Windows-1)%Windows;
-            for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i].work=0;
+            for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i]={};
         }
-        previousQuiet_=adaptive && busy_permille<BusySlow && !frame;
+        previousQuiet_=quiet;
         asks_[next_++%Windows]={busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
     }
     /* A frame the display wanted by due, or else a period later. From one thread, any. */
-    void frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+    bool frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
     {
-        if(done<=since || !period)return;
+        if(done<=since || !period || !top_khz)return false;
+        const uint64_t originalDue=due;
         const bool apart=since-last_>=period*3/2;
         last_=since;
         const uint32_t slow=apart?__atomic_load_n(&slow_,__ATOMIC_ACQUIRE)+1:0;
@@ -66,6 +68,9 @@ public:
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
         if(ask>top_khz)ask=top_khz;
         if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
+        // Only grant thermal priority if a faster legal clock could have
+        // reached the original deadline under the same cycle estimate.
+        return done>originalDue && khz<top_khz && soonest<=originalDue && by==originalDue;
     }
     /* The GPU went idle: the next work starts at twice what the last asked for, until a window has measured it (Linux msm_devfreq_active).
      * An animation opens with its heaviest frame, so never below ResumeKhz. */

@@ -30,7 +30,7 @@
 using namespace sm8750thermal;
 
 extern "C" {
-uint32_t erhai_gpu_feedback(bool enabled, uint32_t *misses, uint64_t *quiet);
+uint32_t erhai_gpu_feedback(bool enabled, uint32_t *misses, uint64_t *quiet, bool *reachable, uint64_t *times);
 void adreno830_dcvs_park(void);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
 // The fused bin's GPU levels in kHz, lowest first, up to the effective top; returns how many.
@@ -613,8 +613,11 @@ static joint::Reading packReading() {
 void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     uint32_t misses = 0;
     uint64_t quiet = 0;
-    const unsigned gpu = erhai_gpu_feedback(policy >= 2, &misses, &quiet);
+    bool reachable;
+    uint64_t times;
+    const unsigned gpu = erhai_gpu_feedback(policy >= 2, &misses, &quiet, &reachable, &times);
     const unsigned cpu = policy ? tracker.peakWall(schedState.domainMask[1], now) * 1000 / governor::kSlotOne : 0;
+    const uint64_t ms = nowUs(nullptr)/1000;
     if (policy == 4 && due) {
         sensors.value[joint::Pack] = packReading();
         for (unsigned i = joint::Usb; i <= joint::BatteryPlug; ++i) {
@@ -623,11 +626,17 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
                                          &r.mc, &r.stamp)) r = {};
         }
     }
-    const uint64_t ms = nowUs(nullptr)/1000;
-    unsigned invalid = policy == 4 ? sensors.invalid(ms) : 0;
+    unsigned invalid = policy == 4 ? sensors.invalid(nowUs(nullptr)/1000) : 0;
     if (policy == 4 && (!adcReady || !gpuLevels)) invalid |= 1u << 10;
-    if (policy == 4 && !invalid) budget.update(sensors, ms, cpu, gpu, misses != 0);
-    else budget = {};
+    if (policy == 4 && !invalid) {
+        const unsigned duty = budget.lastMs ? joint::gpuDuty(times, ms-budget.lastMs) : 0;
+        budget.update(sensors, ms, cpu, duty, reachable);
+        setProperty("joint-gpu-duty-permille", duty, 32);
+    }
+    else {
+        budget = {};
+        removeProperty("joint-gpu-duty-permille");
+    }
     setProperty("joint-effective-mode", invalid ? 3u : policy, 32);
     setProperty("joint-invalid-mask", invalid, 32);
     if (!policy) {
@@ -900,7 +909,9 @@ void Sm8750Thermal::stop(IOService *provider) {
     taskDemand = false;
     uint32_t misses;
     uint64_t quiet;
-    erhai_gpu_feedback(false, &misses, &quiet);
+    bool reachable;
+    uint64_t times;
+    erhai_gpu_feedback(false, &misses, &quiet, &reachable, &times);
     __atomic_store_n(&tracker.adaptive, 0u, __ATOMIC_RELEASE);
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {

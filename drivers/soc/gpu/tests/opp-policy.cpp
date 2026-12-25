@@ -7,6 +7,8 @@
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
 
+extern "C" uint32_t erhai_gpu_feedback(bool,uint32_t *,uint64_t *,bool *,uint64_t *);
+
 static const Adreno830Level bins[][16] = {SM8750_GPU_BIN0_LEVELS, SM8750_GPU_BIN1_LEVELS,
     SM8750_GPU_BIN2_LEVELS, SM8750_GPU_BIN3_LEVELS, SM8750_GPU_BIN4_LEVELS, SM8750_GPU_BIN5_LEVELS};
 static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, SM8750_GPU_BIN2_COUNT,
@@ -359,6 +361,15 @@ static void testInputPrewakeAndBoost()
     CHECK(next>=gEnv.now+500*Ms);
 
     // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
+    uint32_t misses;
+    uint64_t quiet,times;
+    bool reachable;
+    erhai_gpu_feedback(true,&misses,&quiet,&reachable,&times);
+    sm8750_gpu_input_boost();
+    gEnv.now+=Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(power.phase()==A830PowerSlumber);
+    erhai_gpu_feedback(false,&misses,&quiet,&reachable,&times);
     const uint32_t wakesSlumber=gEnv.wakes;
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesSlumber+1);
@@ -376,6 +387,16 @@ static void testInputPrewakeAndBoost()
 
 static void testQuietRelease()
 {
+    A830Governor frames;
+    CHECK(!frames.frame(600000,600000,100,190,150,100));
+    frames.window(200,600000,150,true);
+    for (unsigned start=200;start<=300;start+=100) {
+        frames.frame(600000,600000,start,start+10,start+100,100);
+        frames.window(start+100,600000,150,true);
+    }
+    CHECK(frames.khz()==120000);
+    CHECK(frames.frame(300000,600000,400,480,450,100));
+    CHECK(!frames.frame(300000,600000,500,590,520,100));
     A830Governor stock, trial;
     for (unsigned i = 0; i < 3; ++i) {
         const unsigned busy = i ? 150 : 950;

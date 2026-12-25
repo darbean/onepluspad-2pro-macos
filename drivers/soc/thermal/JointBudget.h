@@ -22,8 +22,18 @@ struct Sensors {
     }
 };
 inline int higher(int a, int b) { return a > b ? a : b; }
+constexpr unsigned gpuThreshold = 700;
+// The sample and poll clocks are asynchronous. Require enough measured
+// time to cover the demand threshold even if every measured cycle was busy.
+inline unsigned gpuDuty(uint64_t times, uint64_t elapsedMs) {
+    const uint64_t span = times >> 32, busy = uint32_t(times);
+    if (!elapsedMs || elapsedMs > 350 || span < elapsedMs * gpuThreshold ||
+        span > 350000 || busy > span) return 0;
+    return unsigned(busy * 1000 / span);
+}
 struct Budget {
-    int board = 0, rail = 0, battery = 0, trend = 0, anchor = 0;
+    int board = 0, rail = 0, battery = 0, trend = 0, anchor[3]{};
+    int rise[3]{};
     unsigned pressure = 0, cpuSteps = 0, gpuSteps = 0, cpuRun = 0, gpuRun = 0;
     uint64_t anchorMs = 0, lastMs = 0, changeMs = 0;
     void update(const Sensors &s, uint64_t now, unsigned cpu, unsigned gpu, bool miss) {
@@ -37,14 +47,21 @@ struct Budget {
         rail = higher(higher(t(Pmk), t(Pm))-80000, t(Mos)-60000);
         battery = higher(t(Pack)-42000, higher(t(Usb), t(BatteryPlug))-50000);
         const int peak = higher(board, higher(rail, battery));
-        // Compare complete rotations. Project at most 2 C into the next five seconds.
-        if (!anchorMs || now-anchorMs >= 5000) {
-            trend = anchorMs && peak > anchor ? peak-anchor : 0;
-            if (trend > 2000) trend = 2000;
-            anchor = peak;
-            anchorMs = now;
+        // A steady hot group can hide a rising one. Project each margin
+        // from its own five-second baseline before selecting the maximum.
+        const int margins[] = {board, rail, battery};
+        int predicted = peak;
+        const bool rotate = !anchorMs || now-anchorMs >= 5000;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (rotate) {
+                const int delta = anchorMs ? margins[i]-anchor[i] : 0;
+                rise[i] = delta > 2000 ? 2000 : higher(0, delta);
+                anchor[i] = margins[i];
+            }
+            predicted = higher(predicted, margins[i]+rise[i]);
         }
-        const int predicted = peak + trend;
+        if (rotate) anchorMs = now;
+        trend = predicted-peak;
         // At most one step per second, with 2 C hysteresis. The hardware limits
         // and existing Skin/TSENS paths operate independently of this budget.
         if (!changeMs || now-changeMs >= 1000) {
@@ -54,15 +71,15 @@ struct Budget {
             if (pressure != old) changeMs = now;
         }
         cpuRun = cpu >= 800 ? (cpuRun < 3 ? cpuRun+1 : 3) : 0;
-        gpuRun = gpu >= 700 ? (gpuRun < 3 ? gpuRun+1 : 3) : 0;
+        gpuRun = gpu >= gpuThreshold ? (gpuRun < 3 ? gpuRun+1 : 3) : 0;
         cpuSteps = gpuSteps = 0;
         if (!pressure || (cpuRun < 3 && gpuRun < 3)) return;
         // Reserve the last OPP for sustained work or a missed display deadline.
         // Each side may only narrow its own existing ceiling.
         const bool favorGpu = gpuRun == 3 && (cpuRun < 3 || miss);
-        const bool favorCpu = cpuRun == 3 && gpuRun < 3 && !miss;
+        const bool favorCpu = cpuRun == 3 && gpuRun < 3;
         cpuSteps = pressure - unsigned(favorCpu);
-        gpuSteps = pressure - unsigned(favorGpu || miss);
+        gpuSteps = pressure - unsigned(favorGpu);
     }
 };
 }
