@@ -56,6 +56,7 @@ static const NSTimeInterval kVKeyMinimumKeyHold = 0.022;
     pid_t _lastFocusPid;
     NSTimer *_focusPollTimer;
     NSString *_lastLoggedRole;
+    NSTimeInterval _lastEditableClickAt;
 }
 - (void)coverMatched:(io_iterator_t)iterator;
 - (void)coverChanged:(natural_t)type;
@@ -63,6 +64,7 @@ static const NSTimeInterval kVKeyMinimumKeyHold = 0.022;
 - (void)removeExtKbd:(IOHIDDeviceRef)dev;
 - (void)refreshFrontmostAppForced:(BOOL)force;
 - (void)evaluateFocusNowForce:(BOOL)force;
+- (BOOL)isEditableAtCocoaPoint:(NSPoint)point;
 - (void)scheduleDeviceRestart;
 @property (nonatomic, readwrite) BOOL hidConnected;
 @property (nonatomic, readwrite) BOOL hasExternalKeyboard;
@@ -219,14 +221,21 @@ static void onExtRemoved(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
             }];
     }
 
-    // Re-evaluate focus shortly after any global click/tap (web views, Electron,
+    // Re-evaluate focus shortly after a global click/tap (web views, Electron,
     // Spotlight, and some Cocoa fields focus asynchronously after mouseDown).
+    // The click location is hit-tested against the AX tree so only clicks on
+    // editable fields request an automatic popup; programmatic focus changes
+    // and keyboard navigation must not open the keyboard.
     if (!_mouseMonitor) {
         _mouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
                                                                handler:^(NSEvent * _Nonnull ev) {
             (void)ev;
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
+            NSPoint pt = NSEvent.mouseLocation;
+            BOOL clickedEditable = [s isEditableAtCocoaPoint:pt];
+            s->_lastEditableClickAt = clickedEditable ? CACurrentMediaTime() : 0;
+            fprintf(stderr, "ErhaiVKeyboard: click editable=%d\n", clickedEditable ? 1 : 0);
             const int64_t delaysMs[4] = {40, 120, 260, 520};
             for (int i = 0; i < 4; ++i) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delaysMs[i] * NSEC_PER_MSEC),
@@ -334,6 +343,7 @@ static void onExtRemoved(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     self.hasExternalKeyboard = NO;
     _lastEditable = _lastSecure = NO;
     _lastLoggedRole = nil;
+    _lastEditableClickAt = 0;
 }
 
 - (void)coverMatched:(io_iterator_t)iterator {
@@ -681,6 +691,23 @@ static BOOL isElementEditable(AXUIElementRef el, NSString **outRole) {
     return result;
 }
 
+- (BOOL)isEditableAtCocoaPoint:(NSPoint)point {
+    if (!AXIsProcessTrusted()) return NO;
+    NSScreen *primary = NSScreen.screens.firstObject;
+    CGFloat primaryHeight = primary ? NSHeight(primary.frame) : 0;
+    CGPoint cgPoint = CGPointMake(point.x, primaryHeight - point.y);
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) return NO;
+    AXUIElementRef el = NULL;
+    AXError err = AXUIElementCopyElementAtPosition(sys, (float)cgPoint.x, (float)cgPoint.y, &el);
+    CFRelease(sys);
+    if (err != kAXErrorSuccess || !el) return NO;
+    NSString *role = nil;
+    BOOL editable = isElementEditable(el, &role);
+    CFRelease(el);
+    return editable;
+}
+
 - (void)requestAccessibilityPermission {
     NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
     BOOL trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
@@ -806,12 +833,14 @@ static BOOL isElementEditable(AXUIElementRef el, NSString **outRole) {
                 roleStr ? roleStr.UTF8String : "(none)", editable ? 1 : 0, secure ? 1 : 0,
                 focusChanged ? 1 : 0);
     }
+    BOOL userClicked = editable && _lastEditableClickAt > 0 &&
+                       (CACurrentMediaTime() - _lastEditableClickAt) < 0.75;
     BOOL changed = (editable != _lastEditable) || (secure != _lastSecure) ||
                    focusChanged || (force && editable);
     _lastEditable = editable;
     _lastSecure = secure;
     if (changed && self.onEditableFocusChanged) {
-        self.onEditableFocusChanged(editable, secure, focusChanged || force);
+        self.onEditableFocusChanged(editable, secure, userClicked);
     }
 }
 

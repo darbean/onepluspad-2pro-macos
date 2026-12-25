@@ -701,7 +701,7 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     else [self updateCapsuleVisibility];
 }
 
-- (void)handleEditableFocus:(BOOL)editable secure:(BOOL)secure autoPopupEnabled:(BOOL)autoPopup newFocus:(BOOL)newFocus {
+- (void)handleEditableFocus:(BOOL)editable secure:(BOOL)secure autoPopupEnabled:(BOOL)autoPopup userClicked:(BOOL)userClicked {
     if (_externalKeyboard && _silenceOnExternal) return;
     if (_loginPresentation) {
         if (editable) {
@@ -715,16 +715,16 @@ static NSPoint clampOriginToScreen(NSPoint origin, NSSize size, NSRect visible) 
     }
     if (!autoPopup && !secure) return;
     if (editable) {
-        if (newFocus) _manualDismissed = NO;
+        if (!userClicked) {
+            if (self.visible) [self raiseIfVisible];
+            return;
+        }
+        _manualDismissed = NO;
         [_autoHideTimer invalidate];
         _autoHideTimer = nil;
-        if (!self.visible && (!_manualDismissed || secure)) {
-            [self showAutomatic:YES];
-        } else if (self.visible) {
-            [self raiseIfVisible];
-        }
+        if (!self.visible) [self showAutomatic:YES];
+        else [self raiseIfVisible];
     } else {
-        _manualDismissed = NO;
         if (self.visible && _openedAutomatically && !_autoHideTimer) {
             __weak typeof(self) weakSelf = self;
             _autoHideTimer = [NSTimer scheduledTimerWithTimeInterval:0.45

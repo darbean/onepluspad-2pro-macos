@@ -27,7 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)raiseIfVisible;
 - (void)updateInputBadge:(NSString *)badge;
 - (void)handleScreenParametersChanged;
-- (void)handleEditableFocus:(BOOL)editable secure:(BOOL)secure autoPopupEnabled:(BOOL)autoPopup newFocus:(BOOL)newFocus;
+- (void)handleEditableFocus:(BOOL)editable secure:(BOOL)secure autoPopupEnabled:(BOOL)autoPopup userClicked:(BOOL)userClicked;
 - (void)handleExternalKeyboard:(BOOL)connected silenceEnabled:(BOOL)silence;
 - (void)setLoginPresentation:(BOOL)login;
 - (void)refreshLoginOverlay;
