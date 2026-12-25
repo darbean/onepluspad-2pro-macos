@@ -8,9 +8,34 @@
 #import "ResidencySet.h"
 
 #include <algorithm>
+#include <stdio.h>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <os/log.h>
+
+// Diagnostic launches only. Redirect stderr to a regular file. A process
+// can load the bundle without ever submitting a timed command buffer.
+static int areaSink() {
+    // Pin the checked file for this process even if the client redirects stderr later.
+    static const int sink = [] {
+        const char *value = std::getenv("TURNIP_METAL_AREA_STDERR");
+        if (!value || value[0] != '1' || value[1]) return -1;
+        int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+        if (fd < 0) return -1;
+        struct stat info;
+        if (fstat(fd, &info) || !S_ISREG(info.st_mode)) {
+            close(fd);
+            return -1;
+        }
+        dprintf(fd, "EncodedArea pid %d enabled\n", getpid());
+        return fd;
+    }();
+    return sink;
+}
 
 static os_log_t areaLog() {
     static os_log_t log = os_log_create("org.erhai.TurnipMetal", "EncodedArea");
@@ -73,7 +98,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
     _upkeep.begin(device);
-    _encodedArea.enabled = os_log_type_enabled(areaLog(), OS_LOG_TYPE_DEBUG);
+    _encodedArea.enabled = areaSink() >= 0 || os_log_type_enabled(areaLog(), OS_LOG_TYPE_DEBUG);
     _times = Timestamps::none;
     return self;
 }
@@ -154,13 +179,24 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (void)finishWithError:(NSError *)error {
     [self waitUntilScheduled];                         // whose handlers may be running elsewhere
     uint64_t start = mach_absolute_time(), end = start, ticks[2];
+    bool timed = false;
     if (_times != Timestamps::none && !error && !_failure &&
         vkGetQueryPoolResults(_device->_gpu->handle, timestamps().pool(), _times, 2, sizeof ticks, ticks, sizeof ticks[0],
                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         start = adreno::hostTime(_device->_gpu, ticks[0]);
         end = adreno::hostTime(_device->_gpu, ticks[1]);
-        if (_encodedArea.enabled && end >= start) {
-            const auto &a = _encodedArea;
+        timed = end >= start;
+    }
+    if (_encodedArea.enabled) {
+        const auto &a = _encodedArea;
+        if (areaSink() >= 0) {
+            const char *status = error || _failure ? "failed" : timed ? "gpu" :
+                                 _times == Timestamps::none ? "no-query" : "invalid-query";
+            dprintf(areaSink(), "EncodedArea pid %d %s %llu %llu passes %llu targets %llu rendered %llu "
+                         "loads %llu stores %llu clears %llu resolves %llu blits %llu\n",
+                         getpid(), status, timed ? start : 0ULL, timed ? end : 0ULL, a.passes, a.targets,
+                         a.rendered, a.loads, a.stores, a.clears, a.resolves, a.blits);
+        } else if (timed) {
             os_log_debug(areaLog(), "gpu %{public}llu %{public}llu passes %{public}llu targets %{public}llu "
                          "rendered %{public}llu loads %{public}llu stores %{public}llu clears %{public}llu "
                          "resolves %{public}llu blits %{public}llu",
