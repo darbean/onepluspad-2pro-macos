@@ -397,6 +397,33 @@ static void testInputPrewakeAndBoost()
 static void testDeadlineProbe()
 {
     constexpr uint64_t Ms=1000000ull;
+    for(unsigned policy=0;policy<=4;++policy) {
+        GovernedDesk g;
+        uint32_t misses;
+        uint64_t quiet,times;
+        bool reachable;
+        erhai_gpu_feedback(policy,&misses,&quiet,&reachable,&times);
+        erhai_gpu_activity();
+        const auto wakes=gEnv.wakes;
+        g.dcvs.noteSubmit();
+        g.dcvs.noteSubmit();
+        CHECK(gEnv.wakes==wakes+(policy>=3?1u:0u));
+        CHECK(erhai_gpu_activity()==(policy>=2?2ULL:0ULL));
+
+        // A late frame spanning a clock vote needs the clock history.
+        const auto since=gEnv.now;
+        const auto initial=g.dcvs.level();
+        gEnv.now+=4*Ms;
+        g.dcvs.requestBoost(734000,20);
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.dcvs.level()!=initial);
+        gEnv.now+=6*Ms;
+        g.dcvs.noteFrame(since,gEnv.now,since+8*Ms,8*Ms);
+        erhai_gpu_feedback(0,&misses,&quiet,&reachable,&times);
+        CHECK(misses==(policy>=3?1u:0u));
+        erhai_gpu_activity();
+    }
+
     A830ClockHistory history;
     history.record(0,160000);
     history.record(4*Ms,342000);

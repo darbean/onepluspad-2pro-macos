@@ -675,7 +675,7 @@ extern "C" uint64_t erhai_gpu_activity()
 
 extern "C" uint32_t erhai_gpu_feedback(unsigned policy,uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)
 {
-    __atomic_store_n(&adaptiveGpu,policy==3?2u:uint32_t(policy>=2),__ATOMIC_RELAXED);
+    __atomic_store_n(&adaptiveGpu,(policy==3 || policy==4)?2u:uint32_t(policy>=2),__ATOMIC_RELAXED);
     *times=__atomic_exchange_n(&measuredUs,0ULL,__ATOMIC_RELAXED);
     const uint64_t counts=__atomic_exchange_n(&missedFrames,0ULL,__ATOMIC_RELAXED);
     *reachable=(counts>>32)!=0;
