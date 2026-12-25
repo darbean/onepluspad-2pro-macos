@@ -437,6 +437,7 @@ void A830Dcvs::window(uint64_t now)
                    (clock/1000)<<16 | lastBusyPermille_,
                    (work/1000)<<16 | (frame/1000),
                    (peak/1000)<<16 | (uint32_t(adaptive)<<8) | (uint32_t(missed)<<5) |
+                   (uint32_t(governor_.windowRecoverable())<<6) |
                    (uint32_t(peak>work && peak>frame)<<4) | reason);
     }
 #endif

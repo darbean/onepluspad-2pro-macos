@@ -25,7 +25,8 @@ enum {
   kErhaiTraceGpuFrame = 7,        // a: MHz, b: us the GPU worked on a frame, c: us it had until the display needed the frame
   // Active DCVS window before floors, boosts and caps. High/low 16-bit halves:
   // a: measured MHz / busy permille, b: work MHz / frame MHz after policy,
-  // c: peak MHz / reason bits 0..3, older peak bit 4, missed original due bit 5, adaptive bit 8.
+  // c: peak MHz / reason bits 0..3, older peak bit 4, missed original due bit 5,
+  // recoverable miss bit 6, adaptive bit 8.
   kErhaiTraceGpuWindow = 8,
   // 9..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)

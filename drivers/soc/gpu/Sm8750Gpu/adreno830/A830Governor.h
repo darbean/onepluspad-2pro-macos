@@ -46,17 +46,19 @@ public:
         const uint32_t target=slow?BusySlow:BusyTarget;
         // Under light load, a long queue interval alone is weak evidence.
         // Preserve the full vote for a deadline the GPU could have met.
-        const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
+        const uint32_t reachable=uint32_t((votes&~Miss)>>32);
         if(adaptive && busy_permille<BusySlow && khz) {
             const uint32_t margin=uint32_t(uint64_t(khz)*FrameMargin/1000);
-            const uint32_t reachable=uint32_t((votes&~Miss)>>32);
             if(frame>margin)frame=reachable>margin?reachable:margin;
         }
-        // Extend quiet release to two on-time display windows with the
+        // Extend quiet release to two display windows with the
         // same headroom as compute release. Frame votes include FrameMargin.
         // Sustained work always needs three windows of headroom.
         missed_=votes&Miss;
-        const bool spare=adaptive && khz && !late && !missed_ && frame<=khz;
+        // Only a miss recoverable at the allowed ceiling can veto release.
+        // The late streak spans windows and still controls deadline deferral.
+        recoverable_=reachable!=0;
+        const bool spare=adaptive && khz && !recoverable_ && frame<=khz;
         const bool quiet=spare && busy_permille<BusySlow;
         const bool display=spare && busy_permille<650 && frame;
         if(spare && busy_permille<650) {
@@ -133,6 +135,7 @@ public:
     }
     // Called by the DCVS writer immediately after window(). Keep raw votes
     // separate from the peak that survives across the history ring.
+    bool windowRecoverable() const { return recoverable_; }
     bool windowVotes(uint32_t &work,uint32_t &frame) const
     {
         const Ask &last=asks_[(next_-1u)%Windows];
@@ -154,7 +157,7 @@ public:
     }
 
 private:
-    bool full_=false,light_=false,missed_=false;
+    bool full_=false,light_=false,missed_=false,recoverable_=false;
     struct Ask {uint32_t work,frame;bool sustained;} asks_[Windows]={};
     uint32_t next_=0,headroom_=0;
     bool resuming_=false, previousQuiet_=false,previousDisplay_=false;

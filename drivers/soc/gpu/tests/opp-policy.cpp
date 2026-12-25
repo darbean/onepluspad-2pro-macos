@@ -443,7 +443,7 @@ static void testQuietRelease()
     CHECK(easing.khz()==newestWork && !newestFrame);
     easing.window(4,600000,900,true);
     CHECK(easing.khz()==720000);
-    // Two on-time display windows can shed a burst. A missed deadline
+    // Two on-time display windows can shed a burst. A recoverable miss
     // followed by an on-time frame in the same window must block release.
     for(unsigned miss=0;miss<2;++miss) {
         A830Governor display;
@@ -451,11 +451,42 @@ static void testQuietRelease()
         if(miss)display.frame(900000,1100000,10,105,100,100);
         display.frame(900000,1100000,120,160,210,100);
         display.window(220,900000,600,true);
+        CHECK(display.windowRecoverable()==bool(miss));
         CHECK(display.windowVotes(newestWork,newestFrame)==bool(miss));
         display.frame(900000,1100000,230,270,320,100);
         display.window(330,900000,600,true);
         CHECK(display.khz()==(miss?1140000u:720000u));
     }
+    // A later on-time frame must not erase a recoverable miss even if
+    // the window clock has already risen above the original frame vote.
+    for(unsigned scenario=0;scenario<3;++scenario) {
+        A830Governor g;
+        g.window(0,900000,950,true);
+        const unsigned ran=scenario==2?600000:900000;
+        const unsigned top=scenario==0?900000:1100000;
+        const unsigned due=scenario==1?60:100;
+        CHECK(g.frame(ran,top,10,105,due,100)==(scenario==2));
+        g.frame(900000,top,120,160,210,100);
+        g.window(220,900000,600,true);
+        CHECK(g.windowVotes(newestWork,newestFrame) && newestFrame<900000);
+        CHECK(g.windowRecoverable()==(scenario==2));
+        g.frame(900000,top,230,270,320,100);
+        g.window(330,900000,600,true);
+        CHECK(!g.windowRecoverable());
+        CHECK(g.khz()==(scenario==2?1140000u:720000u));
+    }
+    // A late streak can outlive the only miss a faster clock could fix.
+    A830Governor streak;
+    streak.window(0,900000,950,true);
+    CHECK(streak.frame(600000,1100000,10,105,100,100));
+    streak.window(110,900000,600,true);
+    CHECK(streak.windowRecoverable());
+    CHECK(!streak.frame(900000,900000,120,215,210,100));
+    streak.window(220,900000,600,true);
+    CHECK(!streak.windowRecoverable() && streak.khz()==1140000);
+    streak.frame(900000,900000,230,270,320,100);
+    streak.window(330,900000,600,true);
+    CHECK(streak.khz()==720000);
     A830Governor staleFrame;
     staleFrame.frame(900000,1100000,10,105,110,100);
     staleFrame.window(115,900000,600,true);
