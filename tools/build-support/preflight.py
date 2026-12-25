@@ -11,9 +11,11 @@ from pathlib import Path
 import platform
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 import tomllib
+from urllib.parse import urlparse
 
 REPO = Path(__file__).resolve().parents[2]
 GIB = 1 << 30
@@ -149,6 +151,138 @@ def apple_members(output, inputs, pin):
             if not (inputs / 'apple' / build / name).is_file() and not (cache / build / name).is_file()]
 
 
+def _git_has_commit(path, commit):
+    path = Path(path)
+    if not path.is_dir():
+        return False
+    return subprocess.run(['git', '-C', str(path), 'cat-file', '-e', commit + '^{commit}'],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def _git_head_is(path, commit):
+    path = Path(path)
+    if not path.is_dir():
+        return False
+    try:
+        return subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'],
+                                       stderr=subprocess.DEVNULL, text=True).strip() == commit
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+
+def _archive_matches(path, expected_sha256):
+    path = Path(path)
+    if not path.is_file():
+        return False
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == expected_sha256
+    except OSError:
+        return False
+
+
+def source_cache_problems(output, inputs):
+    """Sources a Mac host would fetch lazily from Git over HTTPS during the build.
+
+    Detect missing caches before RAM installer/Desktop start and probe their hosts with a short timeout:
+    an unreachable GitHub/GitLab otherwise only surfaces as a long hang or a late BUILD_RC=1."""
+    output, inputs = Path(output), Path(inputs)
+    missing = {}
+
+    def need(name, url, commit, hint):
+        key = (name, commit)
+        if key not in missing:
+            missing[key] = [url, commit, []]
+        if hint not in missing[key][2]:
+            missing[key][2].append(hint)
+
+    kernel = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+    tools_lock = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
+
+    # RAM installer checkout (skipped when the output or product cache already holds installer.img).
+    installer_ready = (output / 'ram-installer/installer.img').is_file() and (output / 'ram-installer/.installer-version').is_file()
+    installer_cache = inputs / 'products/installer'
+    installer_cached = installer_cache.is_dir() and any(installer_cache.iterdir())
+    if not installer_ready and not installer_cached:
+        linux = kernel['linux_boot']
+        if not (_git_head_is(output / 'ram-installer/linux-src', linux['commit']) or
+                _git_has_commit(inputs / 'git/linux-sm8750', linux['commit'])):
+            need('linux-sm8750', linux['source'], linux['commit'],
+                 'inputs/git/linux-sm8750 or output/ram-installer/linux-src')
+        for name, pin in tools_lock.items():
+            if name not in ('linux-apfs-rw', 'apfsprogs'):
+                continue
+            env_name = pin.get('archive_env', '')
+            archives = ([Path(os.environ[env_name])] if env_name and os.environ.get(env_name) else [])
+            archives.append(inputs / f'{name}-{pin["commit"][:8]}.tar.gz')
+            archive_ok = any(_archive_matches(p, pin['archive_sha256']) for p in archives)
+            cached_tree = output / 'ram-installer/tools' / f'{name}-{pin["commit"][:8]}' / '.pinned'
+            if not archive_ok and not cached_tree.is_file():
+                env_hint = f'{env_name} or ' if env_name else ''
+                need(name, pin['git'], pin['commit'], f'{env_hint}inputs/{name}-{pin["commit"][:8]}.tar.gz')
+
+    # Native mkapfs for Desktop volumes (the apfsprogs archive covers both targets).
+    apfs = tools_lock['apfsprogs']
+    apfs_env = os.environ.get(apfs.get('archive_env', ''))
+    apfs_archives = ([Path(apfs_env)] if apfs_env else []) + [inputs / f'apfsprogs-{apfs["commit"][:8]}.tar.gz']
+    apfs_archive_ok = any(_archive_matches(p, apfs['archive_sha256']) for p in apfs_archives)
+    patch_digest = hashlib.sha256((REPO / 'image/patches/apfsprogs-darwin.patch').read_bytes()).hexdigest()[:12]
+    mkapfs = output / f'desktop/volumes/tools/mkapfs-darwin-{patch_digest}-{apfs["commit"][:8]}'
+    if not apfs_archive_ok and not (mkapfs.is_file() and os.access(mkapfs, os.X_OK)):
+        need('apfsprogs', apfs['git'], apfs['commit'],
+             f'APFSPROGS_ARCHIVE/inputs/apfsprogs-{apfs["commit"][:8]}.tar.gz or {mkapfs}')
+
+    # Mesa source store for TurnipMetal.
+    mesa = tomllib.loads((REPO / 'pins/mesa.lock.toml').read_text())['source']
+    if not (_git_has_commit(output / 'metal-backend/store', mesa['commit']) or
+            _git_has_commit(inputs / 'git/mesa', mesa['commit'])):
+        need('mesa', mesa['url'], mesa['commit'], 'inputs/git/mesa or output/metal-backend/store')
+
+    # UEFI firmware source trees unless the firmware products are already cached.
+    firmware_cache = inputs / 'products/firmware'
+    firmware_cached = any(firmware_cache.glob('*/.complete')) or (output / 'erhai-esp.fd').is_file()
+    if not firmware_cached:
+        fw = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
+        for tree in fw['tree']:
+            rel = tree['path']
+            caches = [inputs / 'git/uefi' / rel, output / 'firmware-inputs/uefi' / rel]
+            if not any(_git_has_commit(path, tree['commit']) for path in caches):
+                need('uefi-sheng' if rel == '.' else f'uefi-sheng:{rel}', tree['url'], tree['commit'],
+                     f'inputs/git/uefi/{rel}')
+        for name, key, dest in (('UniXNU', 'unixnu', 'unixnu'), ('ext4', 'ext4', 'ext4')):
+            pin = fw[key]
+            caches = [inputs / 'git' / name, output / 'firmware-inputs' / dest]
+            if not any(_git_has_commit(path, pin['commit']) for path in caches):
+                need(name, pin['url'], pin['commit'], f'inputs/git/{name}')
+
+    host_up = {}
+
+    def host_reachable(url, timeout=3.0):
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        key = (host, port)
+        if key not in host_up:
+            try:
+                with socket.create_connection(key, timeout=timeout):
+                    host_up[key] = True
+            except OSError:
+                host_up[key] = False
+        return host_up[key]
+
+    problems = []
+    for (name, commit), (url, _, hints) in missing.items():
+        if host_reachable(url):
+            continue
+        parsed = urlparse(url)
+        host = parsed.hostname or url
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        problems.append(f'source: {name} {commit[:12]} has no local cache ({", ".join(hints)}) and '
+                        f'{host}:{port} is unreachable; preload the cache or restore network before building')
+    return problems
+
+
 def check(output, inputs, pin, digest, *, prebuilt=False):
     problems = []
     macos = sys.platform == 'darwin'
@@ -257,4 +391,6 @@ def check(output, inputs, pin, digest, *, prebuilt=False):
     space, where = free_gib(output)
     if space < needed:
         problems.append(f'disk: {where} has {space:.0f} GiB free; this build needs about {needed} GiB')
+    if macos and not prebuilt:
+        problems += source_cache_problems(output, inputs)
     return problems

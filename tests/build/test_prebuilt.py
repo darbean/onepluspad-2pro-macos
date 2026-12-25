@@ -295,6 +295,24 @@ class PrebuiltTests(unittest.TestCase):
             for forbidden in ('Xcode', 'Kernel_Debug_Kit', 'gcc-13', 'libelf', 'make', 'libc6-dev', 'docker', 'Docker'):
                 self.assertNotIn(forbidden, joined)
 
+    def test_preflight_detects_uncached_git_sources_before_network_failure(self):
+        preflight = runpy.run_path(str(REPO / 'tools/build-support/preflight.py'))
+        with tempfile.TemporaryDirectory() as tmp:
+            out, inputs = Path(tmp) / 'out', Path(tmp) / 'inputs'
+            out.mkdir()
+            inputs.mkdir()
+            env = {k: v for k, v in os.environ.items() if k not in ('APFSPROGS_ARCHIVE', 'LINUX_APFS_RW_ARCHIVE')}
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(preflight['socket'], 'create_connection', side_effect=OSError('timed out')):
+                problems = preflight['source_cache_problems'](out, inputs)
+            joined = '\n'.join(problems)
+            for source in ('linux-sm8750', 'linux-apfs-rw', 'apfsprogs', 'mesa', 'uefi-sheng', 'UniXNU', 'ext4'):
+                self.assertIn(source, joined)
+            self.assertIn('unreachable', joined)
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(preflight['socket'], 'create_connection'):
+                self.assertEqual(preflight['source_cache_problems'](out, inputs), [])
+
     def test_cli_rejects_prebuilt_with_development_or_from_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             out, inputs = Path(tmp) / 'out', Path(tmp) / 'inputs'

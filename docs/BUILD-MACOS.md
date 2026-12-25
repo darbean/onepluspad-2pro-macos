@@ -5,7 +5,7 @@
 
 > **v0.14.0 实战记录**：合并上游 0.14.0、从源码构建并保留数据升级到 0.14.0 的完整步骤和踩坑见 [BUILD-MACOS-0.14.0.md](BUILD-MACOS-0.14.0.md)。
 
-本页说明如何在一台 Apple Silicon Mac 上独立完成**预构建模式**的构建，不需要另一台 x86_64 Linux 电脑。适用于 `tools/build bundle`（含 `--update-only`）；源码构建（Docker、Xcode SDK、KDK）仍按 [BUILD.md](BUILD.md)。安装和升级在 macOS 上本来就可以运行，见 [INSTALL.md](INSTALL.md)。
+本页说明如何在一台 Apple Silicon Mac 上构建，不需要另一台 x86_64 Linux 电脑。支持 `tools/build bundle --from-source`（Docker + Xcode SDK/KDK + 缓存输入）和 `--prebuilt` 预构建模式，两者都包含 `--update-only`。安装和升级在 macOS 上本来就可以运行，见 [INSTALL.md](INSTALL.md)。
 
 构建产物含 Apple 文件和本机账户数据，只能留在本机，不能放进仓库或分发。
 
@@ -15,11 +15,11 @@
 | --- | --- | --- |
 | 主机 | x86_64 Linux，需要 `/dev/kvm` | arm64 macOS，APFS 辅助虚拟机走 Hypervisor.framework（HVF），不需要 KVM |
 | 必需环境变量 | 无 | `ERHAI_MACOS_SYSTEM_DISK=1`（`desktop`、`bundle` 不加会直接拒绝） |
-| 依赖 | Debian/Ubuntu 的 `qemu-system-x86`、`busybox-static`、`liblzfse1`、`mtools` 等 | Xcode Command Line Tools + `brew install qemu zstd mtools` + Python 3.12 + `cryptography`；预构建模式不需要 Docker、完整 Xcode 或 KDK |
+| 依赖 | Debian/Ubuntu 的 `qemu-system-x86`、`busybox-static`、`liblzfse1`、`mtools` 等 | Xcode Command Line Tools + `brew install qemu zstd mtools` + Python 3.12 + `cryptography`；预构建模式不需要 Docker、完整 Xcode 或 KDK，源码构建还需要 Docker（x86_64 容器）以及 `--inputs` 中的 macOS SDK/KDK 缓存 |
 | APFS 辅助虚拟机 | 构建自动从锁文件取 x86_64 Ubuntu 内核、头文件和模块，在本机 KVM 里运行 | **【macOS 专有】** 需要先在 arm64 Linux 上运行一次 `tools/apfs-guest-kit`，把生成的 `apfs-guest-kit-6.14.0-29-generic` 放进 `--inputs`（或用 `APFS_GUEST_KIT` 指定） |
 | `mkapfs` / 系统盘 | 使用 Linux 预构建工具或编译后的工具，在 KVM 虚拟机里组装 | **【macOS 专有】** `mkapfs` 用本机 `clang` 加 `image/patches/apfsprogs-darwin.patch` 原生编译；`Project` 卷用 `hdiutil`、`newfs_apfs`、`mount_apfs`、`fsck_apfs`、`diskutil` 原生组装，写入时需要管理员 `sudo`；系统盘 `Disk` 的内容仍在 arm64 HVF 虚拟机中写入，扫描在本机挂载卷上进行 |
 | 预构建包 `host-tools` | 使用其中的 x86_64 Linux APFS 工具和模块 | 不执行其中的 Linux 二进制（改用原生 `mkapfs` 和 arm64 kit），但文件仍需通过哈希与合规校验 |
-| kernelcache LZFSE | 动态库 `liblzfse` | **【macOS 专有】** 没有 `liblzfse` 时脚本回退到 `/usr/bin/compression_tool`；这会使本地计算的 `drivers.backlight` 标识与官方 v0.13.1 预构建包不同，需要在本地修正 manifest 的这一个字段（见下文） |
+| kernelcache LZFSE | 动态库 `liblzfse` | **【macOS 专有】** 没有 `liblzfse` 时脚本回退到 `/usr/bin/compression_tool`；这会使本地计算的 `drivers.backlight` 标识与由未包含该回退的脚本生成的预构建包不同，需要在本地修正 manifest 的这一个字段（见下文） |
 | 空间与产物 | 输出约 35 GiB | 相同；`--output` 与 `--inputs` 放在源码目录外 |
 
 ## 准备 Mac
@@ -76,14 +76,16 @@ ls "$HOME/erhai-macos/inputs/apfs-guest-kit-6.14.0-29-generic/release"
 
 ## Apple 输入
 
-与 Linux 一样，首次构建会从 Apple CDN 下载约 13 GiB 的系统成员并校验，`inputs/apple/26C62/` 可放已解密文件以跳过下载。常用明文文件名（以 `pins/apple.lock.toml` 为准）：
+与 Linux 一样，首次构建会从 Apple CDN 下载约 13 GiB 的系统成员并校验，`inputs/apple/26C91/` 可放已解密文件以跳过下载。常用明文文件名（以 `pins/apple.lock.toml` 为准）：
 
 - `141-78526-089.dmg`、`141-78703-088.dmg`、`141-78788-086.dmg`
 - 三个信任缓存和 `kernelcache.release.mac17j`（缺失时会由 `tools/fetch-inputs.py` 自动补取）
 
-文件按原名放入 `$HOME/erhai-macos/inputs/apple/26C62/`；构建只接受 SHA-256 与锁文件一致的文件。预构建模式不需要 Apple 开发者账户。
+文件按原名放入 `$HOME/erhai-macos/inputs/apple/26C91/`；构建只接受 SHA-256 与锁文件一致的文件。预构建模式不需要 Apple 开发者账户。
 
-## 取得预构建包并修正 v0.13.1 manifest（macOS 专有）
+## 取得预构建包（预构建模式）
+
+不构建源码时，需要准备与本分支 `VERSION` 对应的预构建包。
 
 先在 Mac 上下载与 `cat VERSION` 相同版本的六个 Release 附件到本地目录（GitHub 慢时可换镜像）：
 
@@ -100,7 +102,7 @@ done
 (cd "$PREBUILT_DIR" && shasum -a 256 -c PREBUILT-SHA256SUMS)
 ```
 
-**为什么还要改一次 manifest：** 本分支在 `tools/build-support/decompress-kernelcache.py` 加入的 `compression_tool` 回退会改变 `display_abi_version()` 的脚本哈希，从而改变 `drivers.backlight` 的本地计算值。官方 v0.13.1 的 `prebuilt-manifest.json` 由未改脚本生成，直接构建会报 `drivers: mismatch in ['backlight']`。归档内容本身没有变化；只修正这一个字段并重算校验文件即可。其他组件若不一致说明源码或版本不匹配，不要覆盖。
+**为什么还要改一次 manifest：** 本分支在 `tools/build-support/decompress-kernelcache.py` 加入的 `compression_tool` 回退会改变 `display_abi_version()` 的脚本哈希，从而改变 `drivers.backlight` 的本地计算值。由未包含该回退的脚本生成的 `prebuilt-manifest.json` 直接用于此分支会报 `drivers: mismatch in ['backlight']`。归档内容本身没有变化；只修正这一个字段并重算校验文件即可。其他组件若不一致说明源码或版本不匹配，不要覆盖；如果 Release 本身已由本分支脚本生成，下面的步骤不会改动 `backlight`，只会刷新校验文件。
 
 在源码目录、已激活 venv 且设置 `ERHAI_MACOS_SYSTEM_DISK=1` 的终端中执行：
 
@@ -158,6 +160,23 @@ skip_setup = true
 
 ## 构建
 
+源码构建示例（需要 Docker、Xcode Command Line Tools，以及 `--inputs` 中已有的 Apple SDK/KDK 和输入缓存）：
+
+```sh
+cd "$HOME/erhai-macos/onepluspad-2pro-macos"
+export ERHAI_MACOS_SYSTEM_DISK=1
+export APFS_GUEST_KIT="$HOME/erhai-macos/inputs/apfs-guest-kit-6.14.0-29-generic"
+export DOCKER_HOST="unix://$HOME/.docker/run/docker.sock"   # 按本机 Docker 设置调整
+tools/build bundle --from-source \
+  --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
+  --layout android-macos --model opd2413 --disk-sectors 124196864 \
+  --recipe "$HOME/erhai-macos/account.toml"
+```
+
+`--layout android-macos` 默认把 Android `userdata` 设为 128 GiB（本 fork 默认值，可显式传 `--android-gib 16` 改回）。`--disk-sectors 124196864` 对应 512 GB 机型；其他容量先按 `tools/install inspect` 输出确认。
+
+预构建模式示例（无需 Docker、完整 Xcode 或 KDK）：
+
 ```sh
 cd "$HOME/erhai-macos/onepluspad-2pro-macos"
 export ERHAI_MACOS_SYSTEM_DISK=1
@@ -167,22 +186,22 @@ tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
   --layout macos
 ```
 
-保留 Android 并指定分区大小的示例（使用自定义账户时加 `--recipe "$HOME/erhai-macos/account.toml"`）：
+保留 Android 并带自定义账户的预构建模式示例：
 
 ```sh
 tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
   --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
-  --layout android-macos --android-gib 128 --recipe "$HOME/erhai-macos/account.toml"
+  --layout android-macos --recipe "$HOME/erhai-macos/account.toml"
 ```
 
-`--layout` 还支持 `linux-macos`、`android-linux-macos`。预构建模式会按顺序执行：检查 → 校验并展开预构建包 → XNU 内核（复用）→ RAM 安装环境 → Desktop（Apple 输入、Project 卷、用户态/内核集合、系统盘、信任缓存、`BOOT.BIN`）→ Stage 0 → 打包。首次构建在 Apple 下载和系统盘组装处较慢；复用 `inputs/products/` 缓存后，M2 Pro 上构建 `--update-only` 约十分钟量级。完成后输出在 `--output` 下的 `bundle-<布局>/`。
+`--layout` 还支持 `linux-macos`、`android-linux-macos`。构建按顺序执行 Preflight →（预构建模式）校验并展开预构建包 → XNU 内核 → RAM 安装环境 → Desktop（Apple 输入、Project 卷、用户态/内核集合、系统盘、信任缓存、`BOOT.BIN`）→ Stage 0 → 打包。Preflight 会检查主机工具、Docker、磁盘和 Apple 输入；macOS 源码构建还会检查固定提交的 git 源是否有本地缓存，缺少缓存且对应 GitHub/GitLab 主机在短超时内不可达时，Preflight 会一次性列出具体仓库和提交并立即退出，不再等到 RAM installer 或 Desktop 阶段才卡在惰性拉取。首次构建在 Apple 下载和系统盘组装处较慢；复用 `inputs/products/` 缓存后，M2 Pro 上构建 `--update-only` 约十分钟量级。完成后输出在 `--output` 下的 `bundle-<布局>/`。
 
 只构建升级包时在当前命令上加 `--update-only`，输出 `update-<布局>/`（不含 `disk.sparse` 等系统盘文件）：
 
 ```sh
-tools/build bundle --prebuilt "$HOME/erhai-macos/prebuilt-v$(cat VERSION)-mac" \
+tools/build bundle --from-source \
   --inputs "$HOME/erhai-macos/inputs" --output "$HOME/erhai-macos/build" \
-  --layout android-macos --android-gib 128 --update-only
+  --layout android-macos --update-only
 python tools/install update --serial SERIAL \
   --bundle "$HOME/erhai-macos/build/update-android-macos" --work "$HOME/erhai-macos/update-work"
 ```
@@ -194,9 +213,10 @@ python tools/install update --serial SERIAL \
 | 信息 | 处理 |
 | --- | --- |
 | `macOS hosts do not support the single-container system disk yet ... (prototype: ERHAI_MACOS_SYSTEM_DISK=1)` | 设置并导出 `ERHAI_MACOS_SYSTEM_DISK=1` 后重试 |
+| `source: ... has no local cache ... and github.com:443 is unreachable` / 同类 GitLab 信息 | Preflight 已在构建前发现缺少固定提交的本地缓存且网络主机不可达；按提示把对应仓库放进 `inputs/git/...`、放入 `inputs/<name>-<commit8>.tar.gz` 或设置对应归档环境变量，或恢复网络后重试 |
 | `drivers: mismatch in ['backlight']` / `Prebuilt release does not match` | 按上文 manifest 修正步骤处理；若出现其他组件名，确认分支/版本与 Release 一致，不要覆盖 |
 | `APFS guest kit ... is missing` | 在 arm64 Linux 上生成并放到 `inputs/apfs-guest-kit-6.14.0-29-generic`，或设置 `APFS_GUEST_KIT` |
 | `neither liblzfse nor /usr/lib/libcompression.dylib is available` | 使用带 `libcompression` 的 macOS，或 `brew install lzfse` 后重试 |
 | `Python package cryptography not found` | 在已激活的 venv 中执行 `python -m pip install cryptography` |
 | 构建卡在 `sudo` / 对话框没有反应 | 在普通用户终端运行并输入管理员密码；无 TTY 时按上文设置 `SUDO_ASKPASS` |
-| Apple 下载很慢或中断 | 重试；已下载的 `.part` 可续传；也可把已解密的明文成员按原名放进 `inputs/apple/26C62/`，构建校验 SHA-256 后跳过 |
+| Apple 下载很慢或中断 | 重试；已下载的 `.part` 可续传；也可把已解密的明文成员按原名放进 `inputs/apple/26C91/`，构建校验 SHA-256 后跳过 |
