@@ -332,15 +332,20 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(probes)__atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
         const auto queues=probes && ops_.queues?ops_.queues(ops_.context):A830QueueProgress{};
         const bool pending=queues.desktop();
-        const uint64_t fast=budget/2;
-        // window() can enter idle, so evaluate again when scheduling.
-        const auto interval=[&] {
-            if(idle_ && config_.idleWindowMs)return ms(config_.idleWindowMs);
-            return pending?fast:base;
+        const uint32_t sent=pending?queues.highSent:queues.highDone;
+        if(probes)burst_.observe(now,queues.highDone,sent,budget,0,false);
+        // Repeated progress must not postpone the ordinary busy sample.
+        const auto sampleAt=[&] {
+            if(idle_ && config_.idleWindowMs)return lastSample_+ms(config_.idleWindowMs);
+            const uint64_t normal=lastSample_+base;
+            if(!pending)return normal;
+            const uint64_t probe=burst_.nextProbe(lastSample_,budget);
+            return probe<normal?probe:normal;
         };
         const uint64_t before=stats_.windows;
-        if(!haveSample_ || now-lastSample_>=interval())window(now,queues.compute());
-        if(probes)burst_.observe(now,queues.highDone,pending?queues.highSent:queues.highDone,budget,lastBusyPermille_,before!=stats_.windows);
+        if(!haveSample_ || now>=sampleAt())window(now,queues.compute());
+        if(probes && before!=stats_.windows)
+            burst_.observe(now,queues.highDone,sent,budget,lastBusyPermille_,true);
         if(pending)__atomic_store_n(&probeArmed_,1u,__ATOMIC_SEQ_CST);
 #if !defined(ADRENO830_HOST_TEST)
         if(probes && before!=stats_.windows && erhaiTraceOn(&erhai_trace_gpu))
@@ -353,8 +358,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         vote(now,level,busOf(level),lastBusyPermille_,reason);
         seenSubmits_=submits;
         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
-        lookAt(lastSample_+interval());
-        if(pending)lookAt(now+fast);
+        lookAt(sampleAt());
+        if(pending)lookAt(now+budget/2);
         lookAt(touchUntil_);
         lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
         /* A submission that still saw the GPU busy woke nobody. */

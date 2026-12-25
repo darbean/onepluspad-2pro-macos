@@ -448,6 +448,15 @@ static void testDeadlineProbe()
     queues.lowDone=5;
     CHECK(!queues.desktop() && !queues.compute());
     queues={UINT32_MAX,1,6,9};
+    A830Burst shifted;
+    shifted.observe(Ms,10,12,8*Ms,0,false);
+    CHECK(shifted.nextProbe(0,8*Ms)==5*Ms);
+    shifted.observe(5*Ms,10,12,8*Ms,950,true);
+    CHECK(shifted.boost);
+    CHECK(shifted.nextProbe(5*Ms,8*Ms)==9*Ms);
+    shifted.observe(6*Ms,11,12,8*Ms,950,false);
+    CHECK(!shifted.boost && shifted.nextProbe(5*Ms,8*Ms)==10*Ms);
+
     A830Burst stalled;
     CHECK(queues.desktop());
     stalled.observe(0,queues.highDone,queues.highSent,8*Ms,950,true);

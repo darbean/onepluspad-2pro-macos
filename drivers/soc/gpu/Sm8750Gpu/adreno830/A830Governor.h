@@ -218,6 +218,13 @@ struct A830Burst {
     uint64_t since=0;
     uint32_t retired=0;
     bool pending=false,boost=false;
+    // Tie the first two samples to High progress, even when the last
+    // ordinary sample was out of phase with the display.
+    uint64_t nextProbe(uint64_t last,uint64_t period) const {
+        if(last<since+period/2)return since+period/2;
+        if(last<since+period)return since+period;
+        return last+period/2;
+    }
     void observe(uint64_t now,uint32_t done,uint32_t sent,uint64_t period,uint32_t busy,bool sampled) {
         if(done==sent){*this={};return;}
         if(!pending || retired!=done) {
