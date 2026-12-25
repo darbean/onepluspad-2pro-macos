@@ -4,6 +4,7 @@
 #import "Queue.h"
 #import "Upkeep.h"
 
+#include <memory>
 #include <pthread.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -14,6 +15,19 @@ NS_ASSUME_NONNULL_BEGIN
 struct Segment {
     VkCommandBuffer _Nullable commands;
     std::vector<adreno::EventPoint> waits, signals;
+};
+
+// Diagnostic prefix only. View handles stay local to the command buffer.
+struct EncodedPasses {
+    static constexpr unsigned Limit = 32;
+    struct Entry {
+        VkImageView firstColor;
+        uint32_t width, height, layers;
+        VkRect2D rect;
+        unsigned active, surfaces, loads, stores, clears, resolves;
+    } entries[Limit];
+    unsigned count = 0;
+    void report(uint64_t start, uint64_t end) const;
 };
 
 // Logical texels encoded by this command buffer, independent of compression.
@@ -30,6 +44,7 @@ struct EncodedArea {
     AdrenoDevice *__unsafe_unretained _device;
     Hazards _hazards;
     EncodedArea _encodedArea;
+    std::unique_ptr<EncodedPasses> _encodedPasses;
     Upkeep _upkeep;
     std::vector<Segment> _segments;
     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;            // and the units that did

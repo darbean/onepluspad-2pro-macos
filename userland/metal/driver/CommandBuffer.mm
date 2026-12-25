@@ -8,6 +8,8 @@
 #import "ResidencySet.h"
 
 #include <algorithm>
+#include <atomic>
+#include <new>
 #include <stdio.h>
 #include <cstdlib>
 #include <fcntl.h>
@@ -35,6 +37,42 @@ static int areaSink() {
         return fd;
     }();
     return sink;
+}
+
+static os_log_t passLog() {
+    static os_log_t log = os_log_create("org.erhai.TurnipMetal", "EncodedPass");
+    return log;
+}
+
+// Six rows fit in a debug message even with ten-digit dimensions.
+// tools/metal-passes.py checks the prefix against the uncapped count.
+void EncodedPasses::report(uint64_t start, uint64_t end) const {
+    if (!count) return;
+    static std::atomic<uint64_t> serial{0};
+    const uint64_t idNumber = serial.fetch_add(1, std::memory_order_relaxed);
+    const unsigned limit = std::min(count, Limit);
+    for (unsigned i = 0; i < limit;) {
+        char rows[768];
+        const unsigned base = i;
+        size_t used = 0;
+        for (; i < limit && i < base + 6; ++i) {
+            const auto &p = entries[i];
+            unsigned first = 0;
+            if (p.firstColor) {
+                while (entries[first].firstColor != p.firstColor) ++first;
+                ++first; // One-based first occurrence; zero means no color.
+            }
+            const int n = snprintf(rows + used, sizeof rows - used,
+                                   " %u,%u,%u,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                                   p.width, p.height, p.layers, p.rect.offset.x, p.rect.offset.y,
+                                   p.rect.extent.width, p.rect.extent.height, first, p.active, p.surfaces,
+                                   p.loads, p.stores, p.clears, p.resolves);
+            if (n < 0 || size_t(n) >= sizeof rows - used) return;
+            used += size_t(n);
+        }
+        os_log_debug(passLog(), "v1 %{public}llu %{public}llu %{public}llu %{public}u %{public}u%{public}s",
+                     idNumber, start, end, count, base, rows);
+    }
 }
 
 static os_log_t areaLog() {
@@ -98,6 +136,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
     _upkeep.begin(device);
+    if (os_log_type_enabled(passLog(), OS_LOG_TYPE_DEBUG))
+        _encodedPasses.reset(new (std::nothrow) EncodedPasses{});
     _encodedArea.enabled = areaSink() >= 0 || os_log_type_enabled(areaLog(), OS_LOG_TYPE_DEBUG);
     _times = Timestamps::none;
     return self;
@@ -186,6 +226,10 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         start = adreno::hostTime(_device->_gpu, ticks[0]);
         end = adreno::hostTime(_device->_gpu, ticks[1]);
         timed = end >= start;
+    }
+    if (_encodedPasses) {
+        if (timed) _encodedPasses->report(start, end);
+        _encodedPasses.reset();
     }
     if (_encodedArea.enabled) {
         const auto &a = _encodedArea;
