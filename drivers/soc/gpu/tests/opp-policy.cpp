@@ -443,6 +443,44 @@ static void testQuietRelease()
     CHECK(easing.khz()==newestWork && !newestFrame);
     easing.window(4,600000,900,true);
     CHECK(easing.khz()==720000);
+    // Two on-time display windows can shed a burst. A missed deadline
+    // followed by an on-time frame in the same window must block release.
+    for(unsigned miss=0;miss<2;++miss) {
+        A830Governor display;
+        display.window(0,900000,950,true);
+        if(miss)display.frame(900000,1100000,10,105,100,100);
+        display.frame(900000,1100000,120,160,210,100);
+        display.window(220,900000,600,true);
+        CHECK(display.windowVotes(newestWork,newestFrame)==bool(miss));
+        display.frame(900000,1100000,230,270,320,100);
+        display.window(330,900000,600,true);
+        CHECK(display.khz()==(miss?1140000u:720000u));
+    }
+    A830Governor staleFrame;
+    staleFrame.frame(900000,1100000,10,105,110,100);
+    staleFrame.window(115,900000,600,true);
+    CHECK(staleFrame.khz()==940500);
+    for(unsigned i=1;i<=2;++i) {
+        staleFrame.frame(900000,1100000,i*100+20,i*100+60,i*100+110,100);
+        staleFrame.window(i*100+115,900000,600,true);
+    }
+    CHECK(staleFrame.khz()==720000);
+    A830Governor sustained;
+    sustained.window(0,900000,1000,true);
+    sustained.window(1,900000,1000,true);
+    for(unsigned i=1;i<=2;++i) {
+        sustained.frame(900000,1100000,i*100,i*100+40,i*100+90,100);
+        sustained.window(i*100+95,900000,600,true);
+    }
+    CHECK(sustained.khz()==1600000);
+    A830Governor burst;
+    burst.window(0,900000,1000,true);
+    burst.window(1,900000,1000,true);
+    burst.window(2,900000,150,true);
+    burst.window(3,900000,150,true);
+    CHECK(burst.khz()==1600000);
+    burst.window(4,900000,150,true);
+    CHECK(burst.khz()==180000);
     A830Governor grid;
     grid.frame(525000,1100000,10,20,90,100);
     grid.window(100,525000,100,true);

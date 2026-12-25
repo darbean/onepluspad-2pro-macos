@@ -25,6 +25,9 @@ public:
     };
     static constexpr uint64_t GiveUpNs=1000000000;
 
+    // GPU kHz votes fit in 31 bits. Keep a miss even if a later frame is on time.
+    static constexpr uint64_t Miss=1ULL<<63;
+
     /* A window closed. */
     void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool adaptive=false)
     {
@@ -46,28 +49,31 @@ public:
         const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
         if(adaptive && busy_permille<BusySlow && khz) {
             const uint32_t margin=uint32_t(uint64_t(khz)*FrameMargin/1000);
-            const uint32_t reachable=uint32_t(votes>>32);
+            const uint32_t reachable=uint32_t((votes&~Miss)>>32);
             if(frame>margin)frame=reachable>margin?reachable:margin;
         }
-        // Keep the two newest votes. Even a tiny compositor frame used
-        // to pin an unrelated heavy frame for all six windows.
-        const bool quiet=adaptive && busy_permille<BusySlow && frame<=khz && !late;
-        if(quiet && previousQuiet_) {
-            const unsigned keep=(next_+Windows-1)%Windows;
-            for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i]={};
-        }
-        // Three windows with headroom retire only old work estimates.
-        // Keep display votes intact, including those from earlier windows.
-        if(adaptive && khz && busy_permille<650 && frame<=khz && !late) {
+        // Extend quiet release to two on-time display windows with the
+        // same headroom as compute release. Frame votes include FrameMargin.
+        // Sustained work always needs three windows of headroom.
+        missed_=votes&Miss;
+        const bool spare=adaptive && khz && !late && !missed_ && frame<=khz;
+        const bool quiet=spare && busy_permille<BusySlow;
+        const bool display=spare && busy_permille<650 && frame;
+        if(spare && busy_permille<650) {
             if(headroom_<3)++headroom_;
-            if(headroom_==3) {
-                const unsigned slot=next_%Windows;
-                for(unsigned i=0;i<Windows;++i)
-                    if(i!=(slot+Windows-1)%Windows && i!=(slot+Windows-2)%Windows)
-                        asks_[i].work=0;
+            const bool lightPair=quiet && previousQuiet_;
+            const bool pacedPair=display && previousDisplay_;
+            const unsigned slot=next_%Windows;
+            for(unsigned i=0;i<Windows;++i) {
+                if(i==(slot+Windows-1)%Windows)continue;
+                Ask &old=asks_[i];
+                if(lightPair || pacedPair)old.frame=0;
+                if(((lightPair || pacedPair) && !old.sustained) ||
+                   (headroom_==3 && i!=(slot+Windows-2)%Windows))old.work=0;
             }
         } else headroom_=0;
         previousQuiet_=quiet;
+        previousDisplay_=display;
         const bool full=adaptive && busy_permille>=BusyFull;
         // Two saturated windows: project the next proportional step now.
         uint32_t work=uint32_t(uint64_t(khz)*busy_permille/target);
@@ -104,8 +110,9 @@ public:
         uint64_t old=__atomic_load_n(&frame_,__ATOMIC_RELAXED);
         for(;;) {
             const uint64_t all=ask>uint32_t(old)?ask:uint32_t(old);
-            const uint64_t urgent=reachable && ask>(old>>32)?ask:old>>32;
-            const uint64_t next=(urgent<<32)|all;
+            const uint64_t priorUrgent=(old&~Miss)>>32;
+            const uint64_t urgent=reachable && ask>priorUrgent?ask:priorUrgent;
+            const uint64_t next=(urgent<<32)|all|(old&Miss)|(done>originalDue?Miss:0);
             if(next==old || __atomic_compare_exchange_n(&frame_,&old,next,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))break;
         }
         return reachable;
@@ -115,7 +122,7 @@ public:
     void pause(bool adaptive=false)
     {
         resuming_=true;
-        previousQuiet_=full_=false;
+        previousQuiet_=previousDisplay_=full_=false;
         headroom_=0;
         __atomic_store_n(&light_,false,__ATOMIC_RELEASE);
         // Keep the first-frame floor, without replaying the previous workload.
@@ -126,11 +133,12 @@ public:
     }
     // Called by the DCVS writer immediately after window(). Keep raw votes
     // separate from the peak that survives across the history ring.
-    void windowVotes(uint32_t &work,uint32_t &frame) const
+    bool windowVotes(uint32_t &work,uint32_t &frame) const
     {
         const Ask &last=asks_[(next_-1u)%Windows];
         work=last.work;
         frame=last.frame;
+        return missed_;
     }
     enum Reason : unsigned { Floor, Work, Frame, Resume, Sustained, Touch, Explicit, Ceiling, Fixed };
     uint32_t khz(unsigned *reason=nullptr) const
@@ -146,10 +154,10 @@ public:
     }
 
 private:
-    bool full_=false,light_=false;
+    bool full_=false,light_=false,missed_=false;
     struct Ask {uint32_t work,frame;bool sustained;} asks_[Windows]={};
     uint32_t next_=0,headroom_=0;
-    bool resuming_=false, previousQuiet_=false;
+    bool resuming_=false, previousQuiet_=false,previousDisplay_=false;
     uint64_t frame_=0;                                 /* low: all frames, high: reachable missed deadlines */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */
