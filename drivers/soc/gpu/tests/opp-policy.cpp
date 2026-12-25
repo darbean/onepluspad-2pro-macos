@@ -434,8 +434,13 @@ static void testQuietRelease()
     easing.window(1,600000,600,true);
     easing.window(2,600000,600,true);
     CHECK(easing.khz()==760000);
+    uint32_t newestWork,newestFrame;
+    easing.windowVotes(newestWork,newestFrame);
+    CHECK(newestWork==480000 && !newestFrame && easing.khz()>newestWork);
     easing.window(3,600000,600,true);
     CHECK(easing.khz()==480000);
+    easing.windowVotes(newestWork,newestFrame);
+    CHECK(easing.khz()==newestWork && !newestFrame);
     easing.window(4,600000,900,true);
     CHECK(easing.khz()==720000);
     A830Governor grid;

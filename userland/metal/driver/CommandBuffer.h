@@ -16,10 +16,20 @@ struct Segment {
     std::vector<adreno::EventPoint> waits, signals;
 };
 
+// Logical texels encoded by this command buffer, independent of compression.
+struct EncodedArea {
+    bool enabled;
+    uint64_t passes, targets, rendered, loads, stores, clears, resolves, blits;
+    void copy(VkExtent3D size, uint32_t layers) {
+        blits += uint64_t(size.width) * size.height * size.depth * layers;
+    }
+};
+
 @interface AdrenoCommandBuffer : _MTLCommandBuffer <MTLCommandBufferSPI> {
 @public
     AdrenoDevice *__unsafe_unretained _device;
     Hazards _hazards;
+    EncodedArea _encodedArea;
     Upkeep _upkeep;
     std::vector<Segment> _segments;
     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;            // and the units that did

@@ -124,6 +124,14 @@ public:
             __atomic_store_n(&frame_,0ULL,__ATOMIC_RELEASE);
         }
     }
+    // Called by the DCVS writer immediately after window(). Keep raw votes
+    // separate from the peak that survives across the history ring.
+    void windowVotes(uint32_t &work,uint32_t &frame) const
+    {
+        const Ask &last=asks_[(next_-1u)%Windows];
+        work=last.work;
+        frame=last.frame;
+    }
     enum Reason : unsigned { Floor, Work, Frame, Resume, Sustained, Touch, Explicit, Ceiling, Fixed };
     uint32_t khz(unsigned *reason=nullptr) const
     {

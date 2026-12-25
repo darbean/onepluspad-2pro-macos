@@ -426,6 +426,20 @@ void A830Dcvs::window(uint64_t now)
         if(lastBusyPermille_<A830Governor::BusySlow)__atomic_fetch_add(&quietWindows,1ULL,__ATOMIC_RELAXED);
     }
     governor_.window(now,clock,lastBusyPermille_,adaptive);
+#if !defined(ADRENO830_HOST_TEST)
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        uint32_t work,frame;
+        unsigned reason;
+        governor_.windowVotes(work,frame);
+        const uint32_t peak=governor_.khz(&reason);
+        // MHz fit in 16 bits even for the two-step saturated vote.
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuWindow,
+                   (clock/1000)<<16 | lastBusyPermille_,
+                   (work/1000)<<16 | (frame/1000),
+                   (peak/1000)<<16 | (uint32_t(adaptive)<<8) |
+                   (uint32_t(peak>work && peak>frame)<<4) | reason);
+    }
+#endif
 }
 
 uint8_t A830Dcvs::wanted(uint64_t now,unsigned *reason) const

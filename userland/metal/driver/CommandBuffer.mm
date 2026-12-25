@@ -10,6 +10,12 @@
 #include <algorithm>
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <os/log.h>
+
+static os_log_t areaLog() {
+    static os_log_t log = os_log_create("org.erhai.TurnipMetal", "EncodedArea");
+    return log;
+}
 
 namespace {
 
@@ -67,6 +73,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
     _upkeep.begin(device);
+    _encodedArea.enabled = os_log_type_enabled(areaLog(), OS_LOG_TYPE_DEBUG);
     _times = Timestamps::none;
     return self;
 }
@@ -152,6 +159,13 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         start = adreno::hostTime(_device->_gpu, ticks[0]);
         end = adreno::hostTime(_device->_gpu, ticks[1]);
+        if (_encodedArea.enabled && end >= start) {
+            const auto &a = _encodedArea;
+            os_log_debug(areaLog(), "gpu %{public}llu %{public}llu passes %{public}llu targets %{public}llu "
+                         "rendered %{public}llu loads %{public}llu stores %{public}llu clears %{public}llu "
+                         "resolves %{public}llu blits %{public}llu",
+                         start, end, a.passes, a.targets, a.rendered, a.loads, a.stores, a.clears, a.resolves, a.blits);
+        }
     }
     // A client may keep the command buffer long after; what it used is free from here on.
     _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });

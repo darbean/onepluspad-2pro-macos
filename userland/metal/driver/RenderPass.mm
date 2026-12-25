@@ -264,6 +264,22 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             .pDepthAttachment = _depth.texture ? &depth : nullptr,
             .pStencilAttachment = _stencil.texture ? &stencil : nullptr,
         };
+        auto &area = commandBuffer->_encodedArea;
+        if (area.enabled) {
+            const auto extent = rendering.renderArea.extent;
+            const uint64_t pixels = uint64_t(extent.width) * extent.height * rendering.layerCount;
+            ++area.passes;
+            area.targets += uint64_t(_width) * _height * rendering.layerCount;
+            area.rendered += pixels;
+            for (uint32_t i = 0; i < rendering.colorAttachmentCount; ++i) {
+                const auto &color = colors[i];
+                if (!color.imageView) continue;
+                if (color.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) area.loads += pixels;
+                if (color.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) area.clears += pixels;
+                if (color.storeOp == VK_ATTACHMENT_STORE_OP_STORE) area.stores += pixels;
+                if (color.resolveMode && color.resolveImageView) area.resolves += pixels;
+            }
+        }
         vkCmdBeginRendering(commands, &rendering);
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);

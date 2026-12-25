@@ -161,6 +161,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
               bytesPerImage:bytesPerImage options:options])
         return [self refuse:_cmd];
     [self orderFrom:source to:destination];
+    if (_owner->_encodedArea.enabled) _owner->_encodedArea.copy(region.imageExtent, region.imageSubresource.layerCount);
     vkCmdCopyBufferToImage(_commands, source->_buffer, destination->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)source
@@ -194,6 +195,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
               bytesPerImage:bytesPerImage options:options])
         return [self refuse:_cmd];
     [self orderFrom:source to:destination];
+    if (_owner->_encodedArea.enabled) _owner->_encodedArea.copy(region.imageExtent, region.imageSubresource.layerCount);
     vkCmdCopyImageToBuffer(_commands, source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_buffer, 1, &region);
 }
 - (void)copyFromTexture:(id<MTLTexture>)texture
@@ -213,6 +215,8 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 
 - (void)copy:(AdrenoTexture *)source to:(AdrenoTexture *)destination regions:(const std::vector<VkImageCopy> &)regions __attribute__((objc_direct)) {
     [self orderFrom:source to:destination];
+    if (_owner->_encodedArea.enabled)
+        for (const auto &region : regions) _owner->_encodedArea.copy(region.extent, region.srcSubresource.layerCount);
     vkCmdCopyImage(_commands, source->_image, VK_IMAGE_LAYOUT_GENERAL, destination->_image, VK_IMAGE_LAYOUT_GENERAL, uint32_t(regions.size()),
                    regions.data());
 }
