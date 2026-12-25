@@ -77,7 +77,7 @@ static BOOL screenIsLocked(void) {
     if (![self presentationActive] || _displayAsleep) return;
     if (!_bridge.hidConnected) return;
     if (_bridge.hasExternalKeyboard && _silenceOnExternal) return;
-    [_panels handleEditableFocus:YES secure:YES autoPopupEnabled:YES userClicked:NO];
+    [_panels handleEditableFocus:YES secure:YES autoPopupEnabled:YES newFocus:YES];
 }
 
 - (void)schedulePresentationReassert {
@@ -161,9 +161,9 @@ static BOOL screenIsLocked(void) {
         [s->_panels handleExternalKeyboard:connected silenceEnabled:s->_silenceOnExternal];
         if ([s presentationActive]) [s refreshLockKeyboard];
     };
-    _bridge.onEditableFocusChanged = ^(BOOL editable, BOOL secure, BOOL userClicked) {
+    _bridge.onEditableFocusChanged = ^(BOOL editable, BOOL secure, BOOL newFocus) {
         __strong typeof(weakSelf) s = weakSelf;
-        if (s) [s->_panels handleEditableFocus:editable secure:secure autoPopupEnabled:s->_autoPopup userClicked:userClicked];
+        if (s) [s->_panels handleEditableFocus:editable secure:secure autoPopupEnabled:s->_autoPopup newFocus:newFocus];
     };
     _bridge.onInputSourceChanged = ^(NSString *badge) {
         __strong typeof(weakSelf) s = weakSelf;

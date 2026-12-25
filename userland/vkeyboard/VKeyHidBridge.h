@@ -16,7 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, copy, nullable) void (^onStateChanged)(void);
 @property (nonatomic, copy, nullable) void (^onExternalKeyboardChanged)(BOOL connected);
-@property (nonatomic, copy, nullable) void (^onEditableFocusChanged)(BOOL editable, BOOL secure, BOOL userClicked);
+@property (nonatomic, copy, nullable) void (^onEditableFocusChanged)(BOOL editable, BOOL secure, BOOL newFocus);
 @property (nonatomic, copy, nullable) void (^onInputSourceChanged)(NSString *badge);
 
 - (void)start;
