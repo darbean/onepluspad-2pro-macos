@@ -559,6 +559,7 @@ private:
     bool fVblIdleStop, fVblIdle;
     uint64_t fIdleStops, fTickRuns, fReportNext, fReportStart;
     uint32_t fStatusLog;
+    goprefresh::LatchCadence fCadence{};
     uint64_t fPresented = 0, fPresentedContent = 0, fPresentedFlips = 0, fPresentedCopies = 0;
     // Damage copies (native-gop-display-damage, default 1, 2026-11-12; docs/drivers/native-gop-display.md §5c): a new frame whose
     // swap carries a dirty region (kSwapDirtyRegion) and whose GPU work was fence-covered recomposes only that region and the cursor's
@@ -799,6 +800,7 @@ void NativeGopDisplay::drawBars()
 
 bool NativeGopDisplay::start(IOService *provider)
 {
+    fCadence = {};
     fPresented = fPresentedContent = fPresentedFlips = fPresentedCopies = 0;
     setProperty("frames-shown", uint64_t(0), 64);
     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
@@ -2647,6 +2649,8 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
             latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
         }
         __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
+        if (job.kind == Job::kFull)
+            fCadence.observe(latched ? request.latchTimeAbs : 0, effectivePeriodAbs());
         erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content),
                    (latched ? 1u : 0u) | (job.kind == Job::kFull ? 2u : 0u) | (job.overlayChanged ? 4u : 0u),
                    static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
@@ -2689,7 +2693,9 @@ IOReturn NativeGopDisplay::waitGpu(const Job &job, uint32_t *fence)
     const uint64_t period = effectivePeriodAbs();
     GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
                       goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs), period, 0, 0};
-    const IOReturn status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, nullptr, nullptr, nullptr);
+    const bool sparse = !job.refresh && job.kind == Job::kFull && fCadence.sparse(start, period);
+    const IOReturn status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame,
+        reinterpret_cast<void *>(uintptr_t(sparse)), nullptr, nullptr);
     *fence = frame.fence;
     if (frame.done > start) {
         uint64_t waited = 0;

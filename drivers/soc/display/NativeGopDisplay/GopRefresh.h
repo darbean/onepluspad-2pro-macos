@@ -13,6 +13,28 @@
 
 namespace goprefresh {
 
+// Copy thread only. Require eight consecutive latches at the same divisor
+// (A830Governor::SlowFrames). A missed refresh alone is not a cadence.
+struct LatchCadence {
+    uint64_t last = 0;
+    unsigned divisor = 0, run = 0;
+    void observe(uint64_t latch, uint64_t period) {
+        const uint64_t dt = latch > last ? latch-last : 0;
+        const bool valid = last && period && dt <= 5*period + period/4;
+        last = latch;
+        const unsigned n = valid ? unsigned((dt + period/2)/period) : 0;
+        if (n < 2 || dt + period/4 < n*period || dt > n*period + period/4) {
+            divisor = run = 0;
+            return;
+        }
+        run = n != divisor ? 1 : run < 8 ? run+1 : 8;
+        divisor = n;
+    }
+    bool sparse(uint64_t now, uint64_t period) const {
+        return run == 8 && now >= last && now-last <= divisor*period;
+    }
+};
+
 // IOMFB::RefreshTimingAttributes as 27.3's IOMobileFramebufferLegacy::get_timing_attributes_gated (0xfffffe000ac32880) fills it:
 // six 64-bit words, pairs of (32.32 fixed-point seconds, mach absolute time): the minimum interval, the maximum, the step.
 enum : unsigned { kMinFixed, kMinAbs, kMaxFixed, kMaxAbs, kStepFixed, kStepAbs, kWords };

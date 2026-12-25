@@ -414,9 +414,27 @@ static void testQuietRelease()
     trial.window(4, 525000, 900, true);
     CHECK(trial.khz() == 630000);
     trial.window(5, 630000, 1000, true);
-    CHECK(trial.khz() == 840000);
+    CHECK(trial.khz() == 1120000);
+    unsigned cause=0;
+    trial.khz(&cause);
+    CHECK(cause == A830Governor::Sustained);
     trial.window(6, 840000, 1000, true);
     CHECK(trial.khz() >= 1100000);
+    A830Governor grid;
+    grid.frame(525000,1100000,10,20,90,100);
+    grid.window(100,525000,100,true);
+    CHECK(!grid.frame(525000,1100000,200,230,210,100,true));
+    grid.window(240,525000,100,true);
+    // 10 ns is unreachable. A phase change to 100 ns would ask for
+    // more than the existing 110 ns budget.
+    CHECK(grid.khz() == 157499);
+    A830Governor paced;
+    paced.window(10,300000,150,true);
+    CHECK(paced.frame(300000,1100000,200,280,240,100,true));
+    paced.window(300,300000,150,true);
+    CHECK(!paced.frame(300000,1100000,400,480,440,100,true));
+    paced.window(500,300000,950,true);
+    CHECK(paced.frame(300000,1100000,600,680,640,100,true));
     A830Governor light;
     // First deadline impossible, but the next refresh yields a high request.
     CHECK(!light.frame(300000, 1100000, 100, 300, 120, 100));

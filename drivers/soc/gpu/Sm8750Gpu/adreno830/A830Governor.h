@@ -29,6 +29,7 @@ public:
     void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool adaptive=false)
     {
         resuming_=false;
+        __atomic_store_n(&light_,adaptive && busy_permille<BusySlow,__ATOMIC_RELEASE);
         const uint64_t votes=__atomic_exchange_n(&frame_,0ULL,__ATOMIC_ACQ_REL);
         uint32_t frame=uint32_t(votes);
         if(__atomic_load_n(&late_,__ATOMIC_ACQUIRE)>=LateFrames) {
@@ -56,21 +57,32 @@ public:
             for(unsigned i=0;i<Windows;++i)if(i!=keep)asks_[i]={};
         }
         previousQuiet_=quiet;
-        asks_[next_++%Windows]={!adaptive && busy_permille>=BusyFull?khz*2:uint32_t(uint64_t(khz)*busy_permille/target),frame};
+        const bool full=adaptive && busy_permille>=BusyFull;
+        // Two saturated windows: project the next proportional step now.
+        uint32_t work=uint32_t(uint64_t(khz)*busy_permille/target);
+        if(!adaptive && busy_permille>=BusyFull)work=khz*2;
+        if(full && full_)work=uint32_t(uint64_t(work)*busy_permille/target);
+        asks_[next_++%Windows]={work,frame,full && full_};
+        full_=full;
     }
     /* A frame the display wanted by due, or else a period later. From one thread, any. */
-    bool frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+    bool frame(uint32_t khz,uint32_t top_khz,uint64_t since,uint64_t done,uint64_t due,uint64_t period,bool sparse=false)
     {
         if(done<=since || !period || !top_khz)return false;
         const uint64_t originalDue=due;
+        const bool prior=last_ && since>last_;
         const bool apart=since-last_>=period*3/2;
         last_=since;
         const uint32_t slow=apart?__atomic_load_n(&slow_,__ATOMIC_ACQUIRE)+1:0;
         __atomic_store_n(&slow_,slow<SlowFrames?slow:uint32_t(SlowFrames),__ATOMIC_RELEASE);
+        const bool paced=sparse && prior && apart && __atomic_load_n(&light_,__ATOMIC_ACQUIRE);
         if(slow>=SlowFrames && __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE) && due<since+period)due=since+period;
         const uint64_t cycles=khz*(done-since),soonest=since+cycles/top_khz+1;
         uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
         if(by<soonest)by+=(soonest-by+period-1)/period*period;
+        // Round on the original vsync grid first. Moving its origin can
+        // otherwise pull an already deferred deadline forward.
+        if(paced && by<since+period)by=due=since+period;
         const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
         __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
@@ -92,22 +104,30 @@ public:
     void pause(bool adaptive=false)
     {
         resuming_=true;
-        previousQuiet_=false;
+        previousQuiet_=full_=false;
+        __atomic_store_n(&light_,false,__ATOMIC_RELEASE);
         // Keep the first-frame floor, without replaying the previous workload.
         if(adaptive) {
             for(Ask &ask:asks_)ask={};
             __atomic_store_n(&frame_,0ULL,__ATOMIC_RELEASE);
         }
     }
-    uint32_t khz() const
+    enum Reason : unsigned { Floor, Work, Frame, Resume, Sustained, Touch, Explicit, Ceiling, Fixed };
+    uint32_t khz(unsigned *reason=nullptr) const
     {
         uint32_t most=0;
-        for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
+        unsigned why=Floor;
+        for(const Ask &ask:asks_) {
+            if(ask.work>most){most=ask.work;why=ask.sustained?Sustained:Work;}
+            if(ask.frame>most){most=ask.frame;why=Frame;}
+        }
+        if(reason)*reason=resuming_?Resume:why;
         return !resuming_?most:most*2>ResumeKhz?most*2:ResumeKhz;
     }
 
 private:
-    struct Ask {uint32_t work,frame;} asks_[Windows]={};
+    bool full_=false,light_=false;
+    struct Ask {uint32_t work,frame;bool sustained;} asks_[Windows]={};
     uint32_t next_=0;
     bool resuming_=false, previousQuiet_=false;
     uint64_t frame_=0;                                 /* low: all frames, high: reachable missed deadlines */

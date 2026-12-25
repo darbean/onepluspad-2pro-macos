@@ -197,15 +197,16 @@ void A830Dcvs::noteInput()
     env_.wake(env_.context);
 }
 
-void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period,bool sparse)
 {
     /* The frame before this one was the GPU's work until then. */
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
     if(since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))return;   /* worked on at two clocks */
     const uint32_t ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
-    const bool reachable=governor_.frame(ran,khz(ceiling()),since,done,due,period);
-    if(done>due && due>since && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)) {
+    const bool adaptive=__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED);
+    const bool reachable=governor_.frame(ran,khz(ceiling()),since,done,due,period,sparse && adaptive);
+    if(done>due && due>since && adaptive) {
         __atomic_fetch_add(&missedFrames,1ULL+(uint64_t(reachable)<<32),__ATOMIC_RELAXED);
     }
 #if !defined(ADRENO830_HOST_TEST)
@@ -304,8 +305,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
         const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
         if(!haveSample_ || now-lastSample_>=period())window(now);
-        const uint8_t level=wanted(now);
-        vote(now,level,busOf(level),lastBusyPermille_);
+        unsigned reason=A830Governor::Fixed;
+        const uint8_t level=wanted(now,&reason);
+        vote(now,level,busOf(level),lastBusyPermille_,reason);
         seenSubmits_=submits;
         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
         lookAt(lastSample_+period());
@@ -422,16 +424,25 @@ void A830Dcvs::window(uint64_t now)
     governor_.window(now,clock,lastBusyPermille_,adaptive);
 }
 
-uint8_t A830Dcvs::wanted(uint64_t now) const
+uint8_t A830Dcvs::wanted(uint64_t now,unsigned *reason) const
 {
     if(!config_.governor)return fixedLevel();
-    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
-    if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
-    if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
-    return min8(level,ceiling());
+    unsigned why=A830Governor::Floor;
+    uint8_t level=idle_?floor_:levelAtLeast(governor_.khz(&why));
+    if(level<floor_){level=floor_;why=A830Governor::Floor;}
+    auto lift=[&](uint32_t clock,unsigned cause) {
+        const uint8_t boost=levelAtLeast(clock);
+        if(boost>level){level=boost;why=cause;}
+    };
+    if(now<touchUntil_)lift(config_.touchBoostKhz,A830Governor::Touch);
+    if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))
+        lift(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE),A830Governor::Explicit);
+    const uint8_t top=ceiling();
+    if(reason)*reason=level>top?unsigned(A830Governor::Ceiling):why;
+    return min8(level,top);
 }
 
-void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)
+void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,unsigned reason)
 {
     if(!level || level>table_.count)return;
     power_->setTarget(level,bus);    /* sent as HFI M9 if the GMU starts before this vote goes out */
@@ -468,11 +479,14 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     }
     refusedLevel_=refusedBus_=0;
     account(now);
+    const bool rising=level>level_;
+    (void)rising;
+    (void)reason;
     bus_=bus;
     __atomic_store_n(&level_,level,__ATOMIC_RELEASE);
     __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
 #if !defined(ADRENO830_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16|reason<<17|uint32_t(rising)<<21);
 #endif
     ++stats_.votes;
     adreno830_status_add32(&adreno830_status.votes,1);
@@ -542,9 +556,9 @@ void A830Dcvs::periodic(uint64_t now)
 
 /* ---- C hooks ------------------------------------------------------------------------------------------------------ */
 
-extern "C" void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+extern "C" void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period,bool sparse)
 {
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFrame(since,done,due,period);
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFrame(since,done,due,period,sparse);
 }
 
 extern "C" int adreno830_dcvs_boost(uint32_t mhz_or_level,uint32_t hold_ms)
