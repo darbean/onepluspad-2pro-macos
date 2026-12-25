@@ -19,7 +19,7 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
-            'usr/local/libexec/erhai-osk', 'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard',
+            'usr/local/libexec/erhai-osk', 'Applications/ErhaiVKeyboard.app/Contents/MacOS/ErhaiVKeyboard',
             'usr/local/libexec/erhai-panel-rate', 'usr/local/libexec/erhai-thermald',
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
             'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService')
@@ -32,10 +32,6 @@ REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist
                     'Applications/ErhaiStatus.app/Contents/Resources/zh-Hant.lproj/Localizable.strings',
                     'Applications/ErhaiPen.app/Contents/Info.plist',
                     'Applications/ErhaiPen.app/Contents/_CodeSignature/CodeResources',
-                    'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/Info.plist',
-                    'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/_CodeSignature/CodeResources',
-                    'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/Resources/en.lproj/InfoPlist.strings',
-                    'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings',
                     'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/Info.plist',
                     'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
                     'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/Info.plist',
@@ -43,6 +39,8 @@ REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist
                     'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
                     'Library/LaunchDaemons/org.erhai.thermald.plist',
                     'Library/LaunchDaemons/org.erhai.camera.extension.plist',
+                    'Applications/ErhaiVKeyboard.app/Contents/Info.plist',
+                    'Library/LaunchAgents/org.erhai.vkeyboard.plist',
                     'Library/LaunchAgents/org.erhai.osk.plist', 'Library/LaunchAgents/org.erhai.panel-rate.plist',
                     'Library/LaunchAgents/org.erhai.pen.plist')
 REQUIRED = (*REQUIRED_RELEASE, *DEV_BINARIES)
@@ -105,7 +103,7 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'vkeyboard', 'panel-rate', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
         *pc['sources'](PROJECT / 'drivers/soc/camera', '*.h', recursive=False),
@@ -158,6 +156,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/stylus/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/vkeyboard/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/thermald/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))

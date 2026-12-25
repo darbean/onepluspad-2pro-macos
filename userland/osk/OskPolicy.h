@@ -12,6 +12,12 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
     return a && b && strcmp(a, b) == 0;
 }
 
+#define ERHAI_VKEYBOARD_PRODUCT "ErhaiVKeyboard"
+
+static inline bool erhai_osk_is_virtual_keyboard(const char *product) {
+    return erhai_osk_streq(product, ERHAI_VKEYBOARD_PRODUCT);
+}
+
 // USB HID Usage Tables 1.4: Generic Desktop Page (0x01), Keyboard (0x06).
 #define ERHAI_OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
 #define ERHAI_OSK_HID_USAGE_GD_KEYBOARD 0x06u
@@ -37,53 +43,18 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
     return !erhai_osk_streq(transport, "Virtual");
 }
 
-// ErhaiTouchKeyboard's application, as far as it has been heard of.
-enum ErhaiTouchKeyboard {
-    ERHAI_TOUCH_ABSENT,    // the system starts it only when a text first has the focus, so the daemon does
-    ERHAI_TOUCH_STARTING,
-    ERHAI_TOUCH_THERE,     // its HID device is
-    ERHAI_TOUCH_FAILED,    // until its device is there after all
-};
-
-static inline bool erhai_osk_starts_touch(enum ErhaiTouchKeyboard *touch, bool wanted) {
-    if (!wanted || *touch != ERHAI_TOUCH_ABSENT) return false;
-    *touch = ERHAI_TOUCH_STARTING;
-    return true;
-}
-
-typedef struct {
-    bool switchControl;  // it draws a keyboard of its own
-    bool keyboard;       // the cover's or an external one
-    bool loginOrLocked;  // no input method runs there, the system's keyboard does
-    enum ErhaiTouchKeyboard touchKeyboard;
-} ErhaiOskFacts;
-
-enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
-
-typedef struct {
-    enum ErhaiOskState touch;   // ErhaiTouchKeyboard
-    enum ErhaiOskState system;  // the Accessibility Keyboard
-} ErhaiOskTarget;
-
-static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
-    ErhaiOskTarget target = {ERHAI_OSK_LEAVE, ERHAI_OSK_LEAVE};
-    if (now.switchControl) return target;
-    if (now.keyboard) {
-        target.touch = target.system = ERHAI_OSK_OFF;
-    } else {
-        if (!now.loginOrLocked) target.touch = ERHAI_OSK_ON;
-        // Not while ours is starting: the system's would stand on the desktop after every login.
-        target.system = now.loginOrLocked || now.touchKeyboard == ERHAI_TOUCH_FAILED ? ERHAI_OSK_ON : ERHAI_OSK_OFF;
-    }
-    return target;
-}
-
-// Whether the system's keyboard has to be switched. Where it is the only way to type it comes back whenever it is closed;
-// otherwise it is closed once and is then the user's to open. LAST is what was wanted before.
-static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled) {
-    const bool changed = wanted != *last;
-    *last = wanted;
-    return wanted == ERHAI_OSK_ON ? !enabled : wanted == ERHAI_OSK_OFF && enabled && changed;
+// Virtual keyboards from this project are never physical keyboards, even if a
+// property such as Transport is missing or reports a non-Virtual string.
+static inline bool erhai_osk_is_external_keyboard_ex(bool builtIn,
+                                                     const char *product,
+                                                     uint32_t vendorId,
+                                                     uint32_t productId,
+                                                     const char *transport,
+                                                     uint32_t primaryUsagePage,
+                                                     uint32_t primaryUsage) {
+    if (erhai_osk_is_virtual_keyboard(product)) return false;
+    return erhai_osk_is_external_keyboard(builtIn, vendorId, productId, transport,
+                                          primaryUsagePage, primaryUsage);
 }
 
 #ifdef __cplusplus

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-<!-- Event-driven LaunchAgent that decides which on-screen keyboard there is. -->
+<!-- Legacy diagnostics only. The system owns keyboard settings at login and lock. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>org.erhai.osk</string>
@@ -14,11 +14,6 @@
     <string>LoginWindow</string>
     <string>Aqua</string>
   </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key><false/>
-  </dict>
-  <key>ThrottleInterval</key><integer>10</integer>
+  <key>Disabled</key><true/>
 </dict>
 </plist>
