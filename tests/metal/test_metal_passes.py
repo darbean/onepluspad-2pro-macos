@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+import io
 import json
 from pathlib import Path
 import runpy
@@ -25,6 +26,23 @@ class PassTest(unittest.TestCase):
         self.assertEqual(stats["store"], 3)
         self.assertEqual(stats["reused_first_non_surface"], 1)
         self.assertEqual(result["2/3"]["reused_first_non_surface"], 2)
+
+    def test_launch(self):
+        for count in (64, 65, 115, 120, 121):
+            size = min(count, 120)
+            rows = [ROW] * (size - 1) + [ROW.replace("100,80,1,0,0,100,80", "100,80,1,0,0,20,10")]
+            lines = [event(187, count, i, rows[i:i + 6]).replace("v1 ", "v2 ") for i in range(0, size, 6)]
+            timeline = io.StringIO()
+            stats = summarize(reversed(lines), timeline)[f"187/{count}"]
+            if count > size:
+                self.assertEqual(stats, {"capped": 1})
+                self.assertFalse(timeline.getvalue())
+            else:
+                passes = json.loads(timeline.getvalue())["passes"]
+                self.assertEqual(len(passes), count)
+                self.assertEqual(passes[-1]["w"], 20)
+                self.assertEqual(stats["reused_first_non_surface"], count - 1)
+            self.assertEqual(summarize(lines[:-1])[f"187/{count}"]["incomplete"], 1)
 
     def test_chunks(self):
         def chunks(total):

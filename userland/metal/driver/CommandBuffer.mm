@@ -70,7 +70,7 @@ void EncodedPasses::report(uint64_t start, uint64_t end) const {
             if (n < 0 || size_t(n) >= sizeof rows - used) return;
             used += size_t(n);
         }
-        os_log_debug(passLog(), "v1 %{public}llu %{public}llu %{public}llu %{public}u %{public}u%{public}s",
+        os_log_debug(passLog(), "v2 %{public}llu %{public}llu %{public}llu %{public}u %{public}u%{public}s",
                      idNumber, start, end, count, base, rows);
     }
 }

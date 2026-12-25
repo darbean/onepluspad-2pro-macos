@@ -19,7 +19,7 @@ struct Segment {
 
 // Diagnostic prefix only. View handles stay local to the command buffer.
 struct EncodedPasses {
-    static constexpr unsigned Limit = 32;
+    static constexpr unsigned Limit = 120; // 20 chunks cover the observed 115-pass launch.
     struct Entry {
         VkImageView firstColor;
         uint32_t width, height, layers;

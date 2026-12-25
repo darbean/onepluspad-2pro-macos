@@ -10,11 +10,11 @@ import argparse
 from collections import Counter, defaultdict
 import json
 
-LIMIT = 32
+LIMITS = {"v1": 32, "v2": 120}
 FIELDS = "width height layers x y w h first active surface load store clear resolve".split()
 
 
-def summarize(lines):
+def summarize(lines, timeline=None):
     buffers = defaultdict(dict)
     for line in lines:
         if not line.startswith("{"):
@@ -23,9 +23,9 @@ def summarize(lines):
         if (event.get("subsystem"), event.get("category")) != ("org.erhai.TurnipMetal", "EncodedPass"):
             continue
         version, serial, start, end, total, base, *rows = event["eventMessage"].split()
-        if version != "v1":
+        if version not in LIMITS:
             raise ValueError("Unknown EncodedPass format")
-        key = event["processID"], int(serial), int(start), int(end), int(total)
+        key = version, event["processID"], int(serial), int(start), int(end), int(total)
         chunks = buffers[key]
         offset = int(base)
         # Duplicate chunks make the sequence ambiguous.
@@ -34,10 +34,11 @@ def summarize(lines):
         chunks[offset] = rows
 
     groups = defaultdict(Counter)
-    for (pid, _, start, end, total), chunks in buffers.items():
+    for (version, pid, serial, start, end, total), chunks in buffers.items():
+        limit = LIMITS[version]
         stats = groups[f"{pid}/{total}"]
-        size = min(total, LIMIT)
-        if total > LIMIT:
+        size = min(total, limit)
+        if total > limit:
             stats["capped"] += 1
         if (end < start or total <= 0 or set(chunks) != set(range(0, size, 6)) or
                 any(len(rows) != min(6, size - offset) for offset, rows in chunks.items())):
@@ -68,8 +69,12 @@ def summarize(lines):
             for name, mask in zip(FIELDS[-4:], (load, store, clear, resolve)):
                 local[name] += bin(mask).count("1")
         else:
-            if total <= LIMIT:
+            if total <= limit:
                 stats.update(local, complete=1)
+                if timeline is not None:
+                    passes = [dict(zip(FIELDS, map(int, row.split(","))))
+                              for offset in sorted(chunks) for row in chunks[offset]]
+                    print(json.dumps(dict(pid=pid, serial=serial, start=start, end=end, passes=passes)), file=timeline)
             continue
         stats["incomplete"] += 1
     return groups
@@ -78,7 +83,13 @@ def summarize(lines):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=argparse.FileType("r"))
-    result = summarize(parser.parse_args().log)
+    parser.add_argument("--timeline", help="New NDJSON file of complete buffers with passes in encoding order")
+    args = parser.parse_args()
+    if args.timeline:
+        with open(args.timeline, "x") as timeline:
+            result = summarize(args.log, timeline)
+    else:
+        result = summarize(args.log)
     if not result:
         parser.error("No EncodedPass records found")
     print(json.dumps(result, indent=2, sort_keys=True))
