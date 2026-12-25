@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Governor.h"
+#include "JointBudget.h"
 #include "ThermalEnvelope.h"
 #include "Sm8750Bandwidth.h"
 
@@ -641,8 +642,182 @@ extern "C" void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak)
     registered_callbacks::reportMemory(user, average, peak);
 }
 
+void testJointBudget()
+{
+    using namespace sm8750thermal;
+    joint::Sensors s{};
+    for (auto &v : s.value) v = {30000, 10000};
+    CHECK(!s.invalid(10000));
+    for (unsigned i = 0; i < joint::Count; ++i) {
+        s.value[i].stamp = 1;
+        CHECK(s.invalid(10000) == (1u << i));
+        s.value[i] = {30000, 10000};
+    }
+    CHECK(s.invalid(9999) == (1u << joint::Count)-1);
+    joint::Budget b{};
+    s.value[joint::Pack].mc = 43000;
+    b.update(s, 10000, 1000, 0, false);
+    b.update(s, 10100, 1000, 0, false);
+    CHECK(b.pressure == 1 && !b.cpuSteps && !b.gpuSteps);
+    b.update(s, 10200, 1000, 0, false);
+    CHECK(!b.cpuSteps && b.gpuSteps == 1);
+    b.update(s, 10250, 1000, 0, true);
+    CHECK(!b.cpuSteps && b.gpuSteps == 1);
+    for (unsigned ms : {10300u, 10400u, 10500u}) b.update(s, ms, 1000, 800, false);
+    CHECK(b.cpuSteps == 1 && b.gpuSteps == 1);
+    b.update(s, 10600, 1000, 800, true);
+    CHECK(b.cpuSteps == 1 && !b.gpuSteps);
+    b.update(s, 10700, 0, 0, false);
+    CHECK(!b.cpuSteps && !b.gpuSteps);
+    s.value[joint::Pack].mc = 30000;
+    b.update(s, 11100, 0, 1000, false);
+    CHECK(!b.pressure && b.gpuRun == 1);
+    for (unsigned ms = 11200; ms <= 16100; ms += 100) {
+        s.value[joint::Pm].mc = 79000;
+        b.update(s, ms, 0, 1000, false);
+    }
+    CHECK(b.trend == 2000 && b.pressure == 1 && b.cpuSteps == 1 && !b.gpuSteps);
+    s.value[joint::Pm].mc = 86000;
+    for (unsigned ms = 16200; ms <= 17100; ms += 100) b.update(s, ms, 0, 1000, false);
+    CHECK(b.pressure == 2 && b.cpuSteps == 2 && b.gpuSteps == 1);
+}
+
+static void testShortDemand()
+{
+    using namespace sm8750thermal;
+    governor::Tracker tr{};
+    tr.adaptive = 1;
+    tr.halfLife = 32000;
+    governor::ThreadLoad fractional{};
+    tr.contextSwitch(3, 1999, nullptr, &fractional, 2400000, 4000000, true, 0, true);
+    CHECK(tr.domainDemandKhz(8, 9000, 2400000, 4000000) < 3000000);
+    CHECK(tr.domainDemandKhz(8, 10000, 2400000, 4000000) == 3000000);
+    tr = {};
+    tr.adaptive = 1;
+    tr.halfLife = 32;
+    governor::ThreadLoad ui{};
+    tr.contextSwitch(0, 1, nullptr, &ui, 2400000, 4000000, true, 0, true);
+    unsigned why = 0;
+    CHECK(tr.domainDemandKhz(1, 9, 2400000, 4000000, 0, 1, &why) == 3000000);
+    CHECK(why == governor::Prediction);
+    CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 0, 1, &why) == 4000000);
+    CHECK(why == governor::Sustained);
+    CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 2800000, 1, &why) == 2800000);
+    CHECK(why == governor::Ceiling);
+    tr.contextSwitch(0, 18, &ui, nullptr);
+    tr.contextSwitch(1, 19, nullptr, &ui, 2400000, 4000000, true, 0, true);
+    CHECK(ui.lastCore == 2 && !(tr.cores[1].burstSlot & 2048));
+    CHECK((tr.cores[1].shortSlot & (1u<<21)) != 0);
+    CHECK(!tr.occupancy(0, 19));
+    CHECK(tr.occupancy(3, 400) == 500);
+    CHECK(tr.occupancy(2, 400) == 1000);
+    governor::ThreadLoad worker{};
+    tr.contextSwitch(2, 1, nullptr, &worker);
+    tr.contextSwitch(2, 9, &worker, &worker);
+    tr.contextSwitch(2, 17, &worker, &worker);
+    CHECK(tr.domainDemandKhz(4, 17, 1600000, 3500000) == 3500000);
+    tr.contextSwitch(2, 18, &worker, nullptr);
+    tr.contextSwitch(2, 24, nullptr, &worker);
+    CHECK(tr.domainDemandKhz(4, 24, 1600000, 3500000) < 3500000);
+    tr.contextSwitch(2, 25, &worker, nullptr);
+    CHECK(tr.domainDemandKhz(4, 400, 1600000, 3500000) == 0);
+    joint::Sensors s{};
+    for (auto &v : s.value) v.mc = 30000;
+    joint::Delivery v{};
+    for (unsigned i = 0; i < 4; ++i) v.sample(4000, 3100, 1);
+    CHECK(v.stable == 3 && v.below == 3 && v.streak == 3);
+    v.sample(4000, 3600, 1);
+    CHECK(v.stable == 4 && v.below == 3 && !v.streak);
+    v.sample(4000, 3100, 2);
+    v.sample(4000, 0, 2);
+    v.sample(4000, 3100, 2);
+    CHECK(v.stable == 4 && !v.streak);
+    s.value[joint::Skin].mc = 66000;
+    joint::Budget b{};
+    for (unsigned ms = 100; ms <= 1100; ms += 100) b.update(s, ms, 0, 0, false, 1000);
+    CHECK(b.pressure == 2 && b.perfSteps == 1 && b.cpuSteps == 0);
+    auto mixed = b;
+    for (unsigned ms = 1200; ms <= 1600; ms += 100)
+        mixed.update(s, ms, 1000, ms == 1200 ? 0 : 850, false, 1000, 0, 3);
+    CHECK(mixed.perfSteps == 2 && mixed.cpuSteps == 1 && mixed.deferred[1]);
+    auto urgent = mixed;
+    urgent.update(s, 1650, 1000, 850, true, 1000, 0, 3);
+    CHECK(urgent.cpuSteps == 2 && !urgent.deferred[1]);
+    mixed.update(s, 1700, 1000, 850, false, 1000, 0, 3);
+    CHECK(mixed.cpuSteps == 2 && !mixed.deferred[1]);
+    b.update(s, 1200, 0, 0, false, 0);
+    CHECK(!b.perfSteps && !b.gpuSteps);
+}
+
 int main()
 {
+    testJointBudget();
+    testShortDemand();
+    using namespace sm8750thermal;
+    {
+        scmi::Channel offline{};
+        uint32_t maximum = 130, minimum = 100;
+        CHECK(scmi::limitsGet(offline, 0, maximum, minimum) == scmi::kErrNoChannel);
+        CHECK(maximum == 0 && minimum == 0);
+        scmi::FastChannelDesc probe{};
+        CHECK(scmi::describeFastChannel(offline, 0, scmi::kLimitsGet, 8, false, false, probe) == scmi::kErrNoChannel);
+        CHECK(!probe.attributesRead && !probe.advertised && !probe.valid);
+    }
+    CHECK(joint::gpuDuty((96000ULL << 32) | 67200, 100) == 672);
+    CHECK(joint::gpuDuty((112000ULL << 32) | 78400, 100) == 700);
+    CHECK(joint::gpuDuty((96000ULL << 32) | 16000, 100) == 160);
+    CHECK(!joint::gpuDuty((16000ULL << 32) | 16000, 100));
+    CHECK(!joint::gpuDuty(0, 100));
+    CHECK(joint::gpuDuty((70000ULL << 32) | 70000, 100) == 700);
+    CHECK(!joint::gpuDuty((80000ULL << 32) | 80001, 100));
+    CHECK(joint::gpuDuty((350000ULL << 32) | 350000, 350) == 1000);
+    CHECK(!joint::gpuDuty((350000ULL << 32) | 350000, 351));
+    CHECK(!joint::gpuDuty((69999ULL << 32) | 69999, 100));
+    CHECK(joint::gpuDuty((70000ULL << 32) | 49000, 100) == 490);
+    joint::Sensors sensors{};
+    for (auto &v : sensors.value) v.mc = 30000;
+    sensors.value[joint::Pack].mc = 41500;
+    sensors.value[joint::Pm].mc = 75000;
+    joint::Budget budget{};
+    for (unsigned ms = 100; ms <= 5100; ms += 100) {
+        if (ms == 5100) sensors.value[joint::Pm].mc = 79000;
+        budget.update(sensors, ms, 0, 0, false);
+    }
+    CHECK(budget.pressure == 1 && !budget.cpuSteps && !budget.gpuSteps);
+
+    governor::Tracker tracker{};
+    tracker.halfLife = 32;
+    tracker.adaptive = 1;
+    governor::Tracker input{};
+    input.adaptive = 1;
+    input.halfLife = 32;
+    CHECK(input.boostInput(1, 200));
+    CHECK(!input.boostInput(20, 200));
+    CHECK(!input.boostInput(19, 200));
+    CHECK(input.boostFloorKhz(1, 32) == governor::kInputBoostFloorPrimeKhz);
+    CHECK(input.boostFloorKhz(0, 33) == 0);
+    CHECK(!input.boostInput(219, 200));
+    CHECK(input.boostInput(419, 200));
+    tracker.cores[0].slot = (1ULL << 12) | 2048 | 1024;
+    CHECK(tracker.domainDemandKhz(1, 1, 4000000, 4000000, 0, 1) == governor::kInputBoostFloorPrimeKhz);
+    tracker.cores[0].slot = (2ULL << 12) | 2048 | 1024;
+    CHECK(tracker.domainDemandKhz(1, 2, 4000000, 4000000, 0, 1) == governor::kInputBoostFloorPrimeKhz);
+    const auto rising = tracker.domainDemandKhz(1, 17, 4000000, 4000000, 0, 1);
+    CHECK(rising > governor::kInputBoostFloorPrimeKhz && rising < 3600000);
+    CHECK(tracker.domainDemandKhz(1, 66, 4000000, 4000000, 0, 1) == 4000000);
+    CHECK(tracker.domainDemandKhz(1, 67, 4000000, 4000000, 3000000, 1) == 3000000);
+    tracker.cores[0].slot = tracker.cores[0].fiSlot = (68ULL << 12) | 1024;
+    tracker.gate = 1;
+    CHECK(tracker.domainDemandKhz(1, 84, 4000000, 4000000, 0, 1) ==
+          tracker.domainDemandKhz(1, 84, 4000000, 4000000));
+    tracker.gate = 0;
+    CHECK(tracker.domainDemandKhz(1, 84, 4000000, 4000000, 0, 1) <
+          tracker.domainDemandKhz(1, 84, 4000000, 4000000));
+    sm8750thermal::governor::PrimeFeedback feedback{};
+    CHECK(feedback.target(1, 1, 0) == 920);
+    CHECK(feedback.target(9, 1, 1024) == 800);
+    CHECK(feedback.target(501, 1, 1024) == 800);
+    CHECK(feedback.target(1001, 1, 0) == 920);
     testCpuFullSpeedBelowPassiveTrip();
     testCpuStepsAtPassiveTrip();
     testCpuZonesShareTheCluster();

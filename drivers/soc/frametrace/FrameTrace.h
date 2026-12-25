@@ -23,7 +23,13 @@ enum {
   kErhaiTraceGpuSubmitState = 6,  // a: fence, b: phase | IFPC << 4 | DCVS idle << 5 | woke << 6 | RPMh state << 8 | GX clk << 16 | level << 24,
                                   // c: acquire us [19:0] | wptr retries << 20
   kErhaiTraceGpuFrame = 7,        // a: MHz, b: us the GPU worked on a frame, c: us it had until the display needed the frame
-  // 8..15: free for GPU kinds
+  // Active DCVS window before floors, boosts and caps. High/low 16-bit halves:
+  // a: measured MHz / busy permille, b: work MHz / frame MHz after policy,
+  // c: peak MHz / reason bits 0..3, older peak bit 4, missed original due bit 5,
+  // recoverable miss bit 6, adaptive bit 8.
+  kErhaiTraceGpuWindow = 8,
+  kErhaiTraceGpuQueues = 9,        // a: desktop backlog, b: regular backlog, c: deadline boost requested
+  // 10..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: 0, c: content generation (low 32 bits)

@@ -51,6 +51,7 @@ struct A830DcvsOps {
     void *context;
     IOReturn (*perfVote)(void *context,uint8_t level,uint32_t bw);   /* A830Hfi::perfVote: GX_BW_PERF_VOTE {1, level, bw} */
     void (*pollFaults)(void *context);                               /* A830Gmu/A830Smmu poll of unwired lines (may be null) */
+    A830QueueProgress (*queues)(void *context);
     void (*everySecond)(void *context);                              /* awake or asleep (may be null) */
 };
 
@@ -86,7 +87,7 @@ public:
     void noteSubmit();                  /* the GPU got jobs, from a submission or from what let earlier ones go */
     void noteInput();                   /* touch, pen, key, trackpad: the boost and the slumber pre-wake */
     /* A frame the display wanted by due, or else a refresh period later; since and done as in GpuRun. From the display's thread. */
-    void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
+    void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period,bool sparse=false);
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (sm8750-gpu-boost). Requests
      * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
@@ -119,9 +120,9 @@ public:
 private:
     /* Returns false when there is no earlier sample to measure from. */
     bool measure(uint64_t now,uint32_t *khz);
-    void window(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* the governor's level with the running boosts, under the ceilings */
-    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
+    void window(uint64_t now,bool computePending);
+    uint8_t wanted(uint64_t now,unsigned *reason=nullptr) const;   /* the governor's level with the running boosts, under the ceilings */
+    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,unsigned reason=A830Governor::Fixed);
     uint8_t fixedLevel() const;
     void updateWakeTargets();
     void sampleThermal();   /* the GPU sensors for the status rows and adreno830_thermal_state() */
@@ -142,6 +143,10 @@ private:
     Sm8750Thermal thermal_{};
     A830DcvsStats stats_{};
     A830Governor governor_;
+    A830ClockHistory clocks_;
+    A830Burst burst_;
+    uint64_t refreshNs_=0;
+    uint32_t probeArmed_=0;
     bool initialized_=false,started_=false;
     /* levels */
     uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1;
@@ -174,7 +179,7 @@ extern "C" {
 /* All are interrupt-safe and do nothing before S10. */
 void adreno830_dcvs_submit(void);
 /* A830Dcvs::noteFrame, in A830PowerEnv::nowNs's time. */
-void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
+void adreno830_dcvs_frame(uint64_t since,uint64_t done,uint64_t due,uint64_t period,bool sparse=false);
 /* sm8750-gpu-boost (Sm8750GpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */
 int adreno830_dcvs_boost(uint32_t mhz_or_level,uint32_t hold_ms);

@@ -32,7 +32,7 @@ constexpr uint64_t kSpmiCore=0xc400000, kSpmiCnfg=0xc42d000, kSpmiObsv=0xc440000
 constexpr uint32_t kCoreBytes=0x3000, kCnfgBytes=0x1000, kObsvBytes=0x8000, kChnlBytes=0x1000;
 enum class Gen : uint8_t { gen3, gen4 };
 // What a channel is for. The first four are the charging-safety ones (package/include/Sm8750BoardTemps.h).
-enum class Role : uint8_t { battery, charger, connector, connector2, board };
+enum class Role : uint8_t { battery, charger, connector, connector2, board, die };
 
 constexpr uint32_t kPullUpOhms = 100000;
 constexpr uint32_t kFullScaleGen3 = 1u << 14, kFullScaleGen4 = 0xffff;
@@ -57,6 +57,16 @@ constexpr ChannelDesc xo={"xo","xo-therm","xo",0x44,Gen::gen3,1360,200,Role::boa
 // sm8750-erhai.dts pmk8550_vadc channel@144: PM8550 (SID 1) skin NTC, set up as xo-therm. Telemetry only: the stock
 // zone on it (sys-therm-2, 60 C) skips GPU snapshots and cools nothing.
 constexpr ChannelDesc skin={"skin","skin-therm","skin",0x144,Gen::gen3,1360,200,Role::board};
+// Erhai 24924 Android 16 erhai_overlay_common.dtsi and oplus-chg-erhai-common.dtsi,
+// linux-sm8750 erhai-v1.0.2 sm8750-erhai.dts. Diagnostic only, never charging inputs.
+constexpr ChannelDesc probes[] = {
+  {"gpio2","pm8550_gpio02_therm","gpio2",0x149,Gen::gen3,1360,200,Role::board},
+  {"subboard","subboard_temp_adc","subboard",0x74d,Gen::gen4,340,200,Role::board},
+  {"svooc-mos","svooc_mos_btb_therm","svooc-mos",0x74b,Gen::gen4,340,200,Role::board},
+  // ChannelDesc uses microseconds. Hardware settle code 0 selects 15 us.
+  {"pmk8550-die","pmk8550-die","pmk8550",0x003,Gen::gen3,1360,15,Role::die},
+  {"pm8550-die","pm8550-die","pm8550",0x103,Gen::gen3,1360,15,Role::die},
+};
 constexpr uint16_t kDecimations[3] = {85, 340, 1360};
 constexpr uint32_t kSettleUs[16] = {15, 100, 200, 300, 400, 500, 600, 700, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000};
 
@@ -72,4 +82,11 @@ constexpr int settleIndex(uint32_t us)
     if (kSettleUs[i] == us) return i;
   return -1;
 }
+constexpr bool probesEncodable()
+{
+  for (const auto &c : probes)
+    if (decimationIndex(c.decimation) < 0 || settleIndex(c.settleUs) < 0) return false;
+  return true;
+}
+static_assert(probesEncodable(), "ADC probe has unsupported decimation or settle time");
 }
