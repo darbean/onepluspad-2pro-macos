@@ -35,8 +35,9 @@ struct Budget {
     int board = 0, rail = 0, battery = 0, trend = 0, anchor[3]{};
     int rise[3]{};
     unsigned pressure = 0, cpuSteps = 0, gpuSteps = 0, cpuRun = 0, gpuRun = 0;
+    unsigned perfRun = 0, perfSteps = 0;
     uint64_t anchorMs = 0, lastMs = 0, changeMs = 0;
-    void update(const Sensors &s, uint64_t now, unsigned cpu, unsigned gpu, bool miss) {
+    void update(const Sensors &s, uint64_t now, unsigned cpu, unsigned gpu, bool miss, unsigned perf = 0) {
         if (now <= lastMs || now - lastMs > 350) *this = {};
         lastMs = now;
         auto t = [&](Input i) { return s.value[i].mc; };
@@ -72,13 +73,18 @@ struct Budget {
         }
         cpuRun = cpu >= 800 ? (cpuRun < 3 ? cpuRun+1 : 3) : 0;
         gpuRun = gpu >= gpuThreshold ? (gpuRun < 3 ? gpuRun+1 : 3) : 0;
-        cpuSteps = gpuSteps = 0;
-        if (!pressure || (cpuRun < 3 && gpuRun < 3)) return;
+        perfRun = perf >= 800 ? (perfRun < 3 ? perfRun+1 : 3) : 0;
+        cpuSteps = gpuSteps = perfSteps = 0;
+        // Only charge the six-core domain after its own sustained run.
+        if (pressure && perfRun == 3)
+            perfSteps = pressure - unsigned(gpuRun < 3);
+        const bool cpuBusy = cpuRun == 3 || perfRun == 3;
+        if (!pressure || (!cpuBusy && gpuRun < 3)) return;
         // Reserve the last OPP for sustained work or a missed display deadline.
         // Each side may only narrow its own existing ceiling.
-        const bool favorGpu = gpuRun == 3 && (cpuRun < 3 || miss);
+        const bool favorGpu = gpuRun == 3 && (!cpuBusy || miss);
         const bool favorCpu = cpuRun == 3 && gpuRun < 3;
-        cpuSteps = pressure - unsigned(favorCpu);
+        if (cpuRun == 3 || gpuRun == 3) cpuSteps = pressure - unsigned(favorCpu);
         gpuSteps = pressure - unsigned(favorGpu);
     }
 };

@@ -507,8 +507,9 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
+    unsigned cause = governor::Ceiling;
     const uint32_t reqKhz = (taskDemand && !critical)
-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
+        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d, &cause)
         : 0;
 
     int status = 0;
@@ -528,7 +529,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
             }
             const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
             if (committed >= 0) {
-                setFrequency(d, dom.levels[committed].khz);
+                setFrequency(d, dom.levels[committed].khz,
+                    critical || effectiveMode != 2 || current > ceiling ? unsigned(governor::Ceiling) : cause);
                 if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                 applied[d] = committed;
@@ -628,9 +630,11 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     }
     unsigned invalid = policy == 4 ? sensors.invalid(nowUs(nullptr)/1000) : 0;
     if (policy == 4 && (!adcReady || !gpuLevels)) invalid |= 1u << 10;
+    const unsigned perf = tracker.occupancy(schedState.domainMask[0], now);
+    const unsigned prime = tracker.occupancy(schedState.domainMask[1], now);
     if (policy == 4 && !invalid) {
         const unsigned duty = budget.lastMs ? joint::gpuDuty(times, ms-budget.lastMs) : 0;
-        budget.update(sensors, ms, cpu, duty, reachable);
+        budget.update(sensors, ms, prime, duty, reachable, perf);
         setProperty("joint-gpu-duty-permille", duty, 32);
     }
     else {
@@ -641,7 +645,18 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     setProperty("joint-invalid-mask", invalid, 32);
     if (!policy) {
         removeProperty("joint-stats");
+        removeProperty("joint-clusters");
+        removeProperty("cpu0-switch-causes");
+        removeProperty("cpu1-switch-causes");
         return;
+    }
+    const uint64_t clusters[] = {perf, prime, budget.perfSteps, budget.cpuSteps};
+    setArray(this, "joint-clusters", clusters, 4);
+    for (unsigned d = 0; d < 2; ++d) {
+        uint64_t counts[2*governor::Causes];
+        for (unsigned i = 0; i < 2*governor::Causes; ++i)
+            counts[i] = __atomic_load_n(&schedState.transitions[d][i], __ATOMIC_RELAXED);
+        setArray(this, d ? "cpu1-switch-causes" : "cpu0-switch-causes", counts, 2*governor::Causes);
     }
     uint64_t stats[12] = {cpu, gpu, misses, quiet, budget.pressure, budget.cpuSteps, budget.gpuSteps};
     for (unsigned i = 0; i < 5; ++i)
@@ -757,8 +772,9 @@ void Sm8750Thermal::poll() {
         if (!domains[d].count) continue;
         const unsigned state = zones.cdev[d].state;
         unsigned level = envelope::cpuCeilingLevel(domains[d], state);
-        if (d == 1 && budget.cpuSteps < domains[d].count) {
-            const unsigned trial = domains[d].count - 1 - budget.cpuSteps;
+        const unsigned steps = d ? budget.cpuSteps : budget.perfSteps;
+        if (steps < domains[d].count) {
+            const unsigned trial = domains[d].count - 1 - steps;
             if (trial < level) level = trial;
         }
         scaleCpu(d, level, state, now, false);

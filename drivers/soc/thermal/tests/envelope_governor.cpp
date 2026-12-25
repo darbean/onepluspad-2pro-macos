@@ -681,9 +681,59 @@ void testJointBudget()
     CHECK(b.pressure == 2 && b.cpuSteps == 2 && b.gpuSteps == 1);
 }
 
+static void testShortDemand()
+{
+    using namespace sm8750thermal;
+    governor::Tracker tr{};
+    tr.adaptive = 1;
+    tr.halfLife = 32000;
+    governor::ThreadLoad fractional{};
+    tr.contextSwitch(3, 1999, nullptr, &fractional, 2400000, 4000000, true, 0, true);
+    CHECK(tr.domainDemandKhz(8, 9000, 2400000, 4000000) < 3000000);
+    CHECK(tr.domainDemandKhz(8, 10000, 2400000, 4000000) == 3000000);
+    tr = {};
+    tr.adaptive = 1;
+    tr.halfLife = 32;
+    governor::ThreadLoad ui{};
+    tr.contextSwitch(0, 1, nullptr, &ui, 2400000, 4000000, true, 0, true);
+    unsigned why = 0;
+    CHECK(tr.domainDemandKhz(1, 9, 2400000, 4000000, 0, 1, &why) == 3000000);
+    CHECK(why == governor::Prediction);
+    CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 0, 1, &why) == 4000000);
+    CHECK(why == governor::Sustained);
+    CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 2800000, 1, &why) == 2800000);
+    CHECK(why == governor::Ceiling);
+    tr.contextSwitch(0, 18, &ui, nullptr);
+    tr.contextSwitch(1, 19, nullptr, &ui, 2400000, 4000000, true, 0, true);
+    CHECK(ui.lastCore == 2 && !(tr.cores[1].burstSlot & 2048));
+    CHECK((tr.cores[1].shortSlot & (1u<<21)) != 0);
+    CHECK(!tr.occupancy(0, 19));
+    CHECK(tr.occupancy(3, 400) == 500);
+    CHECK(tr.occupancy(2, 400) == 1000);
+    governor::ThreadLoad worker{};
+    tr.contextSwitch(2, 1, nullptr, &worker);
+    tr.contextSwitch(2, 9, &worker, &worker);
+    tr.contextSwitch(2, 17, &worker, &worker);
+    CHECK(tr.domainDemandKhz(4, 17, 1600000, 3500000) == 3500000);
+    tr.contextSwitch(2, 18, &worker, nullptr);
+    tr.contextSwitch(2, 24, nullptr, &worker);
+    CHECK(tr.domainDemandKhz(4, 24, 1600000, 3500000) < 3500000);
+    tr.contextSwitch(2, 25, &worker, nullptr);
+    CHECK(tr.domainDemandKhz(4, 400, 1600000, 3500000) == 0);
+    joint::Sensors s{};
+    for (auto &v : s.value) v.mc = 30000;
+    s.value[joint::Skin].mc = 66000;
+    joint::Budget b{};
+    for (unsigned ms = 100; ms <= 1100; ms += 100) b.update(s, ms, 0, 0, false, 1000);
+    CHECK(b.pressure == 2 && b.perfSteps == 1 && b.cpuSteps == 0);
+    b.update(s, 1200, 0, 0, false, 0);
+    CHECK(!b.perfSteps && !b.gpuSteps);
+}
+
 int main()
 {
     testJointBudget();
+    testShortDemand();
     using namespace sm8750thermal;
     CHECK(joint::gpuDuty((96000ULL << 32) | 67200, 100) == 700);
     CHECK(joint::gpuDuty((112000ULL << 32) | 78400, 100) == 700);
