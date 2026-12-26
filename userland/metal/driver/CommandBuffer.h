@@ -26,6 +26,9 @@ struct Segment {
     std::vector<AdrenoResidencySet *> _residencySets;
     NSError *_Nullable _failure;                       // the first thing that could not be encoded; none of the work runs
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
+    bool _traceFrame;
+    uint64_t _passPixels, _submitStart, _firstJob;
+    uint32_t _passes, _targetWidth, _targetHeight, _contributors, _batchIndex;
     pthread_t _Nullable _waiter;                       // who commits this and does not go on before it is scheduled
 }
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained;
@@ -41,7 +44,7 @@ struct Segment {
 - (void)close;                                         // before it is submitted
 // Whether its scheduled handlers may run on this thread: a client's may want a lock that whoever commits holds.
 - (bool)mayHandleHere;
-- (void)finishWithError:(nullable NSError *)error;     // once the GPU is done with it
+- (void)finishWithError:(nullable NSError *)error queue:(const adreno::Queue *)queue;     // once the GPU is done with it
 @end
 
 NSError *commandBufferError(MTLCommandBufferError code, NSString *text);

@@ -76,6 +76,7 @@ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> comman
     return accepted ? queue->value : 0;
 }
 
+uint64_t queueIdentity(const Queue *queue) { return queue->kernel.handle; }
 uint64_t completed(const Queue *queue) { return kernel::slot(queue->kernel.value_slot); }
 uint64_t newestFault(const Queue *queue) { return kernel::slot(queue->kernel.fault_slot); }
 

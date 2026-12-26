@@ -61,6 +61,7 @@ struct GpuTimeline {
     GpuView *views=nullptr;                            /* written under the device's and the completion lock */
     uint32_t waiting=0;                                /* threads of the kernel asleep on it, as GpuSlots::waiting */
     /* Of a queue. */
+    uint64_t queueIdentity=0;                         /* immutable index and generation, even after the last view closes */
     uint64_t submitted=0;                              /* the value of its newest job */
     uint32_t on_ring=0;
     uint64_t served=0;                                 /* the number, among all, of its last job that went on the ring */

@@ -32,7 +32,7 @@ struct Submitted {
             if (!error && timeline.completed() < value) error = gpuIsGone();
             else if (!error && fault >= first && fault <= value)
                 error = commandBufferError(MTLCommandBufferErrorInternal, @"The GPU hung or faulted in this command buffer");
-            [commandBuffer finishWithError:error];
+            [commandBuffer finishWithError:error queue:timeline.queue];
         }
     }
 };
@@ -140,11 +140,14 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
         std::vector<VkCommandBuffer> commands;
         std::vector<adreno::SurfaceUse> surfaces;
         std::vector<adreno::EventPoint> waits, signals;
+        uint32_t contributors = 0;
         std::vector<Submitted> finished;               // command buffers whose last commands these are
     } batch;
     const uint64_t start = mach_absolute_time();
     const auto submit = [&] {
         const uint64_t first = _submitted + 1;
+        const bool trace = !batch.finished.empty() && batch.finished.front().commandBuffer->_traceFrame;
+        const uint64_t before = trace ? mach_absolute_time() : 0;
         const uint64_t value = adreno::submit(_device->_gpu, _queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
         NSError *refusal = nil;
         if (!value) {
@@ -156,6 +159,12 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
         for (Submitted &one : batch.finished) {
             if (!one.first) one.first = first;
             one.value = one.commandBuffer->_value = value;
+            if (trace) {
+                one.commandBuffer->_submitStart = before;
+                one.commandBuffer->_firstJob = one.first;
+                one.commandBuffer->_contributors = batch.contributors;
+                one.commandBuffer->_batchIndex = uint32_t(&one - batch.finished.data());
+            }
             one.refusal = refusal;
         }
         for (const Submitted &one : batch.finished) [self tellScheduled:one.commandBuffer since:start error:refusal];
@@ -183,7 +192,10 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
                 if (s) submitPart();
                 else submit();
             }
-            if (!named) [self nameSurfacesOf:commandBuffer in:batch.surfaces];
+            if (!named) {
+                ++batch.contributors;
+                [self nameSurfacesOf:commandBuffer in:batch.surfaces];
+            }
             named = true;
             if (segment.commands && !commandBuffer->_failure) batch.commands.push_back(segment.commands);
             batch.waits.insert(batch.waits.end(), segment.waits.begin(), segment.waits.end());

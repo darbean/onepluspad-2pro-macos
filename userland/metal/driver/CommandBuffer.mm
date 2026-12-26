@@ -8,10 +8,19 @@
 #import "ResidencySet.h"
 
 #include <algorithm>
+#include <cstring>
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <os/log.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
 
 namespace {
+
+os_log_t frameLog() {
+    static os_log_t log = os_log_create("org.erhai.metal", "frame");
+    return log;
+}
 
 // Two GPU timestamps for each command buffer in flight.
 class Timestamps {
@@ -66,6 +75,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
+    static const bool desktop = !strcmp(getprogname(), "WindowServer");
+    _traceFrame = desktop && os_log_debug_enabled(frameLog());
     _upkeep.begin(device);
     _times = Timestamps::none;
     return self;
@@ -144,14 +155,28 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 - (bool)mayHandleHere { return !_clientHandles || _waiter == pthread_self(); }
 
-- (void)finishWithError:(NSError *)error {
+- (void)finishWithError:(NSError *)error queue:(const adreno::Queue *)queue {
     [self waitUntilScheduled];                         // whose handlers may be running elsewhere
     uint64_t start = mach_absolute_time(), end = start, ticks[2];
-    if (_times != Timestamps::none && !error && !_failure &&
+    const bool measured = _times != Timestamps::none && !error && !_failure &&
         vkGetQueryPoolResults(_device->_gpu->handle, timestamps().pool(), _times, 2, sizeof ticks, ticks, sizeof ticks[0],
-                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+    if (measured) {
         start = adreno::hostTime(_device->_gpu, ticks[0]);
         end = adreno::hostTime(_device->_gpu, ticks[1]);
+    }
+    if (_traceFrame && _submitStart) {
+        int on = 0;
+        size_t size = sizeof on;
+        if (!sysctlbyname("machdep.erhai_trace_gpu_on", &on, &size, nullptr, 0) && on == 1) {
+            // First and last can differ. A batch can also contain part of the next command buffer.
+            os_log_debug(frameLog(), "ErhaiFrame q=%{public}llu first=%{public}llu last=%{public}llu index=%{public}u "
+                              "parts=%{public}u submit=%{public}llu valid=%{public}u start=%{public}llu end=%{public}llu "
+                              "ticks=%{public}llu passes=%{public}u pixels=%{public}llu w=%{public}u h=%{public}u",
+                         adreno::queueIdentity(queue), _firstJob, _value, _batchIndex, _contributors, _submitStart,
+                         unsigned(measured), start, end, measured && ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0ULL,
+                         _passes, _passPixels, _targetWidth, _targetHeight);
+        }
     }
     // A client may keep the command buffer long after; what it used is free from here on.
     _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });

@@ -39,6 +39,25 @@ static void memory()
     }
 }
 
+/* Closing a queue releases its slots immediately, although its job can still be in flight. */
+static void traceQueueReuse()
+{
+    Rig rig;
+    Client a(rig);
+    const auto old=a.queue();
+    a.submit(old.handle,{{a.ib(1)}});
+    CHECK(!rig.device.closeHandle(a.c,old.handle));
+    const auto fresh=a.queue();
+    CHECK(old.value_slot==fresh.value_slot && uint32_t(old.handle)==uint32_t(fresh.handle));
+    CHECK(old.handle!=fresh.handle);
+    a.submit(fresh.handle,{{a.ib(2)}});
+    CHECK(a.c->first && a.c->last && a.c->first!=a.c->last);
+    CHECK(a.c->first->value==a.c->last->value);
+    CHECK(a.c->first->queue->queueIdentity==old.handle);
+    CHECK(a.c->last->queue->queueIdentity==fresh.handle);
+    rig.run();
+}
+
 static void closing()
 {
     Rig rig;
@@ -1051,7 +1070,7 @@ static void switching()
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
+    memory();traceQueueReuse();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recovery();recoveryOfBoth();lostWriters();asleep();recovering();refusals();clocks();switching();
     a830HostShutdown();

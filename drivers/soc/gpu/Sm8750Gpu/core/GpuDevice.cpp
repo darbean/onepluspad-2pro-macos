@@ -178,6 +178,7 @@ IOReturn GpuDevice::createQueue(GpuConnection *c,GpuQueueCreated *out)
         delete t;
         return status;
     }
+    t->queueIdentity=out->handle;
     out->fault_slot=uint32_t(fault);
     c->slots.store(out->fault_slot,0);
     GpuHeld completion(scheduler_.completion());

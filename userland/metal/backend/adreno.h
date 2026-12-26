@@ -116,6 +116,7 @@ struct SurfaceUse { VkDeviceMemory surface; bool written; };
 uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
                 std::span<const EventPoint> signals);
 
+uint64_t queueIdentity(const Queue *);                 // connection-local index and generation for frame traces
 uint64_t completed(const Queue *);                     // read from memory, no system call
 uint64_t newestFault(const Queue *);                   // the newest value whose work hung or faulted
 bool wait(Device *, const Queue *, uint64_t value, uint64_t deadline);  // mach_absolute_time; false when it passes or the GPU is lost

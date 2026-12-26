@@ -85,7 +85,14 @@ IOReturn GpuScheduler::emit(GpuJob *job)
     if(job->rank==GpuJob::Rest)__atomic_fetch_add(&rest_,1,__ATOMIC_RELAXED);
     job->queue->served=++placed_;
 #ifndef ADRENO830_HOST_TEST
-    ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
+        if(job->rank==GpuJob::Desktop) {
+            const uint64_t queue=job->queue->queueIdentity;
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuQueue,job->seq,uint32_t(queue),uint32_t(queue>>32));
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuValue,job->seq,uint32_t(job->value),uint32_t(job->value>>32));
+        }
+    }
 #endif
     {
         GpuHeld held(completion_);

@@ -260,6 +260,15 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             .pDepthAttachment = _depth.texture ? &depth : nullptr,
             .pStencilAttachment = _stencil.texture ? &stencil : nullptr,
         };
+        if (commandBuffer->_traceFrame) {
+            const auto extent = rendering.renderArea.extent;
+            ++commandBuffer->_passes;
+            commandBuffer->_passPixels += uint64_t(extent.width) * extent.height * rendering.layerCount;
+            if (uint64_t(_width) * _height > uint64_t(commandBuffer->_targetWidth) * commandBuffer->_targetHeight) {
+                commandBuffer->_targetWidth = _width;
+                commandBuffer->_targetHeight = _height;
+            }
+        }
         vkCmdBeginRendering(commands, &rendering);
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
