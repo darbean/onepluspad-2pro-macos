@@ -20,6 +20,7 @@ struct FrameStage {
     uint32_t loads = 0, stores = 0, resolves = 0, temporary = 0;
     uint64_t copies = 0, bytes = 0;
     ScissorCoverage coverage;
+    FragmentSources sources;
     uint64_t loadFrom = 0, fragmentFrom = 0;
     bool historyShort = false;
 };

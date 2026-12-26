@@ -212,11 +212,45 @@ void sampledStores() {
     if (FrameStores::stageBit(64) || FrameStores::stageBit(65) || FrameStores().prior(&a)) failures++;
 }
 
+void sampledDrawMix() {
+    struct Rect {
+        struct { uint32_t x, y; } offset;
+        struct { uint32_t width, height; } extent;
+    };
+    const Rect views[] = {{{0, 0}, {8, 8}}, {{0, 0}, {8, 8}}, {{0, 1}, {3, 2}}, {{0, 0}, {0, 8}}};
+    ScissorCoverage a, b;
+    a.draw(views, 4, 8, 8, true, false, true);
+    if (a.pixels != 134 || a.fetchPixels != 134 || a.texturePixels != 134 || a.blendPixels ||
+        a.fullDraws != 1 || a.fullFetch != 1 || a.fullBlend || a.fullTexture != 1) failures++;
+    a.draw(views + 2, 1, 8, 8, false, true, false);     // grid already full
+    b.draw(views, 1, 8, 8, true, true, false);
+    b.draw(views, 1, 8, 8, false, false, true);
+    b.draw(views + 3, 1, 8, 8, true, true, true);
+    a.merge(b);
+    if (a.pixels != 268 || a.fetchPixels != 198 || a.blendPixels != 70 || a.texturePixels != 198 ||
+        a.fullDraws != 3 || a.fullFetch != 2 || a.fullBlend != 1 || a.fullTexture != 2) failures++;
+    const Rect wide = {{0, 0}, {65536, 65536}};
+    b = {};
+    b.draw(&wide, 1, 65536, 65536, false, false, false);
+    if (b.pixels != (uint64_t(1) << 32) || b.fullDraws != 1 || b.fullTexture || b.texturePixels) failures++;
+
+    Memory x, y, z;
+    FrameStores stores;
+    stores.record(0, &x, nullptr);
+    stores.record(1, &z, nullptr);
+    stores.record(2, &y, nullptr);
+    FragmentSources left{stores.prior(&x), stores.prior(&y)};
+    FragmentSources right{stores.prior(&y), stores.prior(&z)};
+    left.merge(right);
+    if (left.textureFrom != 5 || left.declaredFrom != 6) failures++;
+}
+
 }  // namespace
 
 int main() {
     sampledScissors();
     sampledStores();
+    sampledDrawMix();
     readsAfterWrites();
     aWriteSettlesWhatWasBeforeIt();
     dispatchesOnOneBuffer();

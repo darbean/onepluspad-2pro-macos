@@ -288,6 +288,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
                              .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
             for (PassPart *part : parts) {
                 stage.coverage.merge(part->coverage);
+                stage.sources.merge(part->sources);
                 stage.draws += part->drawCount;
                 stage.fetches += part->fetches;
                 stage.blends += part->blends;

@@ -42,7 +42,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 
     AdrenoRenderPipeline *__unsafe_unretained _pipeline;
     bool _pipelineChanged;
-    bool _fetches, _blends;
+    bool _fetches, _blends, _textured;
     VkPipeline _bound;
     VkPrimitiveTopology _topology;
     StageArguments _vertex, _fragment;
@@ -380,6 +380,14 @@ STAGE(Fragment, _fragment)
                           unit:UnitFragment
                         offset:shader::recordAddressOffset(shader::Stage::Fragment)
                        factors:nullptr];
+        if (_owner->_traceStages) {
+            // Parallel parts only read earlier stores. RenderPass records new stores after all parts finish.
+            _textured = false;
+            _fragment.forEachTextureMemory(fitting->_fragment.arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool) {
+                _textured = true;
+                _part->sources.textureFrom |= _owner->_frameStores->prior(&memory->_place);
+            });
+        }
     }
     if (_pipelineChanged || _vertex.changed()) {
         if (_vertex.coded(_pipeline->_vertex.arguments)) {
@@ -414,7 +422,7 @@ STAGE(Fragment, _fragment)
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
     }
     if (_owner->_traceStages) {
-        _part->coverage.draw(_scissors, _viewports, _pass->width(), _pass->height());
+        _part->coverage.draw(_scissors, _viewports, _pass->width(), _pass->height(), _fetches, _blends, _textured);
         ++_part->drawCount;
         _part->fetches += _fetches;
         _part->blends += _blends;
@@ -550,6 +558,8 @@ STAGE(Fragment, _fragment)
     Access &access = _part->accesses[memory];
     access.reads |= unitsOf(stages);
     if (usage & MTLResourceUsageWrite) access.writes |= unitsOf(stages);
+    if (_owner->_traceStages && (stages & MTLRenderStageFragment))
+        _part->sources.declaredFrom |= _owner->_frameStores->prior(&memory->_place);
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (![(id)resource isKindOfClass:AdrenoResource.class]) return _upkeep->retain((id)resource);

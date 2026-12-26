@@ -170,12 +170,16 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
                      "draws=%{public}u fetch=%{public}u blend=%{public}u samples=%{public}u layers=%{public}u "
                      "load=%{public}u store=%{public}u resolve=%{public}u temp=%{public}u copies=%{public}llu bytes=%{public}llu "
                      "grid=%{public}llu fullDraws=%{public}u loadFrom=%{public}llu fragmentFrom=%{public}llu historyShort=%{public}u "
+                     "clipPx=%{public}llu fetchPx=%{public}llu blendPx=%{public}llu texturePx=%{public}llu "
+                     "fullFetch=%{public}u fullBlend=%{public}u fullTexture=%{public}u textureFrom=%{public}llu declaredFrom=%{public}llu "
                      "reason=%{public}s",
                      identity, _value, _batchIndex, _submitStart, ordinal, s.kind, ticks[0], ticks[1],
                      s.choice.mode ?: "unknown", s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height,
                      s.area.offset.x, s.area.offset.y, s.area.extent.width, s.area.extent.height,
                      s.draws, s.fetches, s.blends, s.samples, s.layers, s.loads, s.stores, s.resolves, s.temporary, s.copies, s.bytes,
                      s.coverage.cells, s.coverage.fullDraws, s.loadFrom, s.fragmentFrom, unsigned(s.historyShort),
+                     s.coverage.pixels, s.coverage.fetchPixels, s.coverage.blendPixels, s.coverage.texturePixels,
+                     s.coverage.fullFetch, s.coverage.fullBlend, s.coverage.fullTexture, s.sources.textureFrom, s.sources.declaredFrom,
                      s.choice.reason ?: "unlabelled");
         ++ordinal;
     }
