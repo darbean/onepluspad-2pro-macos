@@ -27,7 +27,7 @@ inline int higher(int a, int b) { return a > b ? a : b; }
 struct Guard {
     unsigned steps = 0, source = 0, upper = 0;
     uint64_t changed = 0, firstHot = 0;
-    void update(const Sensors &s, unsigned invalid, uint64_t now, bool charging, bool sustained) {
+    void update(const Sensors &s, unsigned invalid, uint64_t now, bool charging, bool sustained, bool currentKnown) {
         constexpr int trip[Count] = {60000,60000,60000,80000,80000,57000,60000,42000,50000,50000};
         unsigned hot = 0, severe = 0, warm = 0, nearUpper = 0, chargeHold = 0;
         for (unsigned i = 0; i < Count; ++i) {
@@ -43,10 +43,9 @@ struct Guard {
         // Under net charge use the existing 2 C recovery band as an
         // earlier warning on the battery, connectors and pump MOS.
         const unsigned path = (1u<<Pack)|(1u<<Usb)|(1u<<BatteryPlug)|(1u<<Mos);
-        if (charging) {
-            hot |= warm & path;
-            warm |= chargeHold & path;
-        }
+        if (charging && currentKnown) hot |= warm & path;
+        // Unknown current cannot initiate an early trip or narrow its recovery band.
+        if (charging || !currentKnown) warm |= chargeHold & path;
         source = hot | (source & (invalid | warm));
         upper = severe | (upper & (invalid | nearUpper));
         if (!source) firstHot = 0;

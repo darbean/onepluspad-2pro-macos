@@ -721,7 +721,7 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
         const bool busy = perf >= 800 || prime >= 800 || joint::gpuDuty(times, elapsed) >= joint::gpuThreshold;
         guardRun = !busy || !elapsed || elapsed > 350 ? 0 : guardRun < 3 ? guardRun+1 : 3;
         guardPoll = ms;
-        guard.update(sensors, invalid, ms, charging, guardRun == 3);
+        guard.update(sensors, invalid, ms, charging, guardRun == 3, fresh);
         const uint64_t state[] = {guard.steps, guard.source, fresh ? uint64_t(charging) : 2u};
         setArray(this, "joint-guard", state, 3);
     } else {

@@ -649,7 +649,7 @@ void testSharedGuard()
     for (auto &v : s.value) v = {30000, 10000};
     Guard g{};
     auto poll = [&](uint64_t ms, bool charge, bool busy) {
-        g.update(s, s.invalid(ms), ms, charge, busy);
+        g.update(s, s.invalid(ms), ms, charge, busy, true);
     };
     s.value[Skin].mc = 57000;
     poll(10000,false,true);
@@ -676,6 +676,11 @@ void testSharedGuard()
     CHECK(!g.steps);
     poll(14300,true,true);
     CHECK(g.steps == 1);
+    s.value[Pack].mc = 39000;
+    g.update(s, s.invalid(15400), 15400, false, true, false);
+    CHECK(g.steps == 1 && g.source == (1u<<Pack));
+    poll(15500,false,true);
+    CHECK(!g.steps);
 }
 
 void testJointBudget()
