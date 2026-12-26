@@ -44,6 +44,7 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
     _owner = commandBuffer;
     _commands = commandBuffer.commands;
     _owner->_hazards.beginEncoder();
+    if (_owner->_traceStages) [_owner beginStage:_commands];
     return self;
 }
 
@@ -57,6 +58,12 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 
 - (void)endEncoding {
     _copies.writeBack(_commands, _owner->_hazards);
+    if (_owner->_traceStages) {
+        FrameStage stage{.kind = "blit"};
+        _copies.describe(false, stage.copies, stage.bytes);
+        _copies.describe(true, stage.copies, stage.bytes);
+        [_owner endStage:_commands info:stage];
+    }
     [super endEncoding];
 }
 

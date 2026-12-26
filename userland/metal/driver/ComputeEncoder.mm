@@ -31,11 +31,20 @@
     _commands = commandBuffer.commands;
     _type = type;
     _owner->_hazards.beginEncoder();
+    // Preserve overlap within a concurrent encoder.
+    if (_owner->_traceStages && _type != MTLDispatchTypeSerial) [_owner beginStage:_commands];
     return self;
 }
 
 - (void)endEncoding {
+    FrameStage stage{.kind = _type == MTLDispatchTypeSerial ? "writeback" : "concurrent"};
+    if (_owner->_traceStages) {
+        _copies.describe(true, stage.copies, stage.bytes);
+        if (_type != MTLDispatchTypeSerial) _copies.describe(false, stage.copies, stage.bytes);
+        else if (stage.copies) [_owner beginStage:_commands];
+    }
     _copies.writeBack(_commands, _owner->_hazards);
+    if (_owner->_traceStages && (_type != MTLDispatchTypeSerial || stage.copies)) [_owner endStage:_commands info:stage];
     [super endEncoding];
 }
 
@@ -108,7 +117,13 @@
 // Brings a copy up to date, once: nothing but a dispatch of this encoder that has the rows as a buffer could change them after that.
 - (void)refresh:(AdrenoTexture *)texture written:(bool)written __attribute__((objc_direct)) {
     if (!_copies.add(texture, written)) return;
+    const bool sample = _owner->_traceStages && _type == MTLDispatchTypeSerial;
+    if (sample) [_owner beginStage:_commands];
     [texture refreshIn:_commands after:_owner->_hazards];
+    if (sample) {
+        FrameStage stage{.kind = "refresh", .copies = 1, .bytes = [texture copyPayload:false]};
+        [_owner endStage:_commands info:stage];
+    }
     _owner->_hazards.beginScope();
     _bound = nil;
     _arguments.rewrite();
@@ -122,8 +137,9 @@
     AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_owner];
     if (!fitting) return;
     const shader::Arguments &used = fitting->_kernel.arguments;
-
+    const bool sample = _owner->_traceStages && _type == MTLDispatchTypeSerial;
     _arguments.forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { [self refresh:texture written:written]; });
+    if (sample) [_owner beginStage:_commands];
     if (fitting != _bound) {
         vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
         _arguments.rewrite();
@@ -150,6 +166,7 @@
     adreno::Dispatch dispatch = asked;
     dispatch.threadgroupBytes = declared + _arguments.threadgroupBytes(used);
     adreno::dispatch(_commands, dispatch);
+    if (sample) [_owner endStage:_commands info:FrameStage{.kind = "dispatch"}];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroups threadsPerThreadgroup:(MTLSize)threads {

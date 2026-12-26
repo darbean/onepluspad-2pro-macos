@@ -695,6 +695,26 @@ static std::set<std::string> about(char letter, const std::string &seen) {
 
 constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
 
+static void reportedModeMatchesTheDrawStream(Queue *queue) {
+    const Picture target = picture(1024, 1024);
+    VkPipeline pipeline = graphics("fragment0");
+    for (bool tiled : {true, false}) {
+        tu_env.debug = tiled ? tileMemory : noTileMemory;
+        VkCommandBuffer buffer = commands();
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}});
+        draw(buffer, pipeline, {1024, 1024});
+        const RenderDecision decision = finishRendering(buffer);
+        CHECK(run(queue, buffer));
+        CHECK((look(fake::jobs.back()).tiles != 0) == tiled);
+        CHECK(decision.mode && !strcmp(decision.mode, tiled ? "gmem" : "sysmem"));
+        CHECK(decision.reason && !strcmp(decision.reason, tiled ? "TU_DEBUG(GMEM)" : "TU_DEBUG(SYSMEM)"));
+        recycle(device, buffer);
+    }
+    tu_env.debug = 0;
+    vkDestroyPipeline(device->handle, pipeline, nullptr);
+    destroy(target);
+}
+
 // The commands for two pictures are those for one that has both, but for the addresses.
 static void depthAndStencilMayBeTwoPictures(Queue *queue) {
     constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -1169,6 +1189,7 @@ int main(int, char **arguments) {
     memorylessMemoryGetsItsPagesOnce(queue);
     aBarrierForVertexFunctionsLeavesTileMemory(queue);
     onlyTilesOfTheRenderAreaAreDrawn(queue);
+    reportedModeMatchesTheDrawStream(queue);
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);

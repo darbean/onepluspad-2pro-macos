@@ -205,12 +205,18 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     bool matters = false;
     VkRect2D drawn = {};
     uint8_t usedColors = 0;
+    const bool sample = commandBuffer->_traceStages;
+    FrameStage refresh{.kind = "refresh"}, writeBack{.kind = "writeback"};
+    const auto account = [&](const Copies &copies) {
+        copies.describe(false, refresh.copies, refresh.bytes);
+        copies.describe(true, writeBack.copies, writeBack.bytes);
+    };
     hazards.beginEncoder();
     for (PassPart *part : parts) {
         matters |= part->commandsMatter();
         drawn = join(drawn, part->drawn);
         usedColors |= part->usedColors;
-        part->copies.refresh(commands, hazards);
+        if (sample) account(part->copies);
     }
     leaveOutUnused(usedColors);
     Copies targets;
@@ -218,7 +224,11 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         if (one.texture && one.texture->_copied) targets.add(one.texture, stores(one.store));
         if (one.resolveTexture && one.resolveTexture->_copied) targets.add(one.resolveTexture, resolves(one.store));
     });
+    if (sample) account(targets);
+    if (refresh.copies) [commandBuffer beginStage:commands];
+    for (PassPart *part : parts) part->copies.refresh(commands, hazards);
     targets.refresh(commands, hazards);
+    if (refresh.copies) [commandBuffer endStage:commands info:refresh];
 
     hazards.beginScope();
     for (PassPart *part : parts) {
@@ -269,12 +279,33 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
                 commandBuffer->_targetHeight = _height;
             }
         }
+        if (sample) [commandBuffer beginStage:commands];
         vkCmdBeginRendering(commands, &rendering);
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
-        vkCmdEndRendering(commands);
+        if (sample) {
+            FrameStage stage{.kind = "render", .choice = adreno::finishRendering(commands), .scissor = drawn,
+                             .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
+            for (PassPart *part : parts) {
+                stage.draws += part->drawCount;
+                stage.fetches += part->fetches;
+                stage.blends += part->blends;
+            }
+            forEachAttachment([&](const Attachment &one) {
+                if (!one.texture) return;
+                stage.loads += one.load == MTLLoadActionLoad;
+                stage.stores += stores(one.store);
+                stage.resolves += resolves(one.store) && one.resolveTexture && one.resolveMode != VK_RESOLVE_MODE_NONE;
+                stage.temporary += one.texture.storageMode == MTLStorageModeMemoryless;
+            });
+            [commandBuffer endStage:commands info:stage];
+        } else {
+            vkCmdEndRendering(commands);
+        }
+        if (writeBack.copies) [commandBuffer beginStage:commands];
         targets.writeBack(commands, hazards);
         for (PassPart *part : parts) part->copies.writeBack(commands, hazards);
+        if (writeBack.copies) [commandBuffer endStage:commands info:writeBack];
     }
 
     bool counted = false;

@@ -79,6 +79,9 @@ ShaderLink link(ShaderCode *);
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
 void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
 
+struct RenderDecision { const char *mode, *reason; };
+RenderDecision finishRendering(VkCommandBuffer);        // vkCmdEndRendering with Turnip's actual choice
+
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];
     uint32_t threadgroups[3];                          // or, when indirect is set, read from there

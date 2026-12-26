@@ -241,6 +241,7 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     for (unsigned i = 0; i < 8 && fragment; i++) {
         const shader::CompiledStage &compiled = fragment->_compiled;
         const bool writes = compiled.writesAttachments >> i & 1 && descriptor.colorAttachments[i].writeMask != MTLColorWriteMaskNone;
+        if (writes && !descriptor.logicOperationEnabled && blendState(descriptor.colorAttachments[i]).blendEnable) _blends = true;
         if (writes || compiled.readsAttachments >> i & 1) _usedColors |= 1 << i;
     }
     _factorStep = descriptor.tessellationFactorStepFunction;
@@ -315,10 +316,11 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
         blend[i] = blendState(attachment);
         if (formats[i] != VK_FORMAT_UNDEFINED) colors = i + 1;
     }
+    _fetches = fragment && fragment->readsAttachments;
     const VkPipelineColorBlendStateCreateInfo blendInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         // Overlapping fragments take turns, which costs a flush each, so only where one reads what the last one wrote.
-        .flags = fragment && fragment->readsAttachments
+        .flags = _fetches
                      ? VkPipelineColorBlendStateCreateFlags(VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT)
                      : 0,
         .logicOpEnable = descriptor.logicOperationEnabled,

@@ -35,6 +35,14 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
     return commands;
 }
 
+RenderDecision finishRendering(VkCommandBuffer commands) {
+    tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
+    cmd->last_render_mode = nullptr;
+    cmd->last_render_reason = nullptr;
+    vkCmdEndRendering(commands);
+    return {cmd->last_render_mode, cmd->last_render_reason};
+}
+
 void recycle(Device *d, VkCommandBuffer commands) {
     std::lock_guard lock(state(d).commandsMutex);
     vkFreeCommandBuffers(d->handle, state(d).commands, 1, &commands);

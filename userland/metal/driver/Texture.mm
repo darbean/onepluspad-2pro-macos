@@ -455,6 +455,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     adreno::convert(_device->_gpu, commands, conversion, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height));
 }
 
+// Payload of buffer/image transfers only. Coded surfaces use a compute conversion instead.
+- (uint64_t)copyPayload:(bool)writing {
+    const uint64_t second = writing ? 0 : [_second copyPayload:false];
+    return second + (_source && !_codedRows ? _shape.width * _shape.height * _texelBytes : 0);
+}
+
 - (void)refreshIn:(VkCommandBuffer)commands after:(Hazards &)hazards {
     [_second refreshIn:commands after:hazards];
     if (!_source) return;

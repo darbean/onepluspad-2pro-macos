@@ -42,6 +42,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 
     AdrenoRenderPipeline *__unsafe_unretained _pipeline;
     bool _pipelineChanged;
+    bool _fetches, _blends;
     VkPipeline _bound;
     VkPrimitiveTopology _topology;
     StageArguments _vertex, _fragment;
@@ -371,6 +372,8 @@ STAGE(Fragment, _fragment)
         if (fitting->_pipeline != _bound) {
             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
             _bound = fitting->_pipeline;
+            _fetches = fitting->_fetches;
+            _blends = fitting->_blends;
         }
         [self writeArgumentsOf:_fragment
                          stage:fitting->_fragment
@@ -409,6 +412,11 @@ STAGE(Fragment, _fragment)
         _topology = topology.vulkan;
         vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
+    }
+    if (_owner->_traceStages) {
+        ++_part->drawCount;
+        _part->fetches += _fetches;
+        _part->blends += _blends;
     }
     _part->drawn = join(_part->drawn, _scissor);
     _part->draws = true;

@@ -81,6 +81,23 @@ Timestamps &timestamps() {
     return *all;
 }
 
+// Diagnostic queries must never exhaust the pairs Metal needs for GPUStartTime.
+Timestamps &stageTimes() {
+    static auto *all = new Timestamps;
+    return *all;
+}
+
+bool tracingGPU() {
+    int on = 0;
+    size_t size = sizeof on;
+    return !sysctlbyname("machdep.erhai_trace_gpu_on", &on, &size, nullptr, 0) && on == 1;
+}
+
+struct TimedStage {
+    uint32_t pair;
+    FrameStage info;
+};
+
 }  // namespace
 
 NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
@@ -88,6 +105,9 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 }
 
 @implementation AdrenoCommandBuffer {
+    std::vector<TimedStage> _stages;
+    uint32_t _openStage;
+    bool _incomplete;
     uint32_t _times;                                   // the first of its two queries
     bool _clientHandles;                               // it has scheduled handlers of the client's
 }
@@ -98,6 +118,9 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     (void)presentation();
     static const bool desktop = !strcmp(getprogname(), "WindowServer");
     _traceFrame = desktop && os_log_debug_enabled(frameLog());
+    // ALL_COMMANDS drains the GPU. Leave seven of eight buffers uninstrumented on average for comparison.
+    _traceStages = _traceFrame && arc4random_uniform(8) == 0 && tracingGPU();
+    _openStage = Timestamps::none;
     _upkeep.begin(device);
     _times = Timestamps::none;
     return self;
@@ -105,6 +128,51 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 - (void)dealloc {
     if (_times != Timestamps::none) timestamps().give(_times);
+    for (const auto &stage : _stages) stageTimes().give(stage.pair);
+    if (_traceStages && _openStage != Timestamps::none) stageTimes().give(_openStage);
+}
+
+// Only the primary encoder writes queries, including when its draws were encoded in parallel.
+- (void)beginStage:(VkCommandBuffer)commands {
+    if (_incomplete) return;
+    _openStage = stageTimes().take(_device->_gpu);
+    if (_openStage == Timestamps::none) {
+        _incomplete = true;
+        return;
+    }
+    vkCmdResetQueryPool(commands, stageTimes().pool(), _openStage, 2);
+    vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stageTimes().pool(), _openStage);
+}
+
+- (void)endStage:(VkCommandBuffer)commands info:(const FrameStage &)stage {
+    if (_openStage == Timestamps::none) return;
+    vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stageTimes().pool(), _openStage + 1);
+    _stages.push_back({_openStage, stage});
+    _openStage = Timestamps::none;
+}
+
+- (void)logStages:(uint64_t)identity {
+    unsigned ordinal = 0;
+    for (const auto &stage : _stages) {
+        uint64_t ticks[2];
+        if (vkGetQueryPoolResults(_device->_gpu->handle, stageTimes().pool(), stage.pair, 2, sizeof ticks, ticks,
+                                  sizeof ticks[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || ticks[1] < ticks[0]) {
+            _incomplete = true;
+            break;
+        }
+        const FrameStage &s = stage.info;
+        os_log_debug(frameLog(), "ErhaiStage q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
+                     "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "
+                     "scissor=%{public}d,%{public}d,%{public}u,%{public}u area=%{public}d,%{public}d,%{public}u,%{public}u "
+                     "draws=%{public}u fetch=%{public}u blend=%{public}u samples=%{public}u layers=%{public}u "
+                     "load=%{public}u store=%{public}u resolve=%{public}u temp=%{public}u copies=%{public}llu bytes=%{public}llu reason=%{public}s",
+                     identity, _value, _batchIndex, _submitStart, ordinal, s.kind, ticks[0], ticks[1],
+                     s.choice.mode ?: "unknown", s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height,
+                     s.area.offset.x, s.area.offset.y, s.area.extent.width, s.area.extent.height,
+                     s.draws, s.fetches, s.blends, s.samples, s.layers, s.loads, s.stores, s.resolves, s.temporary, s.copies, s.bytes,
+                     s.choice.reason ?: "unlabelled");
+        ++ordinal;
+    }
 }
 
 - (id<MTLDevice>)device { return _device; }
@@ -216,18 +284,21 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         end = adreno::hostTime(_device->_gpu, ticks[1]);
     }
     if (_traceFrame && _submitStart) {
-        int on = 0;
-        size_t size = sizeof on;
-        if (!sysctlbyname("machdep.erhai_trace_gpu_on", &on, &size, nullptr, 0) && on == 1) {
+        if (tracingGPU()) {
+            if (_traceStages && measured) [self logStages:adreno::queueIdentity(queue)];
             // First and last can differ. A batch can also contain part of the next command buffer.
             os_log_debug(frameLog(), "ErhaiFrame q=%{public}llu first=%{public}llu last=%{public}llu index=%{public}u "
                               "parts=%{public}u submit=%{public}llu valid=%{public}u start=%{public}llu end=%{public}llu "
-                              "ticks=%{public}llu passes=%{public}u pixels=%{public}llu w=%{public}u h=%{public}u",
+                              "ticks=%{public}llu passes=%{public}u pixels=%{public}llu w=%{public}u h=%{public}u "
+                              "sampled=%{public}u stages=%{public}u partial=%{public}u origin=%{public}llu",
                          adreno::queueIdentity(queue), _firstJob, _value, _batchIndex, _contributors, _submitStart,
                          unsigned(measured), start, end, measured && ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0ULL,
-                         _passes, _passPixels, _targetWidth, _targetHeight);
+                         _passes, _passPixels, _targetWidth, _targetHeight, unsigned(_traceStages), unsigned(_stages.size()),
+                         unsigned(_incomplete || _openStage != Timestamps::none), measured ? ticks[0] : 0ULL);
         }
     }
+    for (const auto &stage : _stages) stageTimes().give(stage.pair);
+    _stages.clear();
     // A client may keep the command buffer long after; what it used is free from here on.
     _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });
     _upkeep.release();
