@@ -29,7 +29,10 @@ enum {
   // recoverable miss bit 6, adaptive bit 8.
   kErhaiTraceGpuWindow = 8,
   kErhaiTraceGpuQueues = 9,        // a: desktop backlog, b: regular backlog, c: deadline boost requested
-  // 10..15: free for GPU kinds
+  kErhaiTraceGpuSwitch = 10,      // destination (0 High, 1 Low), observed wait before request us, request to arrival us
+  kErhaiTraceGpuDdr = 11,         // last sent host average and peak kB/s, cumulative failed sends (not measured traffic)
+  kErhaiTraceGpuBus = 12,         // current GPU bus level, DDR table kB/s per channel, failed GPU votes
+  // 13..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: 0, c: content generation (low 32 bits)

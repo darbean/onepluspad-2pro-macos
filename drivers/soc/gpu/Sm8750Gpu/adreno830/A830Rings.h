@@ -51,6 +51,7 @@ private:
     GpuSpin lock_;
     uint32_t current_=High,switching_=0;               /* under lock_, as all below */
     bool stopped_=false,failed_=false;
+    uint64_t otherReady_=0;                           /* first observation of work on the non-current ring */
     uint64_t asked_=0;                                 /* when the switch began */
     uint64_t waiting_=0,low_until_=0;                  /* since when Low has waited for High; the end of its turn */
     A830Call *turn_over_=nullptr;

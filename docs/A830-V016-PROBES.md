@@ -31,3 +31,39 @@ Check Low-only compute, desktop scrolling with concurrent compute, video,
 idle release, 90/120/144 Hz, external output and sensor fallback. Verify
 that Low completions cannot conceal a stalled High ring. Compare GPU
 recovery counters and SCMI errors before and after each run.
+
+## Shared thermal backstop and queue diagnostics
+
+Profiles 3 and 4 sample the five additional channels. Only 4 runs the
+predictive allocator. Both apply the strictest ceiling from the stock
+zones, the backstop and the allocator. The backstop never requests a rise
+or changes charger settings. Its experimental thresholds come from
+JointBudget.h, not hardware safety ratings.
+
+The first step starts at 57 C skin, 60 C GPIO2/subboard/XO/MOS, 80 C PMIC,
+42 C pack or 50 C connector. A fresh negative discharge current advances
+the first step by 2 C for pack, connectors and MOS. Release uses 2 C
+hysteresis. The second step is 5 C above the original reference. Power
+path and second-step trips apply immediately on observation. Sustained CPU
+or GPU work can defer a first board-only step for at most one second.
+Release is one step per second at most. Missing channels cannot clear their
+own latched trips; a failed channel can keep a cap until fresh data returns.
+A missing channel still disables profile 4 prediction.
+
+Read joint-guard as [minimum steps, latched source bitmap, net charge].
+Bitmap order is GPIO2, subboard, MOS, PMK, PM, skin, XO, pack, USB and
+battery connector. Charge is 1 for net inflow, 0 otherwise, 2 if unknown.
+joint-stats retains the separate allocator steps; read cpu0-ceiling-khz,
+cpu1-ceiling-khz and gpu-ceiling-khz for applied limits.
+
+Run python3 tools/a830_queue_report.py capture.gpu on a trace dump.
+Kind 10 reports the destination, time from first observed pending work on
+the other ring to the switch request and request-to-observed-arrival time.
+It excludes time before the scheduler sees a job. Kind 11 records the last
+sent host DDR average and peak requests and cumulative send failures.
+Kind 12 records the GPU bus level, its per-channel DDR table entry and
+cumulative GPU vote failures at the start of the decision. These
+requests do not measure DRAM traffic. Use erhai-bench stream 16 4 2 for a
+separate short 48 MiB working-set throughput comparison on a cool device.
+Neither STREAM nor the host vote measures per-frame GPU bytes. Old dumps
+lack these events. A zero event count alone cannot establish zero wait.

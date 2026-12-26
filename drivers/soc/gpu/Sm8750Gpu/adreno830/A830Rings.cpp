@@ -3,6 +3,10 @@
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
 #include <string.h>
+#if defined(KERNEL)
+#include "FrameTrace.h"
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+#endif
 
 /* struct a6xx_preempt_record (a6xx_gpu.h), gen8_cp_preemption_record (adreno_gen8.h): the head of a record; the rest is the CP's. */
 struct A830Rings::Record {
@@ -60,7 +64,7 @@ void A830Rings::restart()
     __atomic_store_n(&current_,uint32_t(High),__ATOMIC_RELEASE);
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&failed_,false,__ATOMIC_RELEASE);
-    stopped_=false;waiting_=0;
+    stopped_=false;waiting_=0;otherReady_=0;
 }
 
 void A830Rings::wipe()
@@ -83,6 +87,8 @@ bool A830Rings::turn()
 {
     const bool high=busy(High),low=busy(Low);
     const uint64_t now=a830Now();
+    if(!(current_==Low?high:low))otherReady_=0;
+    else if(!otherReady_)otherReady_=now;
     if(current_==Low)return high && (!low || now>=low_until_);
     if(!high || !low) {waiting_=0;return low;}
     if(!waiting_)waiting_=now;
@@ -123,6 +129,13 @@ bool A830Rings::arrived()
         waiting_=0;
     } else low_until_=0;
     const uint32_t us=uint32_t(a830AbsToNs(now-asked_)/1000);
+#if defined(KERNEL)
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        const uint64_t wait=otherReady_ && asked_>=otherReady_?a830AbsToNs(asked_-otherReady_)/1000:0;
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuSwitch,current_,uint32_t(wait),us);
+    }
+#endif
+    otherReady_=0;
     if(times_.add(us))times_.longest=us;
     return true;
 }

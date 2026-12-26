@@ -3,6 +3,7 @@
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #if !defined(ADRENO830_HOST_TEST)
+#include "Sm8750BandwidthVotes.h"
 #include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 #endif
@@ -474,6 +475,10 @@ void A830Dcvs::window(uint64_t now,bool computePending)
     governor_.window(now,clock,lastBusyPermille_,adaptive,computePending);
 #if !defined(ADRENO830_HOST_TEST)
     if(erhaiTraceOn(&erhai_trace_gpu)) {
+        const auto ddr=Sm8750Bandwidth().report();
+        if(bus_<table_.ddrLevels)
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuBus,bus_,table_.ddrKbps[bus_],stats_.voteFailures);
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuDdr,ddr.sent.average,ddr.sent.peak,ddr.failed);
         uint32_t work,frame;
         unsigned reason;
         const bool missed=governor_.windowVotes(work,frame);
