@@ -8,14 +8,34 @@
 #import "ResidencySet.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <os/log.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <sys/sysctl.h>
 
 namespace {
+
+// This experiment is local to a single cold launch, including the control arm.
+enum class Presentation { Normal, Scheduled, Completed };
+
+Presentation presentation() {
+    static const Presentation arm = [] {
+        if (strcmp(getprogname(), "Telegram")) return Presentation::Normal;
+        const char *test = getenv("ERHAI_TELEGRAM_PRESENT");
+        if (!test) return Presentation::Normal;
+        CFBundleRef app = CFBundleGetMainBundle();
+        CFStringRef identifier = app ? CFBundleGetIdentifier(app) : nullptr;
+        if (!identifier || !CFEqual(identifier, CFSTR("ru.keepcoder.Telegram"))) return Presentation::Normal;
+        if (strcmp(test, "scheduled") && strcmp(test, "completed")) return Presentation::Normal;
+        os_log_info(OS_LOG_DEFAULT, "ErhaiPresent arm=%{public}s", test);
+        return !strcmp(test, "scheduled") ? Presentation::Scheduled : Presentation::Completed;
+    }();
+    return arm;
+}
 
 os_log_t frameLog() {
     static os_log_t log = os_log_create("org.erhai.metal", "frame");
@@ -75,6 +95,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained {
     if (!(self = [super initWithQueue:queue retainedReferences:retained])) return nil;
     _device = device;
+    (void)presentation();
     static const bool desktop = !strcmp(getprogname(), "WindowServer");
     _traceFrame = desktop && os_log_debug_enabled(frameLog());
     _upkeep.begin(device);
@@ -147,11 +168,40 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 }
 // The base class presents in such a handler too, but one that wants nothing of the client's.
 #define PRESENT(...) { const bool clientHandles = _clientHandles; [super __VA_ARGS__]; _clientHandles = clientHandles; }
-- (void)presentDrawable:(id<MTLDrawable>)drawable PRESENT(presentDrawable:drawable)
-- (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)options PRESENT(presentDrawable:drawable options:options)
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time PRESENT(presentDrawable:drawable atTime:time)
+- (void)presentDrawable:(id<MTLDrawable>)drawable {
+    const Presentation arm = presentation();
+    if (arm == Presentation::Normal) {
+        PRESENT(presentDrawable:drawable)
+        return;
+    }
+    static std::atomic<uint64_t> requests{0};
+    const uint64_t serial = ++requests;
+    const bool defer = arm == Presentation::Completed;
+    os_log_info(OS_LOG_DEFAULT, "ErhaiPresent plain=%{public}llu defer=%{public}d t=%{public}llu",
+                serial, int(defer), mach_absolute_time());
+    if ([drawable respondsToSelector:@selector(addPresentedHandler:)] && [drawable respondsToSelector:@selector(presentedTime)]) {
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+            os_log_info(OS_LOG_DEFAULT, "ErhaiPresent shown=%{public}llu time=%{public}.9f", serial, shown.presentedTime);
+        }];
+    }
+    id<MTLDrawable> pending = defer ? drawable : nil;
+    if (!defer) PRESENT(presentDrawable:drawable)
+    [self addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        const MTLCommandBufferStatus status = buffer.status;
+        if (pending && status == MTLCommandBufferStatusCompleted) [pending present];
+        os_log_info(OS_LOG_DEFAULT, "ErhaiPresent done=%{public}llu status=%{public}ld t=%{public}llu",
+                    serial, long(status), mach_absolute_time());
+    }];
+}
+#define OTHER_PRESENT(...) { \
+    if (presentation() != Presentation::Normal) \
+        os_log_info(OS_LOG_DEFAULT, "ErhaiPresent mixed=%{public}s", sel_getName(_cmd)); \
+    PRESENT(__VA_ARGS__) \
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)options OTHER_PRESENT(presentDrawable:drawable options:options)
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time OTHER_PRESENT(presentDrawable:drawable atTime:time)
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
-    PRESENT(presentDrawable:drawable afterMinimumDuration:duration)
+    OTHER_PRESENT(presentDrawable:drawable afterMinimumDuration:duration)
 
 - (bool)mayHandleHere { return !_clientHandles || _waiter == pthread_self(); }
 
