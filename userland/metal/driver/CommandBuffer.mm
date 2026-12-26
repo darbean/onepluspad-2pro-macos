@@ -121,6 +121,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     // ALL_COMMANDS drains the GPU. Leave seven of eight buffers uninstrumented on average for comparison.
     _traceStages = _traceFrame && arc4random_uniform(8) == 0 && tracingGPU();
     _openStage = Timestamps::none;
+    if (_traceStages) _frameStores = std::make_unique<FrameStores>();
     _upkeep.begin(device);
     _times = Timestamps::none;
     return self;
@@ -131,6 +132,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     for (const auto &stage : _stages) stageTimes().give(stage.pair);
     if (_traceStages && _openStage != Timestamps::none) stageTimes().give(_openStage);
 }
+
+- (size_t)stageOrdinal { return _stages.size(); }
 
 // Only the primary encoder writes queries, including when its draws were encoded in parallel.
 - (void)beginStage:(VkCommandBuffer)commands {
@@ -165,11 +168,14 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
                      "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "
                      "scissor=%{public}d,%{public}d,%{public}u,%{public}u area=%{public}d,%{public}d,%{public}u,%{public}u "
                      "draws=%{public}u fetch=%{public}u blend=%{public}u samples=%{public}u layers=%{public}u "
-                     "load=%{public}u store=%{public}u resolve=%{public}u temp=%{public}u copies=%{public}llu bytes=%{public}llu reason=%{public}s",
+                     "load=%{public}u store=%{public}u resolve=%{public}u temp=%{public}u copies=%{public}llu bytes=%{public}llu "
+                     "grid=%{public}llu fullDraws=%{public}u loadFrom=%{public}llu fragmentFrom=%{public}llu historyShort=%{public}u "
+                     "reason=%{public}s",
                      identity, _value, _batchIndex, _submitStart, ordinal, s.kind, ticks[0], ticks[1],
                      s.choice.mode ?: "unknown", s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height,
                      s.area.offset.x, s.area.offset.y, s.area.extent.width, s.area.extent.height,
                      s.draws, s.fetches, s.blends, s.samples, s.layers, s.loads, s.stores, s.resolves, s.temporary, s.copies, s.bytes,
+                     s.coverage.cells, s.coverage.fullDraws, s.loadFrom, s.fragmentFrom, unsigned(s.historyShort),
                      s.choice.reason ?: "unlabelled");
         ++ordinal;
     }
@@ -208,6 +214,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (void)setProtectionOptions:(NSUInteger)options {}
 
 - (void)close {
+    _frameStores.reset();
     VkCommandBuffer last = VK_NULL_HANDLE;
     for (const Segment &segment : _segments)
         if (segment.commands) last = segment.commands;

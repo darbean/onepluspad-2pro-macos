@@ -287,6 +287,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             FrameStage stage{.kind = "render", .choice = adreno::finishRendering(commands), .scissor = drawn,
                              .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
             for (PassPart *part : parts) {
+                stage.coverage.merge(part->coverage);
                 stage.draws += part->drawCount;
                 stage.fetches += part->fetches;
                 stage.blends += part->blends;
@@ -298,6 +299,27 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
                 stage.resolves += resolves(one.store) && one.resolveTexture && one.resolveMode != VK_RESOLVE_MODE_NONE;
                 stage.temporary += one.texture.storageMode == MTLStorageModeMemoryless;
             });
+            const size_t ordinal = [commandBuffer stageOrdinal];
+            FrameStores &history = *commandBuffer->_frameStores;
+            stage.historyShort = !FrameStores::stageBit(ordinal);
+            for (PassPart *part : parts)
+                for (const auto &entry : part->accesses.entries())
+                    if (entry.state.reads & bit(UnitFragment))
+                        stage.fragmentFrom |= history.prior(&entry.memory->_place);
+            // All attachments see the history before this pass, even when they alias each other.
+            for (uint32_t i = 0; i < _colors; ++i) {
+                const Attachment &one = _color[i];
+                if (one.texture && !one.texture.isMemoryless && colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+                    stage.loadFrom |= history.prior(&one.texture->_memory->_place);
+            }
+            for (uint32_t i = 0; i < _colors; ++i) {
+                const Attachment &one = _color[i];
+                if (!one.texture) continue;
+                const bool stored = !one.texture.isMemoryless && colors[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+                const bool resolved = colors[i].resolveMode != VK_RESOLVE_MODE_NONE && !one.resolveTexture.isMemoryless;
+                history.record(ordinal, stored ? &one.texture->_memory->_place : nullptr,
+                               resolved ? &one.resolveTexture->_memory->_place : nullptr);
+            }
             [commandBuffer endStage:commands info:stage];
         } else {
             vkCmdEndRendering(commands);

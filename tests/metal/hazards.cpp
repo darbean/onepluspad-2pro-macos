@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Which waits the Metal driver puts between encoders: none missing, and none twice.
+#include "../../userland/metal/driver/FrameTrace.h"
 #include "../../userland/metal/driver/Hazards.h"
 
 #include <cstdio>
@@ -167,9 +168,55 @@ void tablesOfBothKinds() {
     }
 }
 
+void sampledScissors() {
+    struct Rect {
+        struct { uint32_t x, y; } offset;
+        struct { uint32_t width, height; } extent;
+    };
+    const Rect corners[] = {{{0, 0}, {1, 1}}, {{15, 15}, {1, 1}}, {{0, 0}, {0, 16}}};
+    ScissorCoverage a, b;
+    a.draw(corners, 3, 16, 16);
+    if (a.cells != (uint64_t(1) << 63 | 1) || a.fullDraws) failures++;
+    const Rect boundary = {{1, 0}, {1, 1}};
+    b.draw(&boundary, 1, 9, 8);
+    if (b.cells != 3) failures++;
+    b.draw(&boundary, 1, 0, 0);
+    if (b.cells != 3) failures++;
+    b = {};
+    const Rect middle = {{2, 2}, {2, 2}};
+    b.draw(&middle, 1, 16, 16);
+    a.merge(b);
+    if (a.cells != (uint64_t(1) << 63 | uint64_t(1) << 9 | 1) || a.fullDraws) failures++;
+    const Rect halves[] = {{{0, 0}, {8, 16}}, {{8, 0}, {8, 16}}};
+    b = {};
+    b.draw(halves, 2, 16, 16);
+    if (b.cells != UINT64_MAX || b.fullDraws) failures++;
+    const Rect full[] = {{{0, 0}, {16, 16}}, {{0, 0}, {16, 16}}};
+    b.draw(full, 2, 16, 16);
+    a.merge(b);
+    if (a.cells != UINT64_MAX || a.fullDraws != 1) failures++;
+}
+
+void sampledStores() {
+    Memory a, b;
+    FrameStores history;
+    history.record(0, nullptr, &a);                    // resolve from a transient color target
+    if (history.prior(&a) != 1 || history.prior(&b)) failures++;
+    history.record(3, &a, &b);                         // stages 1 and 2 were not render passes
+    history.record(3, &a, nullptr);
+    if (history.prior(&a) != 9 || history.prior(&b) != 8) failures++;
+    history.record(63, &b, nullptr);
+    history.record(64, &b, &a);
+    history.record(65, &a, nullptr);
+    if (history.prior(&b) != (uint64_t(1) << 63 | 8) || history.prior(&a) != 9) failures++;
+    if (FrameStores::stageBit(64) || FrameStores::stageBit(65) || FrameStores().prior(&a)) failures++;
+}
+
 }  // namespace
 
 int main() {
+    sampledScissors();
+    sampledStores();
     readsAfterWrites();
     aWriteSettlesWhatWasBeforeIt();
     dispatchesOnOneBuffer();

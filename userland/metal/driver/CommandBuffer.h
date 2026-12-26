@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #import "Barriers.h"
+#import "FrameTrace.h"
 #import "Queue.h"
 #import "Upkeep.h"
 
+#include <memory>
 #include <pthread.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -17,6 +19,9 @@ struct FrameStage {
     uint32_t draws = 0, fetches = 0, blends = 0, samples = 0, layers = 0;
     uint32_t loads = 0, stores = 0, resolves = 0, temporary = 0;
     uint64_t copies = 0, bytes = 0;
+    ScissorCoverage coverage;
+    uint64_t loadFrom = 0, fragmentFrom = 0;
+    bool historyShort = false;
 };
 
 // The commands between two events: a submission waits before it starts and signals once it is done.
@@ -36,6 +41,7 @@ struct Segment {
     NSError *_Nullable _failure;                       // the first thing that could not be encoded; none of the work runs
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
     bool _traceFrame, _traceStages;
+    std::unique_ptr<FrameStores> _frameStores;
     uint64_t _passPixels, _submitStart, _firstJob;
     uint32_t _passes, _targetWidth, _targetHeight, _contributors, _batchIndex;
     pthread_t _Nullable _waiter;                       // who commits this and does not go on before it is scheduled
@@ -50,6 +56,7 @@ struct Segment {
 - (void)updateFence:(AdrenoFence *)fence after:(Units)units;
 - (void)waitForFence:(AdrenoFence *)fence before:(Units)units;
 
+- (size_t)stageOrdinal;
 - (void)beginStage:(VkCommandBuffer)commands;
 - (void)endStage:(VkCommandBuffer)commands info:(const FrameStage &)stage;
 - (void)close;                                         // before it is submitted

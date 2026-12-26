@@ -414,6 +414,7 @@ STAGE(Fragment, _fragment)
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
     }
     if (_owner->_traceStages) {
+        _part->coverage.draw(_scissors, _viewports, _pass->width(), _pass->height());
         ++_part->drawCount;
         _part->fetches += _fetches;
         _part->blends += _blends;
