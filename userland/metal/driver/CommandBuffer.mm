@@ -208,6 +208,23 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
                              "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu",
                              identity, _value, _batchIndex, _submitStart, ordinal, unsigned(r.kinds.size()), p.entries, p.lead, p.run[8],
                              p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7]);
+            if (valid && p.groups) {
+                uint64_t pixels = 0;
+                uint32_t draws = 0, full = 0;
+                for (size_t i = 0; i < r.kinds.size(); ++i) {
+                    if (r.kinds[i] != RenderPhases::texturedBlend) continue;
+                    pixels += r.work[i].pixels;
+                    draws += r.work[i].draws;
+                    full += r.work[i].full;
+                }
+                const auto &w = r.work[p.hot];
+                os_log_debug(frameLog(), "ErhaiHot q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
+                             "n=%{public}u groups=%{public}u m6Draws=%{public}u m6Full=%{public}u m6Px=%{public}llu "
+                             "at=%{public}u ticks=%{public}llu tile=%{public}u peak=%{public}llu "
+                             "draws=%{public}u full=%{public}u clipPx=%{public}llu prior=%{public}llu sources=%{public}u blends=%{public}u",
+                             identity, _value, _batchIndex, _submitStart, ordinal, p.groups, draws, full, pixels,
+                             p.hot, p.hotTicks, p.peakTile, p.peakTicks, w.draws, w.full, w.pixels, w.prior, w.sources, w.blends);
+            }
         }
         os_log_debug(frameLog(), "ErhaiStage q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
                      "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "

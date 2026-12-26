@@ -189,7 +189,18 @@ void renderPhases() {
     const uint8_t bad[] = {6, 9, 1};
     if (p.decode(7, 40, split, 13, 2, true, bad) || p.decode(7, 40, split, 12, 2, true, runs) ||
         p.decode(7, 40, split, 2, 0, false, runs) || p.decode(7, 40, split, 13, UINT32_MAX, true, runs)) failures++;
-    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6]) failures++;
+    // The largest individual interval belongs to the first run. The last wins across both tiles.
+    const uint8_t repeated[] = {6, 4, 6};
+    const uint64_t uneven[] = {0, 1, 2, 11, 12, 17, 18, 19, 20, 21, 22, 28, 29};
+    if (!p.decode(0, 29, uneven, 13, 2, true, repeated) || p.groups != 2 || p.hot != 2 || p.hotTicks != 11 ||
+        p.peakTile != 1 || p.peakTicks != 6 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
+    if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
+        p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;
+    const uint8_t last[] = {8, 1, 6};
+    const uint64_t zero[7] = {};
+    if (!p.decode(0, 0, zero, 7, 1, true, last) || p.groups != 1 || p.hot != 2 || p.hotTicks || p.peakTicks) failures++;
+    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot) failures++;
 }
 
 void sampledScissors() {
@@ -222,6 +233,12 @@ void sampledScissors() {
 }
 
 void sampledStores() {
+    FragmentBindings bindings;
+    bindings.add(0, true, true, false, false, false);
+    bindings.add(2, true, false, true, true, false);
+    bindings.add(4, false, false, false, false, true);
+    if (bindings.prior != 6 || bindings.sources != (4 | 16 | 8 | 64 | 128 | 256)) failures++;
+
     Memory a, b;
     FrameStores history;
     history.record(0, nullptr, &a);                    // resolve from a transient color target

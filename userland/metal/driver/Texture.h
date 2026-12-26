@@ -40,6 +40,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
     bool _hostTransfer;                                // the CPU can reach the texels of _image
     bool _shadersWrite;                                // through slots of their own; else such writes are lost
     bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:
+    bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
     AdrenoTexture *_Nullable _second;                  // the second plane, of a video frame or of alpha
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;

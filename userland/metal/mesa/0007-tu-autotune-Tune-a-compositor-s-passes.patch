@@ -24,11 +24,11 @@ Origin: https://github.com/Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- src/freedreno/vulkan/tu_autotune.cc   |   34 ++++++++
- src/freedreno/vulkan/tu_cmd_buffer.cc |  134 +++++++++++++++++++++++++++++++++
- src/freedreno/vulkan/tu_cmd_buffer.h  |   19 +++++
- src/freedreno/vulkan/tu_query_pool.cc |   41 ++++++++--
- 4 files changed, 213 insertions(+), 15 deletions(-)
+ src/freedreno/vulkan/tu_autotune.cc   |   34 +++++++-
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  141 +++++++++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |   26 ++++++
+ src/freedreno/vulkan/tu_query_pool.cc |   41 +++++++---
+ 4 files changed, 227 insertions(+), 15 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
 index ce8927f..cc70df2 100644
@@ -96,7 +96,7 @@ index ce8927f..cc70df2 100644
  
     if (!enabled)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index a774fe9..d369c5b 100644
+index a774fe9..a653321 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -3246,4 +3246,7 @@
@@ -134,7 +134,7 @@ index a774fe9..d369c5b 100644
 +tu_note_run(struct tu_draw_trace *t, struct tu_cs *cs, uint32_t kind)
 +{
 +   if (!t->count || t->cuts[t->count - 1].kind != kind)
-+      t->cuts[t->count++] = {cs->entry_count, tu_cs_get_size(cs) * 4, kind};
++      t->cuts[t->count++] = {cs->entry_count, tu_cs_get_size(cs) * 4, kind, {}};
 +}
 +
 +static uint32_t
@@ -300,29 +300,42 @@ index a774fe9..d369c5b 100644
 +   if (entering)
        cmd->state.renderpass_cache.flush_bits |=
           TU_CMD_FLAG_CACHE_INVALIDATE_GMEM | TU_CMD_FLAG_SUBPASS_SLICE_FENCE;
-@@ -8927,4 +9052,9 @@
+@@ -8927,4 +9052,16 @@
 
     tu_emit_cache_flush_renderpass<CHIP>(cmd);
 +   if (trace) {
 +      if (entering)
 +         tu_note_run(trace, cs, cmd->draw_tag | reads_attachments);
++      auto &work = trace->cuts[trace->count - 1].work;
++      work.pixels += cmd->draw_work.pixels;
++      work.prior |= cmd->draw_work.prior;
++      work.draws += cmd->draw_work.draws;
++      work.full += cmd->draw_work.full;
++      work.sources |= cmd->draw_work.sources;
++      work.blends |= cmd->draw_work.blends;
 +      trace->draws++;
 +   }
 
     if (reads_attachments)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index a113e43..bb87c22 100644
+index a113e43..91eac75 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -716,4 +716,17 @@
+@@ -716,4 +716,23 @@
  };
 
 +template <chip CHIP>
 +void tu_render_mark(struct tu_cmd_buffer *cmd);
 +
++struct tu_draw_work {
++   uint64_t pixels, prior;
++   uint32_t draws, full, sources, blends;
++};
++
 +/* Packet boundaries in draw_cs. Only allocated for sampled render passes. */
 +struct tu_draw_cut {
 +   uint32_t entry, offset, kind;
++   struct tu_draw_work work;
 +};
 +
 +struct tu_draw_trace {
@@ -332,7 +345,7 @@ index a113e43..bb87c22 100644
 +
  struct tu_cmd_buffer
  {
-@@ -723,4 +736,10 @@
+@@ -723,4 +742,11 @@
 
     struct u_trace_iterator trace_renderpass_start;
 +   const char *last_render_mode, *last_render_reason;
@@ -341,6 +354,7 @@ index a113e43..bb87c22 100644
 +   bool phase_split, phase_overflow;
 +   struct tu_draw_trace *draw_trace;
 +   uint32_t draw_limit, draw_tag, phase_runs;
++   struct tu_draw_work draw_work;
     struct u_trace trace, rp_trace;
 
 diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc

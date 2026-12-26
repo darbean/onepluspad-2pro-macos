@@ -111,12 +111,14 @@ public:
         forEachBit(arguments.buffers, [&](unsigned i) {
             if (_buffers[i].memory) visit(_buffers[i].memory, arguments.writtenBuffers >> i & 1);
         });
-        forEachTextureMemory(arguments, visit);
-    }
-    template <typename Visit> void forEachTextureMemory(const shader::Arguments &arguments, Visit visit) const {
-        forEachTexture(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+        forEachTexturePlane(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
             visit(texture->_memory, written);
-            if (texture->_second) visit(texture->_second->_memory, false);
+        });
+    }
+    template <typename Visit> void forEachTexturePlane(const shader::Arguments &arguments, Visit visit) const {
+        forEachTexture(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+            visit(texture, written);
+            if (texture->_second) visit(texture->_second, false);
         });
     }
     // Calls VISIT(texture, written) for the function's textures that are copies, see AdrenoTexture.

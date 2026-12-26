@@ -135,7 +135,6 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     AdrenoBuffer *_source;                             // this is a copy of
     NSUInteger _bufferOffset;                          // of the texels in either
     NSUInteger _texelBytes, _plane;
-    bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
     AdrenoBuffer *_codedRows;                          // adreno::CodedRows: the copy is of colours, and the surface holds codes
     uint32_t _conversionSlot;
 }

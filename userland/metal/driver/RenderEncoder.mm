@@ -42,7 +42,9 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 
     AdrenoRenderPipeline *__unsafe_unretained _pipeline;
     bool _pipelineChanged;
-    bool _fetches, _blends, _textured;
+    bool _fetches;
+    uint32_t _blendKinds;
+    FragmentBindings _bindings;
     VkPipeline _bound;
     VkPrimitiveTopology _topology;
     StageArguments _vertex, _fragment;
@@ -373,7 +375,7 @@ STAGE(Fragment, _fragment)
             vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
             _bound = fitting->_pipeline;
             _fetches = fitting->_fetches;
-            _blends = fitting->_blends;
+            _blendKinds = fitting->_blendKinds;
         }
         [self writeArgumentsOf:_fragment
                          stage:fitting->_fragment
@@ -382,11 +384,13 @@ STAGE(Fragment, _fragment)
                        factors:nullptr];
         if (_owner->_traceStages) {
             // Parallel parts only read earlier stores. RenderPass records new stores after all parts finish.
-            _textured = false;
-            _fragment.forEachTextureMemory(fitting->_fragment.arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool) {
-                _textured = true;
-                _part->sources.textureFrom |= _owner->_frameStores->prior(&memory->_place);
+            _bindings = {};
+            _fragment.forEachTexturePlane(fitting->_fragment.arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+                AdrenoMemory *__unsafe_unretained memory = texture->_memory;
+                _bindings.add(_owner->_frameStores->prior(&memory->_place), memory->_surface, texture->_compressed,
+                              texture->_copied, bool(texture->_codes), written);
             });
+            _part->sources.textureFrom |= _bindings.prior;
         }
     }
     if (_pipelineChanged || _vertex.changed()) {
@@ -422,11 +426,16 @@ STAGE(Fragment, _fragment)
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
     }
     if (_owner->_traceStages) {
-        if (_owner->_drawSlots) adreno::traceDraw(_commands, _owner->_drawSlots, _textured, _blends);
-        _part->coverage.draw(_scissors, _viewports, _pass->width(), _pass->height(), _fetches, _blends, _textured);
+        auto &coverage = _part->coverage;
+        const auto pixels = coverage.pixels;
+        const auto full = coverage.fullDraws;
+        coverage.draw(_scissors, _viewports, _pass->width(), _pass->height(), _fetches, _blendKinds != 0, _bindings.sources != 0);
+        if (_owner->_drawSlots)
+            adreno::traceDraw(_commands, _owner->_drawSlots, _bindings.sources, _blendKinds, _bindings.prior,
+                              coverage.pixels - pixels, coverage.fullDraws != full);
         ++_part->drawCount;
         _part->fetches += _fetches;
-        _part->blends += _blends;
+        _part->blends += _blendKinds != 0;
     }
     _part->drawn = join(_part->drawn, _scissor);
     _part->draws = true;

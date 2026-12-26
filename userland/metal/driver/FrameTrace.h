@@ -13,6 +13,11 @@ struct RenderPhases {
     // texture binding and blending. Bucket 8 includes all flushes on entry after a timestamp's idle wait.
     uint64_t lead = 0, run[9] = {};
     uint32_t entries = 0;
+    // Longest textured, blended run without ordered reads, summed across tiles. Both indices
+    // are in execution order, starting at zero. The run index includes flushes.
+    static constexpr uint8_t texturedBlend = 6;
+    uint32_t groups = 0, hot = 0, peakTile = 0;
+    uint64_t hotTicks = 0, peakTicks = 0;
 
     bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
                 std::span<const uint8_t> kinds = {}) {
@@ -26,17 +31,36 @@ struct RenderPhases {
         setup = marks[0] - begin;
         tail = end - marks[count - 1];
         if (detailed) {
-            for (auto k : kinds) entries += k == 8;
             for (uint32_t i = 1; i < count; i += step) {
                 prepare += marks[i] - marks[i - 1];
                 if (!kinds.empty()) lead += marks[i + 1] - marks[i];
-                uint32_t j = i + 1;
-                for (auto k : kinds) {
-                    run[k] += marks[j + 1] - marks[j];
-                    ++j;
-                }
+                const uint32_t j = i + 1 + kinds.size();
                 body += marks[j] - marks[i];
                 tileEnd += marks[j + 1] - marks[j];
+            }
+            for (uint32_t i = 0; i < kinds.size(); ++i) {
+                const auto k = kinds[i];
+                entries += k == 8;
+                uint64_t sum = 0, peak = 0;
+                uint32_t tile = 0;
+                for (uint32_t t = 0; t < tiles; ++t) {
+                    const auto j = 2 + i + t * step;
+                    const uint64_t ticks = marks[j + 1] - marks[j];
+                    sum += ticks;
+                    if (ticks > peak) {
+                        peak = ticks;
+                        tile = t;
+                    }
+                }
+                run[k] += sum;
+                if (k != texturedBlend) continue;
+                if (!groups || sum > hotTicks) {
+                    hot = i;
+                    hotTicks = sum;
+                    peakTile = tile;
+                    peakTicks = peak;
+                }
+                ++groups;
             }
         } else {
             body = marks[1] - marks[0];
@@ -94,6 +118,23 @@ struct ScissorCoverage {
         fetchPixels += part.fetchPixels;
         blendPixels += part.blendPixels;
         texturePixels += part.texturePixels;
+    }
+};
+
+// Unions over directly bound fragment texture planes. Bits 0..2 describe current backing without
+// a known earlier store, 3..5 with one. Copy includes a copy of a binding's second plane.
+struct FragmentBindings {
+    enum : uint32_t { Ordinary = 1, PlainSurface = 2, CompressedSurface = 4, Copy = 64, Coded = 128, Written = 256 };
+    uint64_t prior = 0;
+    uint32_t sources = 0;
+
+    void add(uint64_t stores, bool surface, bool compressed, bool copy, bool coded, bool written) {
+        const uint32_t backing = !surface ? Ordinary : compressed ? CompressedSurface : PlainSurface;
+        sources |= backing << (stores ? 3 : 0);
+        if (copy) sources |= Copy;
+        if (coded) sources |= Coded;
+        if (written) sources |= Written;
+        prior |= stores;
     }
 };
 

@@ -96,6 +96,23 @@ VkPipelineColorBlendAttachmentState blendState(MTLRenderPipelineColorAttachmentD
 static_assert(int(MTLBlendOperationAdd) == VK_BLEND_OP_ADD && int(MTLBlendOperationReverseSubtract) == VK_BLEND_OP_REVERSE_SUBTRACT &&
               int(MTLBlendOperationMin) == VK_BLEND_OP_MIN && int(MTLBlendOperationMax) == VK_BLEND_OP_MAX);
 
+// Union over blending attachments with writes. RGB factors alone cannot tell us pixel opacity.
+uint32_t blendKind(const VkPipelineColorBlendAttachmentState &s) {
+    enum : uint32_t { Premultiplied = 1, Straight = 2, Replace = 4, Additive = 8, Other = 16, AlphaOnly = 32 };
+    if (!s.blendEnable) return 0;
+    if (!(s.colorWriteMask & (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT))) return AlphaOnly;
+    if (s.colorBlendOp != VK_BLEND_OP_ADD) return Other;
+    if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+        if (s.srcColorBlendFactor == VK_BLEND_FACTOR_ONE) return Premultiplied;
+        if (s.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA) return Straight;
+    }
+    if (s.srcColorBlendFactor == VK_BLEND_FACTOR_ONE) {
+        if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO) return Replace;
+        if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ONE) return Additive;
+    }
+    return Other;
+}
+
 VkLogicOp logicOp(MTLLogicOperation operation) {
     static constexpr VkLogicOp all[] = {
         VK_LOGIC_OP_CLEAR, VK_LOGIC_OP_SET, VK_LOGIC_OP_COPY, VK_LOGIC_OP_COPY_INVERTED, VK_LOGIC_OP_NO_OP, VK_LOGIC_OP_INVERT,
@@ -241,7 +258,7 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     for (unsigned i = 0; i < 8 && fragment; i++) {
         const shader::CompiledStage &compiled = fragment->_compiled;
         const bool writes = compiled.writesAttachments >> i & 1 && descriptor.colorAttachments[i].writeMask != MTLColorWriteMaskNone;
-        if (writes && !descriptor.logicOperationEnabled && blendState(descriptor.colorAttachments[i]).blendEnable) _blends = true;
+        if (writes && !descriptor.logicOperationEnabled) _blendKinds |= blendKind(blendState(descriptor.colorAttachments[i]));
         if (writes || compiled.readsAttachments >> i & 1) _usedColors |= 1 << i;
     }
     _factorStep = descriptor.tessellationFactorStepFunction;

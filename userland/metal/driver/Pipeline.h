@@ -31,7 +31,8 @@ struct VertexBuffers {
     MTLTessellationFactorStepFunction _factorStep;
     bool _scalesFactors;
     float _mostFactor;
-    bool _fetches, _blends;
+    bool _fetches;
+    uint32_t _blendKinds;
     uint8_t _usedColors;                               // the colour attachments its fragments read or may write
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device

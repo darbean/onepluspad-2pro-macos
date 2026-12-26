@@ -771,8 +771,13 @@ static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
         beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
         for (auto &child : children) {
             child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
+            const uint32_t base = &child == children ? 1 : 2;
             for (unsigned i = 0; i < 3; ++i) {
-                traceDraw(child, capacity, !i, !i);
+                const uint64_t pixels = (uint64_t(base) << 32) + i;
+                if (i && base == 1)
+                    traceDraw(child, capacity, 0, 0, 0, pixels, i == 1);
+                else
+                    traceDraw(child, capacity, i ? 8u << i : base, 1u << i, i ? uint64_t(1) << (60 + i) : 0, pixels, i == 1);
                 draw(child, i ? fetch : plain, {1024, 1024}, i);
             }
             CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
@@ -784,9 +789,20 @@ static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
         if (tight) CHECK(tiles == r.tiles && r.count == capacity - 1);
         tiles = r.tiles;
         CHECK(run(queue, buffer));
-        const uint8_t kinds[] = {6, 8, 1, 6, 8, 1};
+        const uint8_t kinds[] = {6, 8, 1, 6, 8, 7};
         const unsigned atRun[] = {0, 1, 1, 3, 4, 4};
         CHECK(std::equal(r.kinds.begin(), r.kinds.end(), kinds));
+        CHECK(r.work.size() == r.kinds.size());
+        for (unsigned j = 0; j < r.work.size(); j += 3) {
+            const uint32_t base = j == 0 ? 1 : 2;
+            const auto &first = r.work[j], &flush = r.work[j + 1], &both = r.work[j + 2];
+            CHECK(first.pixels == uint64_t(base) << 32 && first.draws == 1 && !first.full);
+            CHECK(!first.prior && first.sources == base && first.blends == 1);
+            CHECK(!flush.draws && !flush.full && !flush.pixels && !flush.prior && !flush.sources && !flush.blends);
+            CHECK(both.draws == 2 && both.full == 1 && both.pixels == (uint64_t(base) << 33) + 3);
+            if (base == 1) CHECK(!both.prior && !both.sources && !both.blends);
+            else CHECK(both.prior == uint64_t(3) << 61 && both.sources == 48 && both.blends == 6);
+        }
         checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {atRun, r.kinds.size()});
         recycle(device, buffer);
         for (auto child : children) recycle(device, child);

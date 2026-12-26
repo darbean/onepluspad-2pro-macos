@@ -35,10 +35,11 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
     return commands;
 }
 
-void traceDraw(VkCommandBuffer commands, uint32_t slots, bool texture, bool blend) {
+void traceDraw(VkCommandBuffer commands, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full) {
     auto *cmd = tu_cmd_buffer_from_handle(commands);
     cmd->draw_limit = slots;
-    cmd->draw_tag = (texture << 1) | (blend << 2);      // Turnip supplies the attachment read bit.
+    cmd->draw_tag = ((sources != 0) << 1) | ((blends != 0) << 2);   // Turnip supplies the attachment read bit.
+    cmd->draw_work = {pixels, prior, 1, full, sources, blends};
 }
 
 RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) {
@@ -47,7 +48,12 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
     // EndRendering releases the pass storage. Only GMEM reports emitted runs.
     if (const auto *t = cmd->draw_trace) {
         result.kinds.reserve(t->count);
-        for (uint32_t i = 0; i < t->count; ++i) result.kinds.push_back(t->cuts[i].kind);
+        result.work.reserve(t->count);
+        for (uint32_t i = 0; i < t->count; ++i) {
+            const auto &w = t->cuts[i].work;
+            result.kinds.push_back(t->cuts[i].kind);
+            result.work.push_back({w.pixels, w.prior, w.draws, w.full, w.sources, w.blends});
+        }
     }
     cmd->phase_runs = 0;
     cmd->last_render_mode = nullptr;
@@ -66,6 +72,7 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
     result.tiles = cmd->phase_tiles;
     result.overflow = cmd->phase_overflow;
     result.kinds.resize(cmd->phase_runs);
+    result.work.resize(cmd->phase_runs);
     return result;
 }
 

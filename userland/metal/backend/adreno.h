@@ -86,13 +86,18 @@ struct RenderQueries {
     uint32_t first = 0;
     bool split = false;
 };
+struct DrawWork {
+    uint64_t pixels, prior;
+    uint32_t draws, full, sources, blends;
+};
 struct RenderDecision {
     const char *mode, *reason;
     uint32_t first, count, tiles;
     bool overflow;
     std::vector<uint8_t> kinds;
+    std::vector<DrawWork> work;                        // one per emitted run, empty work for flushes
 };
-void traceDraw(VkCommandBuffer, uint32_t slots, bool texture, bool blend);
+void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full);
 RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {});  // vkCmdEndRendering with Turnip's actual choice
 
 struct Dispatch {
