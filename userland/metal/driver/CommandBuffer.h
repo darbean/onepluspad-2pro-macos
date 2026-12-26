@@ -42,6 +42,7 @@ struct Segment {
     NSError *_Nullable _failure;                       // the first thing that could not be encoded; none of the work runs
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
     bool _traceFrame, _traceStages;
+    uint32_t _drawSlots;
     std::unique_ptr<FrameStores> _frameStores;
     uint64_t _passPixels, _submitStart, _firstJob;
     uint32_t _passes, _targetWidth, _targetHeight, _contributors, _batchIndex;

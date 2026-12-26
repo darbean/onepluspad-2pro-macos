@@ -180,6 +180,16 @@ void renderPhases() {
         p.decode(7, 40, marks, 1, 0, true) || p.decode(7, 40, marks, 0, 0, false)) failures++;
     const uint64_t tied[] = {UINT64_MAX, UINT64_MAX};
     if (!p.decode(0, UINT64_MAX, tied, 2, 0, false) || p.setup != UINT64_MAX || p.body || p.tail) failures++;
+
+    const uint8_t runs[] = {6, 8, 1};
+    const uint64_t split[] = {10, 12, 14, 16, 17, 22, 23, 27, 27, 29, 30, 32, 35};
+    if (!p.decode(7, 40, split, 13, 2, true, runs) || p.setup != 3 || p.prepare != 6 ||
+        p.lead != 2 || p.run[6] != 4 || p.run[8] != 2 || p.run[1] != 7 || p.entries != 1 ||
+        p.body != 15 || p.tileEnd != 4 || p.tail != 5) failures++;
+    const uint8_t bad[] = {6, 9, 1};
+    if (p.decode(7, 40, split, 13, 2, true, bad) || p.decode(7, 40, split, 12, 2, true, runs) ||
+        p.decode(7, 40, split, 2, 0, false, runs) || p.decode(7, 40, split, 13, UINT32_MAX, true, runs)) failures++;
+    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6]) failures++;
 }
 
 void sampledScissors() {

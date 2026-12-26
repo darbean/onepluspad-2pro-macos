@@ -125,8 +125,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     _openStage = Timestamps::none;
     if (_traceStages) _frameStores = std::make_unique<FrameStores>();
     _upkeep.begin(device);
-    // Interleave stage-only controls, coarse boundaries and detailed tile markers. Each marker drains the GPU.
-    if (_traceStages) _phaseArm = arc4random_uniform(3);
+    // Interleave stage-only controls, loop, tile and draw-run markers. Each marker drains the GPU.
+    if (_traceStages) _phaseArm = arc4random_uniform(4);
     if (_phaseArm && device->_gpu->hostQueryReset) {
         const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * Timestamps::pairs};
@@ -134,7 +134,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         if (vkCreateQueryPool(device->_gpu->handle, &info, nullptr, &pool) == VK_SUCCESS) {
             _upkeep.retain(pool);
             vkResetQueryPool(device->_gpu->handle, pool, 0, info.queryCount);
-            _phases = {pool, 0, _phaseArm == 2};
+            _phases = {pool, 0, _phaseArm >= 2};
+            if (_phaseArm == 3) _drawSlots = info.queryCount;
         }
     }
     _times = Timestamps::none;
@@ -194,12 +195,19 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
             const bool valid = r.mode && r.count && !r.overflow &&
                 vkGetQueryPoolResults(_device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
                                       marks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed);
+                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed, r.kinds);
             os_log_debug(frameLog(), "ErhaiPhase q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
                          "n=%{public}u arm=%{public}u tiles=%{public}u count=%{public}u overflow=%{public}u valid=%{public}u "
                          "setup=%{public}llu prepare=%{public}llu body=%{public}llu tileEnd=%{public}llu tail=%{public}llu",
                          identity, _value, _batchIndex, _submitStart, ordinal, _phaseArm, r.tiles, r.count,
                          unsigned(r.overflow), unsigned(valid), p.setup, p.prepare, p.body, p.tileEnd, p.tail);
+            if (_drawSlots && detailed)
+                os_log_debug(frameLog(), "ErhaiDraw q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
+                             "n=%{public}u runs=%{public}u entries=%{public}u lead=%{public}llu flush=%{public}llu "
+                             "m0=%{public}llu m1=%{public}llu m2=%{public}llu m3=%{public}llu "
+                             "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu",
+                             identity, _value, _batchIndex, _submitStart, ordinal, unsigned(r.kinds.size()), p.entries, p.lead, p.run[8],
+                             p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7]);
         }
         os_log_debug(frameLog(), "ErhaiStage q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
                      "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "

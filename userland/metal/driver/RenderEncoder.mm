@@ -422,6 +422,7 @@ STAGE(Fragment, _fragment)
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
     }
     if (_owner->_traceStages) {
+        if (_owner->_drawSlots) adreno::traceDraw(_commands, _owner->_drawSlots, _textured, _blends);
         _part->coverage.draw(_scissors, _viewports, _pass->width(), _pass->height(), _fetches, _blends, _textured);
         ++_part->drawCount;
         _part->fetches += _fetches;

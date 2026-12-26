@@ -5,6 +5,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <span>
+#include <vector>
 #include "../shader_abi.h"
 #include "coded_rows.h"
 
@@ -89,7 +90,9 @@ struct RenderDecision {
     const char *mode, *reason;
     uint32_t first, count, tiles;
     bool overflow;
+    std::vector<uint8_t> kinds;
 };
+void traceDraw(VkCommandBuffer, uint32_t slots, bool texture, bool blend);
 RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {});  // vkCmdEndRendering with Turnip's actual choice
 
 struct Dispatch {

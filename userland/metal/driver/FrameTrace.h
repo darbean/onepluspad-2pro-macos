@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
+#include <span>
 #include <unordered_map>
 
 // GPU ticks. Coarse samples put the entire loop in body. Detailed GMEM samples split each emitted tile
@@ -8,8 +9,16 @@
 struct RenderPhases {
     uint64_t setup = 0, prepare = 0, body = 0, tileEnd = 0, tail = 0;
 
-    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed) {
-        if (detailed ? (!tiles || count != 1 + 3ull * tiles) : count != 2) return false;
+    // Before the first run are loads, clears and initial state. Bits 0/1/2 indicate attachment read,
+    // texture binding and blending. Bucket 8 includes all flushes on entry after a timestamp's idle wait.
+    uint64_t lead = 0, run[9] = {};
+    uint32_t entries = 0;
+
+    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
+                std::span<const uint8_t> kinds = {}) {
+        const uint64_t step = 3 + kinds.size();
+        if (detailed ? (!tiles || count != 1 + step * tiles) : (count != 2 || !kinds.empty())) return false;
+        for (auto k : kinds) if (k > 8) return false;
         if (marks[0] < begin || marks[count - 1] > end) return false;
         for (uint32_t i = 1; i < count; ++i)
             if (marks[i] < marks[i - 1]) return false;
@@ -17,10 +26,17 @@ struct RenderPhases {
         setup = marks[0] - begin;
         tail = end - marks[count - 1];
         if (detailed) {
-            for (uint32_t i = 1; i < count; i += 3) {
+            for (auto k : kinds) entries += k == 8;
+            for (uint32_t i = 1; i < count; i += step) {
                 prepare += marks[i] - marks[i - 1];
-                body += marks[i + 1] - marks[i];
-                tileEnd += marks[i + 2] - marks[i + 1];
+                if (!kinds.empty()) lead += marks[i + 1] - marks[i];
+                uint32_t j = i + 1;
+                for (auto k : kinds) {
+                    run[k] += marks[j + 1] - marks[j];
+                    ++j;
+                }
+                body += marks[j] - marks[i];
+                tileEnd += marks[j + 1] - marks[j];
             }
         } else {
             body = marks[1] - marks[0];

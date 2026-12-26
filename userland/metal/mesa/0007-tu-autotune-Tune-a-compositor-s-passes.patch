@@ -16,6 +16,7 @@ one frame to the next:
 Keep the actual choice and its static reason for the Darwin backend at
 the same point where Turnip reports them to u_trace. Let sampled primary
 passes timestamp the tile loop and its draw IB in execution order.
+Optionally split GMEM calls at recorded draw and ordered flush boundaries.
 
 The first is HuJK's and the last Thxsry's.
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12
@@ -23,11 +24,11 @@ Origin: https://github.com/Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- src/freedreno/vulkan/tu_autotune.cc   |   34 +++++++++++++++++++++++++--
- src/freedreno/vulkan/tu_cmd_buffer.cc |   24 +++++++++++++++++++
- src/freedreno/vulkan/tu_cmd_buffer.h  |    7 ++++++
- src/freedreno/vulkan/tu_query_pool.cc |   41 +++++++++++++++++++++++++--------
- 4 files changed, 93 insertions(+), 13 deletions(-)
+ src/freedreno/vulkan/tu_autotune.cc   |   34 ++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  134 +++++++++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |   19 +++++
+ src/freedreno/vulkan/tu_query_pool.cc |   41 ++++++++--
+ 4 files changed, 213 insertions(+), 15 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
 index ce8927f..cc70df2 100644
@@ -95,7 +96,7 @@ index ce8927f..cc70df2 100644
  
     if (!enabled)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index a774fe9..22169ae 100644
+index a774fe9..d369c5b 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -3246,4 +3246,7 @@
@@ -106,61 +107,179 @@ index a774fe9..22169ae 100644
 +
     if (!u_trace_enabled(&cmd->device->trace_context))
        return;
-@@ -3972,4 +3975,6 @@
+@@ -3964,4 +3967,80 @@
+ }
+
++static struct tu_draw_trace *
++tu_get_draw_trace(struct tu_cmd_buffer *cmd, uint32_t extra, uint32_t limit)
++{
++   if (!cmd->draw_trace && cmd->patchpoints_ctx)
++      cmd->draw_trace = rzalloc(cmd->patchpoints_ctx, struct tu_draw_trace);
++   auto *t = cmd->draw_trace;
++   if (!t || t->count + extra > limit || cmd->draw_cs.cond_stack_depth)
++      return nullptr;
++   if (t->count + extra > t->capacity) {
++      uint32_t size = MIN2(limit, MAX2(2 * t->capacity, t->count + extra));
++      auto *cuts = reralloc(t, t->cuts, struct tu_draw_cut, size);
++      if (!cuts)
++         return nullptr;
++      t->cuts = cuts;
++      t->capacity = size;
++   }
++   return t;
++}
++
++/* No packets in the secondary, even if binning will replay it. */
++static void
++tu_note_run(struct tu_draw_trace *t, struct tu_cs *cs, uint32_t kind)
++{
++   if (!t->count || t->cuts[t->count - 1].kind != kind)
++      t->cuts[t->count++] = {cs->entry_count, tu_cs_get_size(cs) * 4, kind};
++}
++
++static uint32_t
++tu_count_runs(struct tu_cmd_buffer *cmd, const struct tu_vsc_config *vsc)
++{
++   const struct tu_draw_trace *t = cmd->draw_trace;
++   if (!t || !t->count || t->draws != cmd->state.rp.drawcall_count)
++      return 0;
++
++   /* The full grid bounds even a partial render or merged tiles. */
++   VK_FROM_HANDLE(tu_query_pool, pool, cmd->phase_pool);
++   uint64_t tiles = (uint64_t) vsc->tile_count.width * vsc->tile_count.height;
++   if (cmd->phase_next >= pool->size ||
++       tiles > (pool->size - cmd->phase_next - 1) / (3 + t->count))
++      return 0;
++
++   for (uint32_t i = 0; i < t->count; i++) {
++      const auto &c = t->cuts[i];
++      if (c.entry >= cmd->draw_cs.entry_count ||
++          c.offset > cmd->draw_cs.entries[c.entry].size ||
++          (i && (c.entry < t->cuts[i - 1].entry ||
++                 (c.entry == t->cuts[i - 1].entry && c.offset < t->cuts[i - 1].offset))))
++         return 0;
++   }
++   return t->count;
++}
++
++template <chip CHIP>
++static void
++tu_emit_draw_runs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
++{
++   uint32_t next = 0;
++   for (uint32_t i = 0; i < cmd->draw_cs.entry_count; i++) {
++      const auto &entry = cmd->draw_cs.entries[i];
++      uint32_t start = 0;
++      while (next < cmd->phase_runs && cmd->draw_trace->cuts[next].entry == i) {
++         uint32_t end = cmd->draw_trace->cuts[next++].offset;
++         if (end > start) {
++            struct tu_cs_entry part = {entry.bo, end - start, entry.offset + start};
++            tu_cs_emit_ib(cs, &part);
++         }
++         tu_render_mark<CHIP>(cmd);
++         start = end;
++      }
++      if (entry.size > start) {
++         struct tu_cs_entry part = {entry.bo, entry.size - start, entry.offset + start};
++         tu_cs_emit_ib(cs, &part);
++      }
++   }
++}
++
+ template <chip CHIP>
+ static void
+@@ -3972,4 +4051,6 @@
                  const struct tu_vsc_config *vsc)
  {
 +   if (cmd->phase_pool)
 +      cmd->phase_tiles++;
     uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
     tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
-@@ -3986,7 +3991,11 @@
+@@ -3986,7 +4067,14 @@
        tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 
 +   if (cmd->phase_pool && cmd->phase_split)
 +      tu_render_mark<CHIP>(cmd);
     tu_occlusion_query_draws_begin<CHIP>(cmd, cs);
-    tu_cs_emit_call(cs, &cmd->draw_cs);
+-   tu_cs_emit_call(cs, &cmd->draw_cs);
++   if (cmd->phase_runs)
++      tu_emit_draw_runs<CHIP>(cmd, cs);
++   else
++      tu_cs_emit_call(cs, &cmd->draw_cs);
     tu_occlusion_query_draws_end<CHIP>(cmd, cs);
 +   if (cmd->phase_pool && cmd->phase_split)
 +      tu_render_mark<CHIP>(cmd);
 
     if (cmd->state.prim_generated_query_running_before_rp)
-@@ -4025,4 +4034,6 @@
+@@ -4025,4 +4113,6 @@
 
     trace_end_draw_ib_gmem(&cmd->trace, &cmd->cs);
 +   if (cmd->phase_pool && cmd->phase_split)
 +      tu_render_mark<CHIP>(cmd);
  }
 
-@@ -4223,4 +4234,6 @@
+@@ -4223,4 +4313,7 @@
 
     tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
++   cmd->phase_runs = cmd->phase_pool && cmd->phase_split ? tu_count_runs(cmd, vsc) : 0;
 +   if (cmd->phase_pool)
 +      tu_render_mark<CHIP>(cmd);
 
  #ifdef HAVE_PERFETTO
-@@ -4287,4 +4300,6 @@
+@@ -4287,4 +4380,6 @@
     }
 
 +   if (cmd->phase_pool && !cmd->phase_split)
 +      tu_render_mark<CHIP>(cmd);
     tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
 
-@@ -4337,4 +4352,6 @@
+@@ -4337,4 +4432,6 @@
 
     tu6_sysmem_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx);
 +   if (cmd->phase_pool)
 +      tu_render_mark<CHIP>(cmd);
 
     trace_start_draw_ib_sysmem(&cmd->trace, &cmd->cs, cmd);
-@@ -4346,4 +4363,6 @@
+@@ -4346,4 +4443,6 @@
     trace_end_draw_ib_sysmem(&cmd->trace, &cmd->cs);
 
 +   if (cmd->phase_pool)
 +      tu_render_mark<CHIP>(cmd);
     tu6_sysmem_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
 
-@@ -8902,4 +8921,9 @@
+@@ -4380,4 +4479,6 @@
+ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+ {
++   cmd_buffer->draw_trace = NULL;
++   cmd_buffer->draw_limit = 0;
+    /* discard draw_cs and draw_epilogue_cs entries now that the tiles are
+       rendered */
+@@ -4701,4 +4802,6 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
++   cmd_buffer->draw_trace = NULL;
++   cmd_buffer->draw_limit = 0;
+    VkResult result = tu_cmd_buffer_begin(cmd_buffer, pBeginInfo);
+    if (result != VK_SUCCESS)
+@@ -6717,4 +6820,17 @@
+             vk_command_buffer_set_error(&cmd->vk, result);
+             break;
++         }
++
++         if (secondary->draw_trace) {
++            const auto *src = secondary->draw_trace;
++            if (auto *dst = tu_get_draw_trace(cmd, src->count, secondary->draw_limit)) {
++               /* The append can first close a partial primary entry. */
++               uint32_t base = cmd->draw_cs.entry_count - secondary->draw_cs.entry_count;
++               for (uint32_t j = 0; j < src->count; j++) {
++                  dst->cuts[dst->count] = src->cuts[j];
++                  dst->cuts[dst->count++].entry += base;
++               }
++               dst->draws += src->draws;
++            }
+          }
+
+@@ -8902,4 +9018,9 @@
        cmd->state.bandwidth.color_bandwidth_per_sample;
 
 +   /* A shader that reads the attachments back moves them once more. */
@@ -170,25 +289,58 @@ index a774fe9..22169ae 100644
 +
     /* add depth memory bandwidth cost */
     const uint32_t depth_bandwidth = cmd->state.bandwidth.depth_cpp_per_sample;
+@@ -8921,5 +9042,9 @@
+       cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
+    /* Overlapping primitives take turns only with others in raster order. */
+-   if (reads_attachments && !rp->last_draw_ordered)
++   const bool entering = reads_attachments && !rp->last_draw_ordered;
++   auto *trace = cmd->draw_limit ? tu_get_draw_trace(cmd, entering ? 2 : 1, cmd->draw_limit) : nullptr;
++   if (trace)
++      tu_note_run(trace, cs, entering ? 8 : cmd->draw_tag | reads_attachments);
++   if (entering)
+       cmd->state.renderpass_cache.flush_bits |=
+          TU_CMD_FLAG_CACHE_INVALIDATE_GMEM | TU_CMD_FLAG_SUBPASS_SLICE_FENCE;
+@@ -8927,4 +9052,9 @@
+
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
++   if (trace) {
++      if (entering)
++         tu_note_run(trace, cs, cmd->draw_tag | reads_attachments);
++      trace->draws++;
++   }
+
+    if (reads_attachments)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index a113e43..a5947fc 100644
+index a113e43..bb87c22 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -716,4 +716,7 @@
+@@ -716,4 +716,17 @@
  };
 
 +template <chip CHIP>
 +void tu_render_mark(struct tu_cmd_buffer *cmd);
 +
++/* Packet boundaries in draw_cs. Only allocated for sampled render passes. */
++struct tu_draw_cut {
++   uint32_t entry, offset, kind;
++};
++
++struct tu_draw_trace {
++   uint32_t draws, count, capacity;
++   struct tu_draw_cut *cuts;
++};
++
  struct tu_cmd_buffer
  {
-@@ -723,4 +726,8 @@
+@@ -723,4 +736,10 @@
 
     struct u_trace_iterator trace_renderpass_start;
 +   const char *last_render_mode, *last_render_reason;
 +   VkQueryPool phase_pool;
 +   uint32_t phase_next, phase_tiles;
 +   bool phase_split, phase_overflow;
++   struct tu_draw_trace *draw_trace;
++   uint32_t draw_limit, draw_tag, phase_runs;
     struct u_trace trace, rp_trace;
 
 diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
