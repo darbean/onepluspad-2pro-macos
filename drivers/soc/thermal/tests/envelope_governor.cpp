@@ -642,6 +642,42 @@ extern "C" void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak)
     registered_callbacks::reportMemory(user, average, peak);
 }
 
+void testSharedGuard()
+{
+    using namespace sm8750thermal::joint;
+    Sensors s{};
+    for (auto &v : s.value) v = {30000, 10000};
+    Guard g{};
+    auto poll = [&](uint64_t ms, bool charge, bool busy) {
+        g.update(s, s.invalid(ms), ms, charge, busy);
+    };
+    s.value[Skin].mc = 57000;
+    poll(10000,false,true);
+    CHECK(!g.steps);
+    poll(11000,false,true);
+    CHECK(g.steps == 1);
+    s.value[BatteryPlug].mc = 61754;
+    s.value[Pm].stamp = 0;
+    poll(11100,true,true);
+    CHECK(g.steps == 2 && (g.source & (1u<<BatteryPlug)));
+    poll(13000,false,false); // stale input cannot prove cooling
+    CHECK(g.steps == 2);
+    for (auto &v : s.value) v = {30000, 13000};
+    s.value[BatteryPlug].mc = 53000;
+    poll(13000,false,false);
+    CHECK(g.steps == 2);
+    s.value[BatteryPlug].mc = 47999;
+    poll(13100,false,false);
+    CHECK(g.steps == 1);
+    poll(14100,false,false);
+    CHECK(!g.steps);
+    s.value[Pack].mc = 40000;
+    poll(14200,false,true);
+    CHECK(!g.steps);
+    poll(14300,true,true);
+    CHECK(g.steps == 1);
+}
+
 void testJointBudget()
 {
     using namespace sm8750thermal;
@@ -751,6 +787,7 @@ static void testShortDemand()
 
 int main()
 {
+    testSharedGuard();
     testJointBudget();
     testShortDemand();
     using namespace sm8750thermal;

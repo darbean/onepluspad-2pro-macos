@@ -313,6 +313,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("ConnectorStatusKnown", false); flag("AdapterContractKnown", false);
     number("ChannelGeneration", epoch); number("ChargerGeneration", pd);
     runtime.service->removeProperty("PackThermalSample");
+    runtime.service->removeProperty("PackCurrentSample");
     number("BatteryFieldsValid", 0, 64);
     clearMeasurements(); connector(uptimeMs());
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
@@ -437,6 +438,10 @@ static void sample(uint64_t now) {
         b.value[PbmTemperature] > 0 && b.value[PbmTemperature] <= 7000)
         number("PackThermalSample", (session.readAt[PbmTemperature] << 16) | uint16_t(b.value[PbmTemperature]), 64);
     else runtime.service->removeProperty("PackThermalSample");
+    // The sign of measured pack current, independent of cable detection.
+    if (valid && pagani_bm_has(&b, PbmCurrent) && b.value[PbmCurrent] != INT32_MIN && session.readAt[PbmCurrent])
+        number("PackCurrentSample", (session.readAt[PbmCurrent] << 1) | uint64_t(b.value[PbmCurrent] < 0), 64);
+    else runtime.service->removeProperty("PackCurrentSample");
     flag("TelemetryValid", valid);
     number("LastRefreshUptimeMS", now, 64);
     if (valid) {

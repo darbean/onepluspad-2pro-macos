@@ -22,6 +22,47 @@ struct Sensors {
     }
 };
 inline int higher(int a, int b) { return a > b ? a : b; }
+// Shared backstop, independent of the predictive allocator. Same reference
+// points as Budget, but one failed channel cannot mask a hot neighbour.
+struct Guard {
+    unsigned steps = 0, source = 0, upper = 0;
+    uint64_t changed = 0, firstHot = 0;
+    void update(const Sensors &s, unsigned invalid, uint64_t now, bool charging, bool sustained) {
+        constexpr int trip[Count] = {60000,60000,60000,80000,80000,57000,60000,42000,50000,50000};
+        unsigned hot = 0, severe = 0, warm = 0, nearUpper = 0, chargeHold = 0;
+        for (unsigned i = 0; i < Count; ++i) {
+            const unsigned bit = 1u << i;
+            if (invalid & bit) continue;
+            const int margin = s.value[i].mc - trip[i];
+            if (margin >= -4000) chargeHold |= bit;
+            if (margin >= -2000) warm |= bit;
+            if (margin >= 0) hot |= bit;
+            if (margin >= 3000) nearUpper |= bit;
+            if (margin >= 5000) severe |= bit;
+        }
+        // Under net charge use the existing 2 C recovery band as an
+        // earlier warning on the battery, connectors and pump MOS.
+        const unsigned path = (1u<<Pack)|(1u<<Usb)|(1u<<BatteryPlug)|(1u<<Mos);
+        if (charging) {
+            hot |= warm & path;
+            warm |= chargeHold & path;
+        }
+        source = hot | (source & (invalid | warm));
+        upper = severe | (upper & (invalid | nearUpper));
+        if (!source) firstHot = 0;
+        else if (!firstHot || now < firstHot) firstHot = now;
+        // Let sustained work finish a short board-only excursion. A hot
+        // power path or the upper band never waits for load confirmation.
+        const bool hold = sustained && !steps && !upper && !(source & (path|(1u<<Pmk)|(1u<<Pm))) &&
+                          now-firstHot < 1000;
+        const unsigned want = upper ? 2 : source && !hold ? 1 : 0;
+        if (want > steps) { steps = want; changed = now; }
+        else if (want < steps && now >= changed && now-changed >= 1000) {
+            --steps;
+            changed = now;
+        }
+    }
+};
 constexpr unsigned gpuThreshold = 700;
 // The sample and poll clocks are asynchronous. Require enough measured
 // time to cover the demand threshold even if every measured cycle was busy.

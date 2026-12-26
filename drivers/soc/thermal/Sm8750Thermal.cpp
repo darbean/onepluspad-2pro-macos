@@ -233,6 +233,9 @@ class Sm8750Thermal : public IOService {
     unsigned policy = 0, epoch = 0;
     joint::Sensors sensors{};
     joint::Budget budget{};
+    joint::Guard guard{};
+    uint64_t currentSample = 0, guardPoll = 0;
+    unsigned guardRun = 0;
     static_assert(probeCount == unsigned(joint::Skin), "joint input layout");
     void updateBudget(bool due, uint64_t now, unsigned gpuLevels);
     void sampleProbe(bool due);
@@ -400,7 +403,7 @@ void Sm8750Thermal::initAdc() {
 
 // Optional telemetry runs after the charging checks, one channel per XO poll.
 void Sm8750Thermal::sampleProbe(bool due) {
-    const bool on = adcReady && (policy == 4 || __atomic_load_n(&extraSensors, __ATOMIC_RELAXED));
+    const bool on = adcReady && (policy >= 3 || __atomic_load_n(&extraSensors, __ATOMIC_RELAXED));
     char key[48];
     if (!on && probing) {
         for (const auto &c : adc::probes) {
@@ -655,10 +658,14 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
 
 // The battery driver publishes the actual reply time with the value in one property.
 // Read on the slow ADC cadence without taking the power driver's lock.
-static joint::Reading packReading() {
+static joint::Reading packReading(uint64_t &current) {
     auto *matching = IOService::serviceMatching("ErhaiPower");
     auto *service = matching ? IOService::copyMatchingService(matching) : nullptr;
     OSSafeReleaseNULL(matching);
+    OSObject *flow = service ? service->copyProperty("PackCurrentSample") : nullptr;
+    auto *sample = OSDynamicCast(OSNumber, flow);
+    current = sample ? sample->unsigned64BitValue() : 0;
+    OSSafeReleaseNULL(flow);
     OSObject *object = service ? service->copyProperty("PackThermalSample") : nullptr;
     OSSafeReleaseNULL(service);
     auto *number = OSDynamicCast(OSNumber, object);
@@ -676,16 +683,16 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
     const unsigned gpu = erhai_gpu_feedback(policy, &misses, &quiet, &reachable, &times);
     const unsigned cpu = policy ? tracker.peakWall(schedState.domainMask[1], now) * 1000 / governor::kSlotOne : 0;
     const uint64_t ms = nowUs(nullptr)/1000;
-    if (policy == 4 && due) {
-        sensors.value[joint::Pack] = packReading();
+    if (policy >= 3 && due) {
+        sensors.value[joint::Pack] = packReading(currentSample);
         for (unsigned i = joint::Usb; i <= joint::BatteryPlug; ++i) {
             auto &r = sensors.value[i];
             if (sm8750_thermal_connector(i == joint::Usb ? "usb-connector" : "battery-connector",
                                          &r.mc, &r.stamp)) r = {};
         }
     }
-    unsigned invalid = policy == 4 ? sensors.invalid(nowUs(nullptr)/1000) : 0;
-    if (policy == 4 && (!adcReady || !gpuLevels)) invalid |= 1u << 10;
+    unsigned invalid = policy >= 3 ? sensors.invalid(nowUs(nullptr)/1000) : 0;
+    if (policy >= 3 && (!adcReady || !gpuLevels)) invalid |= 1u << 10;
     const unsigned perf = tracker.occupancy(schedState.domainMask[0], now);
     const unsigned prime = tracker.occupancy(schedState.domainMask[1], now);
     occupancy[0] = perf;
@@ -705,6 +712,23 @@ void Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
         removeProperty("joint-gpu-duty-permille");
         removeProperty("joint-gpu-window");
         removeProperty("joint-activity");
+    }
+    if (policy >= 3) {
+        const uint64_t stamp = currentSample >> 1;
+        const bool fresh = stamp && ms >= stamp && ms-stamp <= 10000;
+        const bool charging = fresh && (currentSample & 1);
+        const uint64_t elapsed = guardPoll && ms > guardPoll ? ms-guardPoll : 0;
+        const bool busy = perf >= 800 || prime >= 800 || joint::gpuDuty(times, elapsed) >= joint::gpuThreshold;
+        guardRun = !busy || !elapsed || elapsed > 350 ? 0 : guardRun < 3 ? guardRun+1 : 3;
+        guardPoll = ms;
+        guard.update(sensors, invalid, ms, charging, guardRun == 3);
+        const uint64_t state[] = {guard.steps, guard.source, fresh ? uint64_t(charging) : 2u};
+        setArray(this, "joint-guard", state, 3);
+    } else {
+        guard = {};
+        currentSample = guardPoll = 0;
+        guardRun = 0;
+        removeProperty("joint-guard");
     }
     setProperty("joint-effective-mode", invalid ? 3u : policy, 32);
     setProperty("joint-invalid-mask", invalid, 32);
@@ -838,7 +862,8 @@ void Sm8750Thermal::poll() {
         if (!domains[d].count) continue;
         const unsigned state = zones.cdev[d].state;
         unsigned level = envelope::cpuCeilingLevel(domains[d], state);
-        const unsigned steps = d ? budget.cpuSteps : budget.perfSteps;
+        const unsigned allocated = d ? budget.cpuSteps : budget.perfSteps;
+        const unsigned steps = guard.steps > allocated ? guard.steps : allocated;
         if (steps < domains[d].count) {
             const unsigned trial = domains[d].count - 1 - steps;
             if (trial < level) level = trial;
@@ -849,8 +874,9 @@ void Sm8750Thermal::poll() {
         if (pct < speedPct) speedPct = pct;
     }
     const unsigned gpuState = zones.cdev[envelope::kGpu].state;
+    const unsigned gpuSteps = guard.steps > budget.gpuSteps ? guard.steps : budget.gpuSteps;
     const uint32_t gpuCap = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount,
-        gpuState > budget.gpuSteps ? gpuState : budget.gpuSteps);
+        gpuState > gpuSteps ? gpuState : gpuSteps);
     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
     setProperty("gpu-cooling-state", gpuState, 32);
     setProperty("gpu-ceiling-khz", gpuCap, 32);
