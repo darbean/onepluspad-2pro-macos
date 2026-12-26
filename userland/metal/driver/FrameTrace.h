@@ -3,6 +3,32 @@
 #include <stdint.h>
 #include <unordered_map>
 
+// GPU ticks. Coarse samples put the entire loop in body. Detailed GMEM samples split each emitted tile
+// into preparation, the draw IB (including loads), and the rest of the tile (including stores and waits).
+struct RenderPhases {
+    uint64_t setup = 0, prepare = 0, body = 0, tileEnd = 0, tail = 0;
+
+    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed) {
+        if (detailed ? (!tiles || count != 1 + 3ull * tiles) : count != 2) return false;
+        if (marks[0] < begin || marks[count - 1] > end) return false;
+        for (uint32_t i = 1; i < count; ++i)
+            if (marks[i] < marks[i - 1]) return false;
+        *this = {};
+        setup = marks[0] - begin;
+        tail = end - marks[count - 1];
+        if (detailed) {
+            for (uint32_t i = 1; i < count; i += 3) {
+                prepare += marks[i] - marks[i - 1];
+                body += marks[i + 1] - marks[i];
+                tileEnd += marks[i + 2] - marks[i + 1];
+            }
+        } else {
+            body = marks[1] - marks[0];
+        }
+        return true;
+    }
+};
+
 // One bit per cell of an 8 x 8 grid over the render target. Scissors bound where fragments may land.
 // The encoder clamps each rectangle to the target before it gets here.
 struct ScissorCoverage {

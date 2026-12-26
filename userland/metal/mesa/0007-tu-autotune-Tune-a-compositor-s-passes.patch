@@ -14,7 +14,8 @@ one frame to the next:
   objects in every frame.
 
 Keep the actual choice and its static reason for the Darwin backend at
-the same point where Turnip reports them to u_trace.
+the same point where Turnip reports them to u_trace. Let sampled primary
+passes timestamp the tile loop and its draw IB in execution order.
 
 The first is HuJK's and the last Thxsry's.
 Origin: https://github.com/Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12
@@ -22,10 +23,11 @@ Origin: https://github.com/Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- src/freedreno/vulkan/tu_autotune.cc   | 34 ++++++++++++++++++++++++---
- src/freedreno/vulkan/tu_cmd_buffer.cc |  8 +++++++
- src/freedreno/vulkan/tu_cmd_buffer.h  |  1 +
- 3 files changed, 40 insertions(+), 3 deletions(-)
+ src/freedreno/vulkan/tu_autotune.cc   |   34 +++++++++++++++++++++++++--
+ src/freedreno/vulkan/tu_cmd_buffer.cc |   24 +++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.h  |    7 ++++++
+ src/freedreno/vulkan/tu_query_pool.cc |   41 +++++++++++++++++++++++++--------
+ 4 files changed, 93 insertions(+), 13 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
 index ce8927f..cc70df2 100644
@@ -93,19 +95,74 @@ index ce8927f..cc70df2 100644
  
     if (!enabled)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index eb8b5dd..789dac2 100644
+index a774fe9..22169ae 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -3247,2 +3247,5 @@ tu_trace_end_render_pass(struct tu_cmd_buffer *cmd, bool gmem,
+@@ -3246,4 +3246,7 @@
+                          struct tu_bin_layout_data *bin_info)
  {
 +   cmd->last_render_mode = gmem ? "gmem" : "sysmem";
 +   cmd->last_render_reason = cmd->state.rp.force_render_mode_reason;
 +
     if (!u_trace_enabled(&cmd->device->trace_context))
-@@ -8901,6 +8904,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
-    rp->drawcall_bandwidth_per_sample_sum +=
+       return;
+@@ -3972,4 +3975,6 @@
+                 const struct tu_vsc_config *vsc)
+ {
++   if (cmd->phase_pool)
++      cmd->phase_tiles++;
+    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
+    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
+@@ -3986,7 +3991,11 @@
+       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
+
++   if (cmd->phase_pool && cmd->phase_split)
++      tu_render_mark<CHIP>(cmd);
+    tu_occlusion_query_draws_begin<CHIP>(cmd, cs);
+    tu_cs_emit_call(cs, &cmd->draw_cs);
+    tu_occlusion_query_draws_end<CHIP>(cmd, cs);
++   if (cmd->phase_pool && cmd->phase_split)
++      tu_render_mark<CHIP>(cmd);
+
+    if (cmd->state.prim_generated_query_running_before_rp)
+@@ -4025,4 +4034,6 @@
+
+    trace_end_draw_ib_gmem(&cmd->trace, &cmd->cs);
++   if (cmd->phase_pool && cmd->phase_split)
++      tu_render_mark<CHIP>(cmd);
+ }
+
+@@ -4223,4 +4234,6 @@
+
+    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
++   if (cmd->phase_pool)
++      tu_render_mark<CHIP>(cmd);
+
+ #ifdef HAVE_PERFETTO
+@@ -4287,4 +4300,6 @@
+    }
+
++   if (cmd->phase_pool && !cmd->phase_split)
++      tu_render_mark<CHIP>(cmd);
+    tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
+
+@@ -4337,4 +4352,6 @@
+
+    tu6_sysmem_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx);
++   if (cmd->phase_pool)
++      tu_render_mark<CHIP>(cmd);
+
+    trace_start_draw_ib_sysmem(&cmd->trace, &cmd->cs, cmd);
+@@ -4346,4 +4363,6 @@
+    trace_end_draw_ib_sysmem(&cmd->trace, &cmd->cs);
+
++   if (cmd->phase_pool)
++      tu_render_mark<CHIP>(cmd);
+    tu6_sysmem_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
+
+@@ -8902,4 +8921,9 @@
        cmd->state.bandwidth.color_bandwidth_per_sample;
- 
+
 +   /* A shader that reads the attachments back moves them once more. */
 +   if (cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used)
 +      rp->drawcall_bandwidth_per_sample_sum +=
@@ -113,12 +170,79 @@ index eb8b5dd..789dac2 100644
 +
     /* add depth memory bandwidth cost */
     const uint32_t depth_bandwidth = cmd->state.bandwidth.depth_cpp_per_sample;
-    if (cmd->vk.dynamic_graphics_state.ds.depth.write_enable)
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index a113e43..f2d8e75 100644
+index a113e43..a5947fc 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -725,2 +725,3 @@ struct tu_cmd_buffer
+@@ -716,4 +716,7 @@
+ };
+
++template <chip CHIP>
++void tu_render_mark(struct tu_cmd_buffer *cmd);
++
+ struct tu_cmd_buffer
+ {
+@@ -723,4 +726,8 @@
+
     struct u_trace_iterator trace_renderpass_start;
 +   const char *last_render_mode, *last_render_reason;
++   VkQueryPool phase_pool;
++   uint32_t phase_next, phase_tiles;
++   bool phase_split, phase_overflow;
     struct u_trace trace, rp_trace;
+
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+index a982a57..61e0639 100644
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -2277,4 +2277,32 @@
+
+ template <chip CHIP>
++static void
++emit_timestamp_slot(struct tu_cs *cs, struct tu_cs *available_cs,
++                    struct tu_query_pool *pool, uint32_t query)
++{
++   cs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0), CP_ALWAYS_ON_COUNTER(CHIP));
++   tu_cs_emit_pkt7(available_cs, CP_MEM_WRITE, 4);
++   tu_cs_emit_qw(available_cs, query_available_iova(pool, query));
++   tu_cs_emit_qw(available_cs, 0x1);
++}
++
++/* The primary stream executes once. A timestamp in draw_cs would be
++ * overwritten by every tile, leaving only the last tile's result.
++ */
++template <chip CHIP>
++void
++tu_render_mark(struct tu_cmd_buffer *cmd)
++{
++   VK_FROM_HANDLE(tu_query_pool, pool, cmd->phase_pool);
++   if (cmd->phase_next >= pool->size) {
++      cmd->phase_overflow = true;
++      return;
++   }
++   emit_counter_barrier<CHIP>(&cmd->cs);
++   emit_timestamp_slot<CHIP>(&cmd->cs, &cmd->cs, pool, cmd->phase_next++);
++}
++TU_GENX(tu_render_mark);
++
++template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+@@ -2312,14 +2340,7 @@
+    }
+
+-   cs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0), CP_ALWAYS_ON_COUNTER(CHIP));
+-
+-   /* Only flag availability once the entire renderpass is done, similar to
+-    * the begin/end path.
+-    */
+-   cs = cmd->state.pass ? &cmd->draw_epilogue_cs : &cmd->cs;
+-
+-   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+-   tu_cs_emit_qw(cs, query_available_iova(pool, query));
+-   tu_cs_emit_qw(cs, 0x1);
++   /* Only flag availability once the entire renderpass is done. */
++   emit_timestamp_slot<CHIP>(cs, cmd->state.pass ? &cmd->draw_epilogue_cs : &cmd->cs,
++                             pool, query);
+
+    /* From the spec for vkCmdWriteTimestamp:

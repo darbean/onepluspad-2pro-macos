@@ -59,6 +59,7 @@ struct Segment {
 
 - (size_t)stageOrdinal;
 - (void)beginStage:(VkCommandBuffer)commands;
+- (adreno::RenderDecision)finishRendering:(VkCommandBuffer)commands;
 - (void)endStage:(VkCommandBuffer)commands info:(const FrameStage &)stage;
 - (void)close;                                         // before it is submitted
 // Whether its scheduled handlers may run on this thread: a client's may want a lock that whoever commits holds.

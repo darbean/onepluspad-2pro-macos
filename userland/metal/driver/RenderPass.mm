@@ -284,7 +284,7 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
         if (sample) {
-            FrameStage stage{.kind = "render", .choice = adreno::finishRendering(commands), .scissor = drawn,
+            FrameStage stage{.kind = "render", .choice = [commandBuffer finishRendering:commands], .scissor = drawn,
                              .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
             for (PassPart *part : parts) {
                 stage.coverage.merge(part->coverage);

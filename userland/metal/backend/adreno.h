@@ -21,6 +21,7 @@ struct Device {
     VkDevice handle;
     VkPipelineLayout layout;                           // of every pipeline: the heap and the push constants of shader_abi.h
     Limits limits;
+    bool hostQueryReset;
 };
 
 // The process's device, opened on the first call; null when the kernel has none.
@@ -79,8 +80,17 @@ ShaderLink link(ShaderCode *);
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
 void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
 
-struct RenderDecision { const char *mode, *reason; };
-RenderDecision finishRendering(VkCommandBuffer);        // vkCmdEndRendering with Turnip's actual choice
+struct RenderQueries {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    uint32_t first = 0;
+    bool split = false;
+};
+struct RenderDecision {
+    const char *mode, *reason;
+    uint32_t first, count, tiles;
+    bool overflow;
+};
+RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {});  // vkCmdEndRendering with Turnip's actual choice
 
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];

@@ -35,12 +35,19 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
     return commands;
 }
 
-RenderDecision finishRendering(VkCommandBuffer commands) {
+RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) {
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
     cmd->last_render_mode = nullptr;
     cmd->last_render_reason = nullptr;
+    cmd->phase_pool = queries.pool;
+    cmd->phase_next = queries.first;
+    cmd->phase_tiles = 0;
+    cmd->phase_split = queries.split;
+    cmd->phase_overflow = false;
     vkCmdEndRendering(commands);
-    return {cmd->last_render_mode, cmd->last_render_reason};
+    cmd->phase_pool = VK_NULL_HANDLE;
+    return {cmd->last_render_mode, cmd->last_render_reason, queries.first, cmd->phase_next - queries.first,
+            cmd->phase_tiles, cmd->phase_overflow};
 }
 
 void recycle(Device *d, VkCommandBuffer commands) {

@@ -168,6 +168,20 @@ void tablesOfBothKinds() {
     }
 }
 
+void renderPhases() {
+    RenderPhases p;
+    const uint64_t marks[] = {10, 12, 22, 23, 27, 32, 35};
+    if (!p.decode(7, 40, marks, 7, 2, true) || p.setup != 3 || p.prepare != 6 ||
+        p.body != 15 || p.tileEnd != 4 || p.tail != 5) failures++;
+    if (!p.decode(7, 40, marks, 2, 2, false) || p.setup != 3 || p.prepare || p.body != 2 || p.tileEnd || p.tail != 28) failures++;
+    const uint64_t reversed[] = {10, 12, 11, 14};
+    if (p.decode(7, 40, reversed, 4, 1, true) || p.decode(11, 40, marks, 7, 2, true) ||
+        p.decode(7, 34, marks, 7, 2, true) || p.decode(7, 40, marks, 6, 2, true) ||
+        p.decode(7, 40, marks, 1, 0, true) || p.decode(7, 40, marks, 0, 0, false)) failures++;
+    const uint64_t tied[] = {UINT64_MAX, UINT64_MAX};
+    if (!p.decode(0, UINT64_MAX, tied, 2, 0, false) || p.setup != UINT64_MAX || p.body || p.tail) failures++;
+}
+
 void sampledScissors() {
     struct Rect {
         struct { uint32_t x, y; } offset;
@@ -248,6 +262,7 @@ void sampledDrawMix() {
 }  // namespace
 
 int main() {
+    renderPhases();
     sampledScissors();
     sampledStores();
     sampledDrawMix();

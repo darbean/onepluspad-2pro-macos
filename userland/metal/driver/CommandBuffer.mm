@@ -46,6 +46,7 @@ os_log_t frameLog() {
 class Timestamps {
 public:
     static constexpr uint32_t none = UINT32_MAX;
+    static constexpr uint32_t pairs = 2048;
 
     uint32_t take(adreno::Device *gpu) {
         os_unfair_lock_lock(&_lock);
@@ -71,7 +72,6 @@ public:
     VkQueryPool pool() const { return _pool; }
 
 private:
-    static constexpr uint32_t pairs = 2048;
     os_unfair_lock _lock = OS_UNFAIR_LOCK_INIT;
     VkQueryPool _pool = VK_NULL_HANDLE;
     std::vector<uint32_t> _free;
@@ -106,6 +106,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 @implementation AdrenoCommandBuffer {
     std::vector<TimedStage> _stages;
+    adreno::RenderQueries _phases;
+    unsigned _phaseArm;
     uint32_t _openStage;
     bool _incomplete;
     uint32_t _times;                                   // the first of its two queries
@@ -123,6 +125,18 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     _openStage = Timestamps::none;
     if (_traceStages) _frameStores = std::make_unique<FrameStores>();
     _upkeep.begin(device);
+    // Interleave stage-only controls, coarse boundaries and detailed tile markers. Each marker drains the GPU.
+    if (_traceStages) _phaseArm = arc4random_uniform(3);
+    if (_phaseArm && device->_gpu->hostQueryReset) {
+        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * Timestamps::pairs};
+        VkQueryPool pool;
+        if (vkCreateQueryPool(device->_gpu->handle, &info, nullptr, &pool) == VK_SUCCESS) {
+            _upkeep.retain(pool);
+            vkResetQueryPool(device->_gpu->handle, pool, 0, info.queryCount);
+            _phases = {pool, 0, _phaseArm == 2};
+        }
+    }
     _times = Timestamps::none;
     return self;
 }
@@ -147,6 +161,13 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stageTimes().pool(), _openStage);
 }
 
+- (adreno::RenderDecision)finishRendering:(VkCommandBuffer)commands {
+    if (_openStage == Timestamps::none) return adreno::finishRendering(commands);
+    const auto choice = adreno::finishRendering(commands, _phases);
+    _phases.first += choice.count;
+    return choice;
+}
+
 - (void)endStage:(VkCommandBuffer)commands info:(const FrameStage &)stage {
     if (_openStage == Timestamps::none) return;
     vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stageTimes().pool(), _openStage + 1);
@@ -156,6 +177,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 
 - (void)logStages:(uint64_t)identity {
     unsigned ordinal = 0;
+    std::vector<uint64_t> marks;
     for (const auto &stage : _stages) {
         uint64_t ticks[2];
         if (vkGetQueryPoolResults(_device->_gpu->handle, stageTimes().pool(), stage.pair, 2, sizeof ticks, ticks,
@@ -164,6 +186,21 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
             break;
         }
         const FrameStage &s = stage.info;
+        if (_phaseArm && !strcmp(s.kind, "render")) {
+            const auto &r = s.choice;
+            RenderPhases p;
+            marks.resize(r.count);
+            const bool detailed = _phases.split && r.mode && !strcmp(r.mode, "gmem");
+            const bool valid = r.mode && r.count && !r.overflow &&
+                vkGetQueryPoolResults(_device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
+                                      marks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed);
+            os_log_debug(frameLog(), "ErhaiPhase q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
+                         "n=%{public}u arm=%{public}u tiles=%{public}u count=%{public}u overflow=%{public}u valid=%{public}u "
+                         "setup=%{public}llu prepare=%{public}llu body=%{public}llu tileEnd=%{public}llu tail=%{public}llu",
+                         identity, _value, _batchIndex, _submitStart, ordinal, _phaseArm, r.tiles, r.count,
+                         unsigned(r.overflow), unsigned(valid), p.setup, p.prepare, p.body, p.tileEnd, p.tail);
+        }
         os_log_debug(frameLog(), "ErhaiStage q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
                      "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "
                      "scissor=%{public}d,%{public}d,%{public}u,%{public}u area=%{public}d,%{public}d,%{public}u,%{public}u "
@@ -301,11 +338,11 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
             os_log_debug(frameLog(), "ErhaiFrame q=%{public}llu first=%{public}llu last=%{public}llu index=%{public}u "
                               "parts=%{public}u submit=%{public}llu valid=%{public}u start=%{public}llu end=%{public}llu "
                               "ticks=%{public}llu passes=%{public}u pixels=%{public}llu w=%{public}u h=%{public}u "
-                              "sampled=%{public}u stages=%{public}u partial=%{public}u origin=%{public}llu",
+                              "sampled=%{public}u stages=%{public}u partial=%{public}u origin=%{public}llu arm=%{public}u",
                          adreno::queueIdentity(queue), _firstJob, _value, _batchIndex, _contributors, _submitStart,
                          unsigned(measured), start, end, measured && ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0ULL,
                          _passes, _passPixels, _targetWidth, _targetHeight, unsigned(_traceStages), unsigned(_stages.size()),
-                         unsigned(_incomplete || _openStage != Timestamps::none), measured ? ticks[0] : 0ULL);
+                         unsigned(_incomplete || _openStage != Timestamps::none), measured ? ticks[0] : 0ULL, _phaseArm);
         }
     }
     for (const auto &stage : _stages) stageTimes().give(stage.pair);
