@@ -178,6 +178,7 @@ IOReturn GpuDevice::createQueue(GpuConnection *c,GpuQueueCreated *out)
         delete t;
         return status;
     }
+    t->queueIdentity=out->handle;
     out->fault_slot=uint32_t(fault);
     c->slots.store(out->fault_slot,0);
     GpuHeld completion(scheduler_.completion());
@@ -312,7 +313,11 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
     GpuJob *marked=nullptr;
     jobs.add(released);
     while(GpuJob *job=jobs.pop()) {
-        if((job->held_by=missing(job))) {job->held_by->held.add(job);continue;}
+        if((job->held_by=missing(job))) {
+            if(job->owner->render_server && !job->blockedAt)job->blockedAt=a830Now();
+            job->held_by->held.add(job);
+            continue;
+        }
         if(!job->skipped) {
             for(unsigned i=0;i<job->surfaces;++i) {
                 GpuSurface *s=job->surface()[i];

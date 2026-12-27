@@ -10,6 +10,7 @@ struct GpuJob {
     GpuJob *next=nullptr;                              /* on the list it is on */
     GpuConnection *owner=nullptr;
     GpuJob *earlier=nullptr,*later=nullptr;            /* its connection's unfinished jobs */
+    uint64_t blockedAt=0;                              /* first observed desktop dependency, for tracing */
     uint64_t serial=0;                                 /* its place among its connection's jobs */
     GpuTimeline *queue=nullptr;
     uint64_t value=0;                                  /* the queue's value once it is done */
@@ -54,6 +55,11 @@ public:
     void halt(bool halted) {halted_=halted;}
     /* Any context, the fence interrupt's included: publishes what the rings finished; whether that was anything. */
     bool complete();
+    struct Work {
+        uint32_t retired=0;                           /* actual desktop completions, modulo 2^32 */
+        unsigned pending[A830Rings::Count]={};
+    };
+    Work work();
     bool running() const
     {
         for(const Lane &lane:lanes_)if(lane.depth())return true;
@@ -85,6 +91,7 @@ private:
         unsigned depth() const {return __atomic_load_n(&jobs,__ATOMIC_RELAXED);}
     };
     GpuSpin completion_;
+    uint32_t desktopRetired_=0;                        /* under completion_ */
     GpuJobList pending_;                               /* the line */
     Lane lanes_[A830Rings::Count];                     /* under completion_, as the next one */
     GpuJobList done_;

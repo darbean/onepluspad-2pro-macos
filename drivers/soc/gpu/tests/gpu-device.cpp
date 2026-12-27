@@ -40,6 +40,25 @@ static void memory()
     }
 }
 
+/* Closing a queue releases its slots immediately, although its job can still be in flight. */
+static void traceQueueReuse()
+{
+    Rig rig;
+    Client a(rig);
+    const auto old=a.queue();
+    a.submit(old.handle,{{a.ib(1)}});
+    CHECK(!rig.device.closeHandle(a.c,old.handle));
+    const auto fresh=a.queue();
+    CHECK(old.value_slot==fresh.value_slot && uint32_t(old.handle)==uint32_t(fresh.handle));
+    CHECK(old.handle!=fresh.handle);
+    a.submit(fresh.handle,{{a.ib(2)}});
+    CHECK(a.c->first && a.c->last && a.c->first!=a.c->last);
+    CHECK(a.c->first->value==a.c->last->value);
+    CHECK(a.c->first->queue->queueIdentity==old.handle);
+    CHECK(a.c->last->queue->queueIdentity==fresh.handle);
+    rig.run();
+}
+
 static void closing()
 {
     Rig rig;
@@ -526,8 +545,11 @@ static void desktop()
         c.submit(c.queue().handle,{{c.ib(100+i)}});
     }
     CHECK(rig.onRing()==3 && !rig.step());
+    const auto apps=rig.device.queueWork();
+    CHECK(!apps.pending[0] && apps.pending[1]==1 && apps.pending[2]==1 && apps.pending[3]==1);
     server.submit(sq.handle,{{server.ib(1)}});
     server.submit(sq.handle,{{server.ib(2)}});
+    CHECK(rig.device.queueWork().pending[0]==2 && rig.device.queueWork().retired==0);
     CHECK(rig.onRing(A830Rings::Desktop)==2 && rig.step() && rig.step() && (rig.ran==Tags{1,2}));
     rig.interrupt();
     const uint64_t end=now()+UINT64_C(20000000000);
@@ -949,6 +971,7 @@ static void endless()
     CHECK(rig.onRing()==1);
     ticks(1);
     CHECK(rig.onRing(A830Rings::Desktop)==1 && rig.rings.overdue(now()+A830Rings::SwitchNs));
+    CHECK(!rig.device.queueWork().pending[0]);  // watchdog NOP is not desktop demand
     rig.work();
     CHECK(rig.ran==Tags{1} && rig.changes==3 && !rig.rings.overdue(UINT64_MAX) && !rig.ring_failures);
     ticks(3);
@@ -961,6 +984,9 @@ static void endless()
     CHECK(!rig.step() && rig.rings.overdue(now()+A830Rings::SwitchNs));
     rig.recover(true);
     CHECK(a.slot(aq.fault_slot)==2 && !rig.onRing());
+    const auto recovered=rig.device.queueWork();
+    CHECK(!recovered.retired);
+    for(unsigned depth:recovered.pending)CHECK(!depth);
 
     /* The desktop's own is asked, too. */
     rig.hang_at=3;
@@ -1245,7 +1271,7 @@ static void switching()
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
+    memory();traceQueueReuse();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();shares();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();switching();
     a830HostShutdown();

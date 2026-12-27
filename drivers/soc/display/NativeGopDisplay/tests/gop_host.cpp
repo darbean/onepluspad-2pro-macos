@@ -2225,6 +2225,14 @@ static void testVsyncPacing()
 
     // GPU fence deadline projection onto hardware vsync grid (24 MHz ticks: 200000 = 8.333 ms, margin 12000 = 500 us).
     const uint64_t P = 200000, M = 12000;
+    LatchCadence cadence{};
+    for (unsigned i = 1; i <= 9; ++i) {
+        cadence.observe(2*i*P, P);
+        CHECK(cadence.sparse(2*i*P, P) == (i == 9));
+    }
+    CHECK(!cadence.sparse(21*P, P));
+    cadence.observe(19*P, P);
+    CHECK(!cadence.sparse(19*P, P));
     CHECK(fenceDeadlineAbs(1000000 + 50000, 1000000, P, M) == 1000000 + P - M);
     CHECK(fenceDeadlineAbs(1000000 + 2 * P + 10, 1000000, P, M) == 1000000 + 3 * P - M);
     // Stale (>120 periods) or zero lastVsyncAbs falls back to now + P - M.

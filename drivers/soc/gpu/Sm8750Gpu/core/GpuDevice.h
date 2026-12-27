@@ -138,6 +138,9 @@ public:
     void retired();
     /* About once a second: surfaces nothing used since the last tick give their pages back, a lost interrupt is made good, and a job that
      * never ends is found. */
+    GpuScheduler::Work queueWork() {
+        return __atomic_load_n(&started_,__ATOMIC_ACQUIRE)?scheduler_.work():GpuScheduler::Work{};
+    }
     void tick();
 
     /* A recovery, in this order; the GPU stops between halt and rewind. */

@@ -132,7 +132,7 @@ struct ThreadLoad {
   uint32_t util;     // wall-clock PELT, kUtilOne = always running
   uint32_t fiUtil;   // frequency-invariant PELT (kernel/sched/pelt.c), kUtilOne = 100% at max OPP
   uint32_t fiEst;    // UTIL_EST EWMA of fiUtil (kernel/sched/fair.c util_est_update)
-  uint32_t pad;
+  uint32_t lastCore;  // CPU + 1, zero before first dispatch
 };
 
 // One core. slot/fiSlot = (stamp - base) << 12 | running << 11 | utilisation in kSlotOne units.
@@ -140,6 +140,9 @@ struct CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
   uint64_t burstSlot;      // (stamp - base) << 12 | floorEligible << 11 | interactive burst score (0..1024)
+  uint64_t rqSlot;        // runqueue only, no migrating thread estimate
+  uint64_t shortSlot;     // milliseconds, flags, last two completed window loads
+  uint64_t windowStart, runningTime;
   uint64_t rqStamp;        // single-writer (core csw): last runqueue busy update
   uint64_t lastIdleStamp;  // single-writer (core csw): timestamp when core entered idle
   uint32_t rqUtil;         // single-writer (core csw): decaying per-CPU busy wall util (kUtilOne)
@@ -150,23 +153,108 @@ struct CoreLoad {
 
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
 
+struct PrimeFeedback {
+  uint64_t last = 0, until = 0, credit = 0;
+  uint32_t fast = 0, slow = 0;
+  bool armed = true;
+  unsigned target(uint64_t now, uint64_t ms, uint32_t wall)
+  {
+    if (!ms) return 800;
+    if (!last) {
+      last = now;
+      // A single sample at profile entry cannot confirm sustained demand.
+      fast = 0;
+      slow = wall;
+      credit = 48 * ms;
+    }
+    if (now > last && now - last >= ms) {
+      const uint64_t dt = now - last;
+      last = now;
+      fast = moveToward(fast, wall, remains(dt, 8 * ms));
+      slow = moveToward(slow, wall, remains(dt, 64 * ms));
+      credit += dt / 25 * 3;
+      if (credit > 48 * ms) credit = 48 * ms;
+      if (fast <= slow + kSlotOne / 20) {
+        armed = true;
+        until = 0;
+      } else if (armed && fast >= slow + kSlotOne / 5 && now >= until) {
+        armed = false;
+        if (credit >= 16 * ms) {
+          credit -= 16 * ms;
+          until = now + 16 * ms;
+        }
+      }
+    }
+    if (now < until || slow >= kSlotOne * 95 / 100) return 800;
+    return slow < kSlotOne / 2 ? 920 : 880;
+  }
+};
+
+enum Cause : unsigned { Load, Saturated, Interactive, Input, Ceiling, Prediction, Sustained, Causes };
+
 class Tracker {
  public:
   static constexpr unsigned kCores = 64;
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
-  uint64_t inputBoostUntilAbs = 0;
+  uint64_t inputBoostUntilAbs = 0, lastInputAbs = 0;
   bool storageBusy = false;
   CoreLoad cores[kCores]{};
+  unsigned adaptive = 0;
+  mutable unsigned gate = 0, generation = 0;
+  mutable PrimeFeedback feedback{};
+  mutable uint64_t reasons[5]{}; // normal, saturated, interactive, input, cap
 
-  void boostInput(uint64_t now, uint64_t durationAbs)
+  uint32_t peakWall(uint64_t mask, uint64_t now) const
   {
-    if (!durationAbs) return;
+    uint32_t peak = 0;
+    for (; mask; mask &= mask - 1) {
+      const uint64_t slot = __atomic_load_n(&cores[__builtin_ctzll(mask)].slot, __ATOMIC_RELAXED);
+      const uint64_t stamp = base + (slot >> 12);
+      const uint64_t f = now > stamp ? remains(now - stamp, halfLife) : kOneFrac;
+      const uint32_t u = slot & 2047;
+      const uint32_t wall = slot & 2048 ? grow(u, kSlotOne, f) : fade(u, f);
+      if (wall > peak) peak = wall;
+    }
+    return peak;
+  }
+
+  // Equal weight within one clock domain. Never charge a migrated thread
+  // to both the old core and the new one via its traveling utilization.
+  unsigned occupancy(uint64_t mask, uint64_t now) const
+  {
+    unsigned sum = 0, count = 0;
+    for (; mask; mask &= mask-1) {
+      const auto slot = __atomic_load_n(&cores[__builtin_ctzll(mask)].rqSlot, __ATOMIC_RELAXED);
+      const uint64_t stamp = base + (slot >> 12);
+      const uint64_t f = now > stamp ? remains(now-stamp, halfLife) : kOneFrac;
+      const unsigned u = slot & 2047;
+      sum += slot & 2048 ? grow(u, kSlotOne, f) : fade(u, f);
+      ++count;
+    }
+    return count ? sum*1000/(count*kSlotOne) : 0;
+  }
+
+  bool boostInput(uint64_t now, uint64_t durationAbs)
+  {
+    if (!durationAbs) return false;
+    if (__atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) && halfLife) {
+      // Overlapping stock holds form one stream. Give its leading edge
+      // one utilization half-life, then let runnable work set both clocks.
+      uint64_t last = __atomic_load_n(&lastInputAbs, __ATOMIC_RELAXED);
+      do {
+        if (now <= last) return false;
+      } while (!__atomic_compare_exchange_n(&lastInputAbs, &last, now, true,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+      if (last && now - last < durationAbs) return false;
+      if (durationAbs > halfLife) durationAbs = halfLife;
+    }
     const uint64_t until = now + durationAbs;
     uint64_t prev = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_RELAXED);
     while (until > prev &&
            !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+    return true;
   }
 
   uint32_t boostFloorKhz(unsigned domain, uint64_t now) const
@@ -178,7 +266,7 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0, bool criticalTask = false)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -197,6 +285,44 @@ class Tracker {
         core.rqUtil = fade(core.rqUtil, rf);
         core.rqFiUtil = fade(core.rqFiUtil, rf);
       }
+    }
+    const bool moved = on && on->lastCore && on->lastCore != cpu+1;
+    if (on) on->lastCore = cpu+1;
+    const uint64_t ms = halfLife / 32;
+    if (ms && __atomic_load_n(&adaptive, __ATOMIC_RELAXED)) {
+      // The core owns the integrator. Readers only see a single packed
+      // snapshot. Split long runs at the last two 8 ms boundaries in O(1).
+      const uint64_t width = 8*ms;
+      const uint64_t old = __atomic_load_n(&core.shortSlot, __ATOMIC_RELAXED);
+      unsigned pair = old & 0xfffff;
+      if (!core.windowStart || now < core.rqStamp) {
+        core.windowStart = now;
+        core.runningTime = pair = 0;
+      }
+      const uint64_t n = (now-core.windowStart)/width;
+      if (n) {
+        const uint64_t boundary = core.windowStart+width;
+        if (core.rqRunning) core.runningTime += boundary-core.rqStamp;
+        const unsigned load = unsigned(core.runningTime*1000/width);
+        const unsigned full = core.rqRunning ? 1000 : 0;
+        pair = n == 1 ? ((pair & 1023)<<10) | load : ((n == 2 ? load : full)<<10) | full;
+        core.windowStart += n*width;
+        core.runningTime = core.rqRunning ? now-core.windowStart : 0;
+      } else if (core.rqRunning && core.rqStamp && core.rqStamp >= core.windowStart) {
+        core.runningTime += now-core.rqStamp;
+      }
+      // Do not bridge two old hot windows across a mostly idle partial one.
+      const uint64_t idle = now-core.windowStart-core.runningTime;
+      const bool gap = idle*1000 > width*(1000-kBoostPermille);
+      const uint64_t flags = unsigned(on != nullptr) | (unsigned(moved)<<1) |
+                             (unsigned(criticalTask)<<2) | (unsigned(gap)<<3);
+      // Round start up, observation down. Never credit a partial ms.
+      const uint64_t startMs = now/ms + (now%ms != 0);
+      __atomic_store_n(&core.shortSlot, (startMs<<24) | (flags<<20) | pair, __ATOMIC_RELAXED);
+      if (moved) floorEligible = false;
+    } else if (core.windowStart) {
+      core.windowStart = 0;
+      __atomic_store_n(&core.shortSlot, 0ULL, __ATOMIC_RELAXED);
     }
     core.rqStamp = now;
     core.rqRunning = (on != nullptr);
@@ -277,6 +403,7 @@ class Tracker {
     } else {
       core.lastIdleStamp = now;
     }
+    __atomic_store_n(&core.rqSlot, (since << 12) | (uint64_t(on != nullptr)<<11) | rqWallSlot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
   }
@@ -297,7 +424,9 @@ class Tracker {
 
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
   // with 25% headroom (get_next_freq) and saturation jump.
-  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz) const
+  uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+                   unsigned target = kTargetPermille, unsigned jump = kBoostPermille,
+                   bool quickIdle = false) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
@@ -306,16 +435,16 @@ class Tracker {
 
     const uint64_t wStamp = base + (slot >> 12);
     const uint32_t wUtil0 = uint32_t(slot & 2047);
-    const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
+    const uint64_t wf = now > wStamp ? remains(now - wStamp, quickIdle && !(slot & 2048) ? halfLife / 2 : halfLife) : kOneFrac;
     const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
-    if (wall * 1000u >= kBoostPermille * kSlotOne) return maxKhz;
+    if (wall * 1000u >= jump * kSlotOne) return maxKhz;
 
     const uint32_t effCur = curKhz ? curKhz : maxKhz;
-    const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(target) * kSlotOne));
 
     const uint64_t fStamp = base + (fiSlot >> 12);
     const uint32_t fUtil0 = uint32_t(fiSlot & 2047);
-    const uint64_t ff = now > fStamp ? remains(now - fStamp, halfLife) : kOneFrac;
+    const uint64_t ff = now > fStamp ? remains(now - fStamp, quickIdle && !(fiSlot & 2048) ? halfLife / 2 : halfLife) : kOneFrac;
     uint32_t fi = 0;
     if (fiSlot >> 11 & 1) {
       const uint32_t scaleSlot =
@@ -325,7 +454,7 @@ class Tracker {
     } else {
       fi = fade(fUtil0, ff);
     }
-    const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
+    const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(target) * kSlotOne));
     const uint32_t req = wallKhz > fiKhz ? wallKhz : fiKhz;
     return req > maxKhz ? maxKhz : req;
   }
@@ -358,18 +487,71 @@ class Tracker {
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
   // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
-                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
+                           uint32_t thermalCapKhz = 0, unsigned domain = 0, unsigned *cause = nullptr) const
   {
     uint32_t peak = 0;
+    uint32_t demandLimit = maxKhz, prediction = 0;
+    const unsigned trial = halfLife >= 32 ? __atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) : 0;
+    bool sustained = false;
+    bool quickIdle = false;
+    unsigned target = kTargetPermille, jump = kBoostPermille;
+    const unsigned epoch = domain == 1 ? trial : 0;
+    // A racing scheduler callback uses stock demand, never spins at splsched.
+    if (epoch && !__atomic_exchange_n(&gate, 1u, __ATOMIC_ACQUIRE)) {
+      if (generation != epoch) {
+        feedback = {};
+        generation = epoch;
+      }
+      target = feedback.target(now, halfLife / 32, peakWall(coreMask, now));
+      // Require the existing 8 ms estimate to confirm saturation, including
+      // requests reaching max via invariant utilization rather than the jump.
+      quickIdle = true;
+      if (feedback.fast * 1000 < kSlotOne * kBoostPermille) {
+        const uint32_t scaled = uint32_t(uint64_t(maxKhz) * feedback.fast / kSlotOne);
+        // This is a ceiling on speculative demand, never a minimum vote.
+        demandLimit = scaled > kInputBoostFloorPrimeKhz ? scaled : kInputBoostFloorPrimeKhz;
+      }
+      jump = target == 920 ? 980 : target == 880 ? 950 : kBoostPermille;
+      __atomic_store_n(&gate, 0u, __ATOMIC_RELEASE);
+    }
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
-      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
+      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump, quickIdle);
       if (req > peak) peak = req;
+      if (!trial || (epoch && !quickIdle)) continue;
+      const uint64_t hint = __atomic_load_n(&cores[cpu].shortSlot, __ATOMIC_RELAXED);
+      const uint64_t current = now/(halfLife/32), stamp = hint>>24;
+      if (!(hint & (1u<<20)) || current+1 < stamp) continue;
+      const uint64_t age = current > stamp ? current-stamp : 0;
+      if ((hint & (1u<<21)) && age < 8) continue;
+      const bool gap = hint & (1u<<23);
+      if (gap && age < 8) continue;
+      const unsigned recent = age >= 8 ? 1000 : hint & 1023;
+      const unsigned prior = age >= 16 ? 1000 : gap ? 0 : age >= 8 ? hint & 1023 : (hint>>10) & 1023;
+      if (recent >= kBoostPermille && prior >= kBoostPermille) {
+        prediction = maxKhz;
+        sustained = true;
+      }
+      else if ((hint & (1u<<22)) && recent > prior && recent > kTargetPermille) {
+        const uint64_t scaled = uint64_t(curKhz)*recent/kTargetPermille;
+        if (scaled > prediction) prediction = scaled > maxKhz ? maxKhz : uint32_t(scaled);
+      }
     }
+    if (peak > demandLimit) peak = demandLimit;
+    const bool predicted = prediction > peak;
+    if (predicted) peak = prediction;
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
     const uint32_t boostFloor = boostFloorKhz(domain, now);
     const uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
+    if (cause) *cause = peak > cap || floorKhz > cap ? Ceiling :
+        floorKhz > peak ? (boostFloor >= burstFloor ? Input : Interactive) :
+        predicted ? (sustained ? Sustained : Prediction) : peak == maxKhz ? Saturated : Load;
+    if (epoch) {
+      const unsigned reason = peak > cap || floorKhz > cap ? 4 :
+          floorKhz > peak ? (boostFloor >= burstFloor ? 3 : 2) : peak == maxKhz ? 1 : 0;
+      __atomic_fetch_add(&reasons[reason], 1ULL, __ATOMIC_RELAXED);
+    }
     return effectiveTargetKhz(cap, peak, floorKhz);
   }
 };

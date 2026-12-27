@@ -29,6 +29,7 @@ unsigned GpuScheduler::ringFor(GpuJob *job) const
     };
     bool all=met({job->queue,job->value-1});
     for(unsigned i=0;i<job->waitCount();++i)all&=met(job->wait()[i]);
+    if(!all && job->desktop && !job->blockedAt)job->blockedAt=a830Now();
     return all?ring:unsigned(NotYet);
 }
 
@@ -61,8 +62,21 @@ IOReturn GpuScheduler::emit(GpuJob *job,unsigned on)
         if(moment.value>moment.timeline->promised[on])moment.timeline->promised[on]=moment.value;
     }
 #ifndef ADRENO830_HOST_TEST
-    ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        if(!job->desktop)erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuLane,job->seq,uint32_t(job->pid),on);
+        else {
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
+            if(job->blockedAt) {
+                const uint64_t us=a830AbsToNs(a830Now()-job->blockedAt)/1000;
+                erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuLane,job->seq,us>UINT32_MAX?UINT32_MAX:uint32_t(us),on);
+            }
+            const uint64_t queue=job->queue->queueIdentity;
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuQueue,job->seq,uint32_t(queue),uint32_t(queue>>32));
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuValue,job->seq,uint32_t(job->value),uint32_t(job->value>>32));
+        }
+    }
 #endif
+    job->blockedAt=0;
     job->queue->served=++placed_;
     {
         GpuHeld held(completion_);
@@ -119,8 +133,22 @@ void GpuScheduler::finish(GpuJob *job,unsigned ring)
     queue.run={job->seq,lanes_[ring].busy_since,a830Now()};
     queue.advance(job->value);
     for(unsigned i=0;i<job->signals;++i)job->signal()[i].timeline->advance(job->signal()[i].value);
+    if(job->desktop && !job->skipped && job->ibs)++desktopRetired_;
     __atomic_fetch_sub(&lanes_[ring].jobs,1,__ATOMIC_RELAXED);
     done_.add(job);
+}
+
+/* At most RingDepth jobs per lane. A watchdog NOP has no job. Empty signals
+ * and skipped jobs still have fences but must not move a desktop deadline. */
+GpuScheduler::Work GpuScheduler::work()
+{
+    GpuHeld held(completion_);
+    Work result;
+    result.retired=desktopRetired_;
+    for(unsigned r=0;r<A830Rings::Count;++r)
+        for(const GpuJob *job=lanes_[r].running.first;job;job=job->next)
+            if(job->ibs && !job->skipped)++result.pending[r];
+    return result;
 }
 
 bool GpuScheduler::complete()
@@ -132,7 +160,10 @@ bool GpuScheduler::complete()
         Lane &lane=lanes_[ring];
         const uint32_t fence=(*rings_)[ring].completed();
 #ifndef ADRENO830_HOST_TEST
-        if(fence!=lane.seen)ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuRetire,fence,lane.seen,0);
+        if(fence!=lane.seen) {
+            if(ring==A830Rings::Desktop)ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuRetire,fence,lane.seen,0);
+            else ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuLane,fence,lane.seen,0x100u|ring);
+        }
 #endif
         lane.seen=fence;
         for(;lane.running.first && passed(fence,lane.running.first->seq);any=true)finish(lane.running.pop(),ring);

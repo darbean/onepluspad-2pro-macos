@@ -5,6 +5,7 @@
 // What the reader of a frame (the display, the video encoder) waits for: the GPU's writes of the frame's surfaces. Sm8750Gpu's service
 // answers callPlatformFunction(kGpuFrameFunction, false, GpuFrame *) before it is read: kIOReturnSuccess, kIOReturnTimeout, or NotReady
 // and NotResponding when no GPU writes any more. A kext linked after Sm8750Gpu calls sm8750_gpu_frame_wait instead.
+// Platform param2 is a nonzero cadence hint for DCVS only. Never change the fence wait.
 constexpr const char *kGpuFrameFunction = "sm8750-gpu-frame";
 
 struct GpuFrame {

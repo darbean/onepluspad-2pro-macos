@@ -3,6 +3,10 @@
 #include "A830Regs.h"
 #include "AdrenoPM4.h"
 #include <string.h>
+#if defined(KERNEL)
+#include "FrameTrace.h"
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+#endif
 
 /* struct a6xx_preempt_record (a6xx_gpu.h), gen8_cp_preemption_record (adreno_gen8.h): the head of a record; the rest is the CP's. */
 struct A830Rings::Record {
@@ -63,6 +67,7 @@ void A830Rings::restart()
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&failed_,false,__ATOMIC_RELEASE);
     stopped_=working_=false;waiting_=0;
+    for(auto &at:ready_)at=0;
 }
 
 void A830Rings::wipe()
@@ -106,6 +111,13 @@ unsigned A830Rings::turn(uint64_t *again)
     const uint64_t now=a830Now(),ahead=a830NsToAbs(AheadNs);
     charge(now);
     const bool desktop=busy(Desktop),here=busy(current_);
+#if defined(KERNEL)
+    const bool tracing=erhaiTraceOn(&erhai_trace_gpu);
+    for(unsigned r=0;r<Count;++r) {
+        if(!tracing || r==current_ || !busy(r))ready_[r]=0;
+        else if(!ready_[r])ready_[r]=now;
+    }
+#endif
     working_=current_!=Desktop && here;
     unsigned other=current_;                           /* of the applications' other rings */
     for(unsigned r=1;r<Count;++r)if(r!=current_ && busy(r) && (other==current_ || used_[r]<used_[other]))other=r;
@@ -164,6 +176,14 @@ bool A830Rings::arrived()
     until_=waiting_?now+a830NsToAbs(TurnNs):0;
     waiting_=0;
     const uint32_t us=uint32_t(a830AbsToNs(now-asked_)/1000);
+#if defined(KERNEL)
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        const uint64_t otherReady_=ready_[current_];
+        const uint64_t wait=otherReady_ && asked_>=otherReady_?a830AbsToNs(asked_-otherReady_)/1000:0;
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuSwitch,current_,uint32_t(wait),us);
+    }
+#endif
+    ready_[current_]=0;
     if(times_.add(us))times_.longest=us;
     return true;
 }
