@@ -21,11 +21,12 @@
     _dispatches = std::make_unique<Dispatches>(*_recording, _copies, false);
     _transfers = std::make_unique<Transfers>(*_recording, _copies, false);
     _recording->hazards.beginEncoder();
+    if (_recording->traceStages) _recording->beginStage(_recording->commands());
     return self;
 }
 
 - (void)endEncoding {
-    _copies.writeBack(*_recording);
+    _copies.finish(*_recording, "compute4", false);
     _recording->hazards.wait(_after);
     [super endEncoding];
 }

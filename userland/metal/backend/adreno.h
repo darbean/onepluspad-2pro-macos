@@ -5,6 +5,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <span>
+#include <vector>
 #include "../shader_abi.h"
 #include "coded_rows.h"
 
@@ -21,6 +22,7 @@ struct Device {
     VkDevice handle;
     VkPipelineLayout layout;                           // of every pipeline: the heap and the push constants of shader_abi.h
     Limits limits;
+    bool hostQueryReset;
 };
 
 // The process's device, opened on the first call; null when the kernel has none.
@@ -59,6 +61,7 @@ Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
 constexpr uint32_t maxLevels = 15;
 uint32_t reserveTexture(Device *, uint32_t writableLevels);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
+uint32_t samplerFilters(Device *, uint32_t slot);
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
 void releaseSlot(Device *, uint32_t slot);
@@ -72,12 +75,43 @@ void freeShader(Device *, ShaderCode *);
 struct ShaderLink { VkStructureType sType; const void *pNext; void *shader; };
 ShaderLink link(ShaderCode *);
 
+// Static IR3 facts for the fitted pipeline. No pointers or shader data leave the backend.
+struct FragmentStats {
+    bool valid = false, safe = false, early = false, perWave = false;
+    uint32_t instructions = 0, preamble = 0, registers = 0, half = 0, waves = 0;
+    uint32_t privateBytes = 0, loads = 0, stores = 0, ss = 0, sy = 0, ssStall = 0, syStall = 0;
+    uint32_t categories[8] = {};
+};
+FragmentStats fragmentStats(Device *, VkPipeline);
+
 // ---- recording
 
 // A command buffer with the heap bound, ready for vkCmd calls. When the GPU has no memory for it, what is recorded goes nowhere and
 // vkEndCommandBuffer fails; it is null only when the process has none either. It is submitted once.
 VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
 void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
+
+struct RenderQueries {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    uint32_t first = 0;
+    bool split = false;
+    uint32_t probeRun = UINT32_MAX;                   // logical index including flushes
+};
+struct DrawWork {
+    uint64_t pixels, prior;
+    uint32_t draws, full, sources, blends;
+};
+struct RenderDecision {
+    const char *mode, *reason;
+    uint32_t first, count, tiles;
+    bool overflow;
+    uint32_t probeRun, probeAfter;                    // zero draws before the cut means no probe
+    std::vector<uint8_t> kinds;
+    std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
+};
+void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
+               bool detail = false);
+RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {});  // vkCmdEndRendering with Turnip's actual choice
 
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];
@@ -150,10 +184,12 @@ struct EventPoint { Event *event; uint64_t value; };
 struct SurfaceUse { VkDeviceMemory surface; bool written; };
 
 // Submits on the calling thread and returns the queue's value once this work is done, or zero when the kernel refused it. Without
-// command buffers the work is done as soon as its waits are.
+// command buffers the work is done as soon as its waits are. Advance lastAccepted even on partial refusal, so retained resources
+// outlive every accepted job. Leave it alone if the queue accepted none.
 uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
-                std::span<const EventPoint> signals);
+                std::span<const EventPoint> signals, uint64_t *lastAccepted = nullptr);
 
+uint64_t queueIdentity(const Queue *);                 // connection-local index and generation for frame traces
 uint64_t completed(const Queue *);                     // read from memory, no system call
 uint64_t newestFault(const Queue *);                   // the newest value whose work hung or faulted
 bool wait(Device *, const Queue *, uint64_t value, uint64_t deadline);  // mach_absolute_time; false when it passes or the GPU is lost

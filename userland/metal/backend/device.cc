@@ -23,6 +23,7 @@ static bool makeDevice(Device *d) {
     VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v11};
     vkGetPhysicalDeviceFeatures2(d->physical, &features);
+    d->hostQueryReset = v12.hostQueryReset;
     features.features.robustBufferAccess = v13.robustImageAccess = v14.pipelineRobustness = false;
 
     const char *extensions[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};

@@ -53,6 +53,14 @@ public:
 
     uint64_t version() const { return _version; }      // another after every change, and never zero
 
+    uint32_t samplerFilters(adreno::Device *device, const StageInterface &stage) const {
+        uint32_t filters = 0;
+        forEachBit(stage.arguments.samplers, [&](unsigned i) {
+            filters |= adreno::samplerFilters(device, i < 16 ? _samplers[i] : stage.constantSamplers[i - 16]);
+        });
+        return filters;
+    }
+
     // Writes a record and returns its address.
     uint64_t write(Upkeep &upkeep, const StageInterface &stage, const KernelArguments *_Nullable kernel,
                    const shader::TessellationFactors *_Nullable factors) const {
@@ -104,9 +112,14 @@ public:
         forEachBit(arguments.buffers, [&](unsigned i) {
             if (_buffers[i].memory) visit(_buffers[i].memory, arguments.writtenBuffers >> i & 1);
         });
-        forEachTexture(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+        forEachTexturePlane(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
             visit(texture->_memory, written);
-            if (texture->_second) visit(texture->_second->_memory, false);
+        });
+    }
+    template <typename Visit> void forEachTexturePlane(const shader::Arguments &arguments, Visit visit) const {
+        forEachTexture(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+            visit(texture, written);
+            if (texture->_second) visit(texture->_second, false);
         });
     }
     // Calls VISIT(texture, written) for the function's textures that are copies, see AdrenoTexture.

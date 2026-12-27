@@ -18,7 +18,7 @@ struct Event { uint32_t slot; unsigned uses; };
 std::vector<Job> jobs;
 unsigned calls[GpuMethodCount];
 uint64_t budget = UINT64_MAX;
-bool refuseSubmit;
+unsigned refuseNthSubmit;
 
 alignas(GpuPageBytes) static GpuPage page;
 static std::mutex mutex;
@@ -131,7 +131,8 @@ static kern_return_t create(const GpuBoCreate &in, GpuBoCreated &out) {
 
 static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
     const GpuSubmit &head = *reinterpret_cast<const GpuSubmit *>(in);
-    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
+    if (refuseNthSubmit && !--refuseNthSubmit) return kIOReturnBadArgument;
+    if (bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
         return kIOReturnBadArgument;
     Job job = {.queue = head.queue};
     const char *at = in + sizeof(head);

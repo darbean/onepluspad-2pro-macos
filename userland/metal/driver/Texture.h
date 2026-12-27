@@ -39,6 +39,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
     NSUInteger _bytesPerRow;
     bool _hostTransfer;                                // the CPU can reach the texels of _image
     bool _shadersWrite;                                // through slots of their own; else such writes are lost
+    bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
     bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:
     AdrenoTexture *_Nullable _second;                  // the second plane, of a video frame or of alpha
 }
@@ -64,6 +65,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
 // A texture over rows that the GPU cannot reach where they are is a copy, and so is one to draw an extended range to, see
 // adreno::CodedRows. Each encoder that uses it brings it up to date first, and one that writes it writes it back afterwards, in scopes of
 // their own.
+- (uint64_t)copyPayload:(bool)writing;
 - (void)refreshIn:(Recording &)recording;
 - (void)writeBackIn:(Recording &)recording;
 @end
@@ -80,6 +82,14 @@ public:
         }
         _uses.push_back({texture, written});
         return true;
+    }
+    void finish(Recording &recording, const char *kind, bool serial) const;
+    void describe(bool writing, uint64_t &copies, uint64_t &bytes) const {
+        for (const Use &one : _uses) {
+            if (writing && !one.written) continue;
+            ++copies;
+            bytes += [one.texture copyPayload:writing];
+        }
     }
     void refresh(Recording &recording) const {
         for (const Use &one : _uses) [one.texture refreshIn:recording];

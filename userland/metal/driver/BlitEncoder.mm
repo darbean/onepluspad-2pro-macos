@@ -23,6 +23,7 @@ constexpr Units blitUnits = bit(UnitTransfer) | bit(UnitCompute);         // whi
     _recording = commandBuffer->_recording.get();
     _transfers = std::make_unique<Transfers>(*_recording, _copies, true);
     _recording->hazards.beginEncoder();
+    if (_recording->traceStages) _recording->beginStage(_recording->commands());
     return self;
 }
 
@@ -30,7 +31,7 @@ constexpr Units blitUnits = bit(UnitTransfer) | bit(UnitCompute);         // whi
 - (NSUInteger)getType { return 2; }                    // blit, as the base class numbers its encoders
 
 - (void)endEncoding {
-    _copies.writeBack(*_recording);
+    _copies.finish(*_recording, "blit", false);
     [super endEncoding];
 }
 

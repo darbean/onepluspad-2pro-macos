@@ -51,6 +51,7 @@ struct Submissions::Batch {
     std::vector<VkCommandBuffer> commands;
     std::vector<adreno::SurfaceUse> surfaces;
     std::vector<adreno::EventPoint> waits, signals;
+    std::vector<Recording *> traces;                   // in job order, once per recording in this batch
     std::vector<Submitted> finished;                   // work whose last commands these are
 };
 
@@ -93,16 +94,21 @@ NSError *Submissions::submit(Batch &batch, uint64_t start) {
     State &state = *_state;
     adreno::Device *gpu = state.device->_gpu;
     const uint64_t first = state.submitted + 1;
-    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
+    const uint64_t before = batch.traces.empty() ? 0 : mach_absolute_time();
+    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals, &state.submitted);
     NSError *refusal = nil;
     if (!value) {
         refusal = adreno::lost(gpu) ? gpuIsGone() : commandBufferError(MTLCommandBufferErrorNotPermitted, @"The GPU did not take the work");
         logRefusal(refusal.localizedDescription);
         for (const adreno::EventPoint &point : batch.signals) adreno::signal(gpu, point.event, point.value);
     }
+    for (size_t i = 0; i < batch.traces.size(); ++i)
+        batch.traces[i]->submitted(adreno::queueIdentity(state.queue), first, value, before, uint32_t(i), uint32_t(batch.traces.size()));
     for (Submitted &one : batch.finished) {
         if (!one.first) one.first = first;
-        one.value = value;
+        // Earlier segments can have no finished work of their own. A single batch can also span kernel jobs.
+        // Preserve the refusal for the caller, but retire only after the last accepted job on this queue.
+        one.value = state.submitted;
         one.refusal = refusal;
         [one.work wasSubmittedAs:value since:start error:refusal];
     }
@@ -110,7 +116,6 @@ NSError *Submissions::submit(Batch &batch, uint64_t start) {
     if (!value)                                        // which no completed value will tell anyone of
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = state.retirement] { retirement->finishDone(); });
     batch = {};
-    if (value) state.submitted = value;
     return refusal;
 }
 
@@ -148,7 +153,10 @@ void Submissions::submit(const id<AdrenoWork> __unsafe_unretained *works, NSUInt
                 if (p) submitPart();
                 else submit(batch, start);
             }
-            if (named != recording) nameSurfaces(*recording, batch.surfaces);
+            if (named != recording) {
+                nameSurfaces(*recording, batch.surfaces);
+                if (recording->traceFrame) batch.traces.push_back(recording);
+            }
             named = recording;
             if (segment->commands && !failure) batch.commands.push_back(segment->commands);
             batch.waits.insert(batch.waits.end(), segment->waits.begin(), segment->waits.end());

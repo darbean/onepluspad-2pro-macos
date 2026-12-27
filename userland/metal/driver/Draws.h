@@ -66,7 +66,11 @@ private:
     void endQuery();
     void bindVertexBuffers();
     void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const shader::TessellationFactors *_Nullable factors);
-    bool prepare(const Topology &topology);
+    bool prepare(const Topology &topology, NSUInteger count, NSUInteger instances, uint32_t flags);
+    bool _fetches = false;
+    uint32_t _blendKinds = 0;
+    FragmentBindings _bindings = {};
+    DrawItem _item = {};
     bool prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *_Nullable pipeline);
 
     Recording &_recording;

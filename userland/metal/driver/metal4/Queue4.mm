@@ -30,8 +30,12 @@ void recordOpenPasses(std::vector<std::unique_ptr<Recorded>> &all) {
         owner = nullptr;
     };
     for (const auto &one : all) {
-        if (one->head.pass && owner) owner->tail.join(std::move(one->head));
-        else if (one->head.pass) one->recording->fail(@"a render encoder that resumes none");
+        if (one->head.pass && owner) {
+            // The GPU executes both parts in the owner. Neither recording represents one complete sample.
+            owner->recording->incomplete();
+            one->recording->incomplete();
+            owner->tail.join(std::move(one->head));
+        } else if (one->head.pass) one->recording->fail(@"a render encoder that resumes none");
         if (one->headSuspends) continue;
         finish();
         if (one->tail.pass) owner = one.get();

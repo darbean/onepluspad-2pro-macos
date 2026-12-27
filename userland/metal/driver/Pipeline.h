@@ -31,6 +31,9 @@ struct VertexBuffers {
     MTLTessellationFactorStepFunction _factorStep;
     bool _scalesFactors;
     float _mostFactor;
+    bool _fetches;
+    uint32_t _blendKinds;
+    uint32_t _traceId;                                // process-local, per fitted pipeline
     uint8_t _usedColors;                               // the colour attachments its fragments read or may write
     bool _takesCommands;                               // from indirect command buffers
     MTL4RenderPipelineDescriptor *_Nullable _unspecialized;             // that leaves something of the attachments open

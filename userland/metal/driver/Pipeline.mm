@@ -5,6 +5,7 @@
 #include "Hazards.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <math.h>
 
@@ -95,6 +96,23 @@ VkPipelineColorBlendAttachmentState blendState(MTLRenderPipelineColorAttachmentD
 }
 static_assert(int(MTLBlendOperationAdd) == VK_BLEND_OP_ADD && int(MTLBlendOperationReverseSubtract) == VK_BLEND_OP_REVERSE_SUBTRACT &&
               int(MTLBlendOperationMin) == VK_BLEND_OP_MIN && int(MTLBlendOperationMax) == VK_BLEND_OP_MAX);
+
+// Union over blending attachments with writes. RGB factors alone cannot tell us pixel opacity.
+uint32_t blendKind(const VkPipelineColorBlendAttachmentState &s) {
+    enum : uint32_t { Premultiplied = 1, Straight = 2, Replace = 4, Additive = 8, Other = 16, AlphaOnly = 32 };
+    if (!s.blendEnable) return 0;
+    if (!(s.colorWriteMask & (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT))) return AlphaOnly;
+    if (s.colorBlendOp != VK_BLEND_OP_ADD) return Other;
+    if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+        if (s.srcColorBlendFactor == VK_BLEND_FACTOR_ONE) return Premultiplied;
+        if (s.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA) return Straight;
+    }
+    if (s.srcColorBlendFactor == VK_BLEND_FACTOR_ONE) {
+        if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO) return Replace;
+        if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ONE) return Additive;
+    }
+    return Other;
+}
 
 VkLogicOp logicOp(MTLLogicOperation operation) {
     static constexpr VkLogicOp all[] = {
@@ -236,11 +254,14 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
         if (error) *error = problem;
         return nil;
     }
+    static std::atomic<uint32_t> nextTraceId{1};
+    _traceId = nextTraceId.fetch_add(1, std::memory_order_relaxed);
     _vertex = _vertexStage.interface();
     _fragment = _fragmentStage.interface();
     for (unsigned i = 0; i < 8 && fragment; i++) {
         const shader::CompiledStage &compiled = fragment->_compiled;
         const bool writes = compiled.writesAttachments >> i & 1 && descriptor.colorAttachments[i].writeMask != MTLColorWriteMaskNone;
+        if (writes && !descriptor.logicOperationEnabled) _blendKinds |= blendKind(blendState(descriptor.colorAttachments[i]));
         if (writes || compiled.readsAttachments >> i & 1) _usedColors |= 1 << i;
     }
     _takesCommands = vertex->_compiled.key.takesCommands;
@@ -316,10 +337,11 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
         blend[i] = blendState(attachment);
         if (formats[i] != VK_FORMAT_UNDEFINED) colors = i + 1;
     }
+    _fetches = fragment && fragment->readsAttachments;
     const VkPipelineColorBlendStateCreateInfo blendInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         // Overlapping fragments take turns, which costs a flush each, so only where one reads what the last one wrote.
-        .flags = fragment && fragment->readsAttachments
+        .flags = _fetches
                      ? VkPipelineColorBlendStateCreateFlags(VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT)
                      : 0,
         .logicOpEnable = descriptor.logicOperationEnabled,

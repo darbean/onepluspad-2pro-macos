@@ -214,6 +214,12 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
     Hazards &hazards = recording.hazards;
     VkCommandBuffer commands = recording.commands();
 
+    const bool sample = recording.traceStages;
+    FrameStage refresh{.kind = "refresh"}, writeBack{.kind = "writeback"};
+    const auto account = [&](const Copies &copies) {
+        copies.describe(false, refresh.copies, refresh.bytes);
+        copies.describe(true, writeBack.copies, writeBack.bytes);
+    };
     bool matters = false;
     VkRect2D drawn = {};
     uint8_t usedColors = 0;
@@ -222,7 +228,7 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         matters |= part->commandsMatter();
         drawn = join(drawn, part->drawn);
         usedColors |= part->usedColors;
-        part->copies.refresh(recording);
+        if (sample) account(part->copies);
     }
     leaveOutUnused(usedColors);
     Copies targets;
@@ -230,7 +236,11 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         if (one.texture && one.texture->_copied) targets.add(one.texture, stores(one.store));
         if (one.resolveTexture && one.resolveTexture->_copied) targets.add(one.resolveTexture, resolves(one.store));
     });
+    if (sample) account(targets);
+    if (refresh.copies) recording.beginStage(commands);
+    for (PassPart *part : parts) part->copies.refresh(recording);
     targets.refresh(recording);
+    if (refresh.copies) recording.endStage(commands, std::move(refresh));
 
     hazards.beginScope();
     for (PassPart *part : parts) {
@@ -270,12 +280,69 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
             .pDepthAttachment = _depth.texture ? &depth : nullptr,
             .pStencilAttachment = _stencil.texture ? &stencil : nullptr,
         };
+        if (recording.traceFrame) {
+            const auto extent = rendering.renderArea.extent;
+            ++recording.passes;
+            recording.passPixels += uint64_t(extent.width) * extent.height * rendering.layerCount;
+            if (uint64_t(_width) * _height > uint64_t(recording.targetWidth) * recording.targetHeight) {
+                recording.targetWidth = _width;
+                recording.targetHeight = _height;
+            }
+        }
+        if (sample) recording.beginStage(commands);
         vkCmdBeginRendering(commands, &rendering);
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
-        vkCmdEndRendering(commands);
+        if (sample) {
+            FrameStage stage{.kind = "render", .choice = recording.finishRendering(commands), .scissor = drawn,
+                             .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
+            for (PassPart *part : parts) {
+                stage.coverage.merge(part->coverage);
+                stage.sources.merge(part->sources);
+                stage.draws += part->drawCount;
+                if (recording.probeDraws && !stage.choice.work.empty() && stage.draws <= recording.drawSlots) {
+                    stage.items.insert(stage.items.end(), part->items.begin(), part->items.end());
+                    stage.fragments.insert(part->fragments.begin(), part->fragments.end());
+                }
+                stage.fetches += part->fetches;
+                stage.blends += part->blends;
+            }
+            forEachAttachment([&](const Attachment &one) {
+                if (!one.texture) return;
+                stage.loads += one.load == MTLLoadActionLoad;
+                stage.stores += stores(one.store);
+                stage.resolves += resolves(one.store) && one.resolveTexture && one.resolveMode != VK_RESOLVE_MODE_NONE;
+                stage.temporary += one.texture.storageMode == MTLStorageModeMemoryless;
+            });
+            const size_t ordinal = recording.stageOrdinal();
+            FrameStores &history = *recording.frameStores;
+            stage.historyShort = !FrameStores::stageBit(ordinal);
+            for (PassPart *part : parts)
+                for (const auto &entry : part->accesses.entries())
+                    if (entry.state.reads & bit(UnitFragment))
+                        stage.fragmentFrom |= history.prior(&entry.memory->_place);
+            // All attachments see the history before this pass, even when they alias each other.
+            for (uint32_t i = 0; i < _colors; ++i) {
+                const Attachment &one = _color[i];
+                if (one.texture && !one.texture.isMemoryless && colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+                    stage.loadFrom |= history.prior(&one.texture->_memory->_place);
+            }
+            for (uint32_t i = 0; i < _colors; ++i) {
+                const Attachment &one = _color[i];
+                if (!one.texture) continue;
+                const bool stored = !one.texture.isMemoryless && colors[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+                const bool resolved = colors[i].resolveMode != VK_RESOLVE_MODE_NONE && !one.resolveTexture.isMemoryless;
+                history.record(ordinal, stored ? &one.texture->_memory->_place : nullptr,
+                               resolved ? &one.resolveTexture->_memory->_place : nullptr);
+            }
+            recording.endStage(commands, std::move(stage));
+        } else {
+            vkCmdEndRendering(commands);
+        }
+        if (writeBack.copies) recording.beginStage(commands);
         targets.writeBack(recording);
         for (PassPart *part : parts) part->copies.writeBack(recording);
+        if (writeBack.copies) recording.endStage(commands, std::move(writeBack));
     }
 
     bool counted = false;

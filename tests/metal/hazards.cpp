@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Which waits the Metal driver puts between encoders: none missing, and none twice.
+#include "../../userland/metal/driver/FrameTrace.h"
 #include "../../userland/metal/driver/Hazards.h"
 
 #include <cstdio>
@@ -178,9 +179,145 @@ void tablesOfBothKinds() {
     }
 }
 
+void renderPhases() {
+    RenderPhases p;
+    const uint64_t marks[] = {10, 12, 22, 23, 27, 32, 35};
+    if (!p.decode(7, 40, marks, 7, 2, true) || p.setup != 3 || p.prepare != 6 ||
+        p.body != 15 || p.tileEnd != 4 || p.tail != 5) failures++;
+    if (!p.decode(7, 40, marks, 2, 2, false) || p.setup != 3 || p.prepare || p.body != 2 || p.tileEnd || p.tail != 28) failures++;
+    const uint64_t reversed[] = {10, 12, 11, 14};
+    if (p.decode(7, 40, reversed, 4, 1, true) || p.decode(11, 40, marks, 7, 2, true) ||
+        p.decode(7, 34, marks, 7, 2, true) || p.decode(7, 40, marks, 6, 2, true) ||
+        p.decode(7, 40, marks, 1, 0, true) || p.decode(7, 40, marks, 0, 0, false)) failures++;
+    const uint64_t tied[] = {UINT64_MAX, UINT64_MAX};
+    if (!p.decode(0, UINT64_MAX, tied, 2, 0, false) || p.setup != UINT64_MAX || p.body || p.tail) failures++;
+
+    const uint8_t runs[] = {6, 8, 1};
+    const uint64_t split[] = {10, 12, 14, 16, 17, 22, 23, 27, 27, 29, 30, 32, 35};
+    if (!p.decode(7, 40, split, 13, 2, true, runs) || p.setup != 3 || p.prepare != 6 ||
+        p.lead != 2 || p.run[6] != 4 || p.run[8] != 2 || p.run[1] != 7 || p.entries != 1 ||
+        p.body != 15 || p.tileEnd != 4 || p.tail != 5) failures++;
+    const uint8_t bad[] = {6, 9, 1};
+    if (p.decode(7, 40, split, 13, 2, true, bad) || p.decode(7, 40, split, 12, 2, true, runs) ||
+        p.decode(7, 40, split, 2, 0, false, runs) || p.decode(7, 40, split, 13, UINT32_MAX, true, runs)) failures++;
+    // The largest individual interval belongs to the first run. The last wins across both tiles.
+    const uint8_t repeated[] = {6, 4, 6};
+    const uint64_t uneven[] = {0, 1, 2, 11, 12, 17, 18, 19, 20, 21, 22, 28, 29};
+    if (!p.decode(0, 29, uneven, 13, 2, true, repeated) || p.groups != 2 || p.hot != 2 || p.hotTicks != 11 ||
+        p.peakTile != 1 || p.peakTicks != 6 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    const uint64_t earlier[] = {0, 1, 2, 7, 11, 12, 17, 18, 19, 20, 20, 21, 22, 28, 29};
+    const uint64_t later[] = {0, 1, 2, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 28, 29};
+    if (!p.decode(0, 29, earlier, 15, 2, true, repeated, 0) || p.probed != 10 || p.prefix != 5 ||
+        p.hot != 2 || p.hotTicks != 11 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    if (!p.decode(0, 29, later, 15, 2, true, repeated, 2) || p.probed != 11 || p.prefix != 6 ||
+        p.hot != 2 || p.peakTile != 1 || p.peakTicks != 6 || p.groups != 2 || p.hotTicks != 11) failures++;
+    if (p.decode(0, 29, later, 15, 2, true, repeated, 1) || p.decode(0, 29, later, 15, 2, true, repeated, 3) ||
+        p.decode(0, 29, uneven, 13, 2, true, repeated, 0) || p.decode(0, 29, later, 15, 2, true, repeated)) failures++;
+    DrawItem item = {};
+    item.plane(10, 10, 1);
+    item.plane(7, 20, 2);
+    item.plane(14, 10, 3);
+    if (item.planes != 3 || item.width != 7 || item.height != 20 || item.format != 2) failures++;
+    const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
+    if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
+        p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;
+    const uint8_t last[] = {8, 1, 6};
+    const uint64_t zero[7] = {};
+    if (!p.decode(0, 0, zero, 7, 1, true, last) || p.groups != 1 || p.hot != 2 || p.hotTicks || p.peakTicks) failures++;
+    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot ||
+        p.prefix || p.probed) failures++;
+}
+
+void sampledScissors() {
+    struct Rect {
+        struct { uint32_t x, y; } offset;
+        struct { uint32_t width, height; } extent;
+    };
+    const Rect corners[] = {{{0, 0}, {1, 1}}, {{15, 15}, {1, 1}}, {{0, 0}, {0, 16}}};
+    ScissorCoverage a, b;
+    a.draw(corners, 3, 16, 16);
+    if (a.cells != (uint64_t(1) << 63 | 1) || a.fullDraws) failures++;
+    const Rect boundary = {{1, 0}, {1, 1}};
+    b.draw(&boundary, 1, 9, 8);
+    if (b.cells != 3) failures++;
+    b.draw(&boundary, 1, 0, 0);
+    if (b.cells != 3) failures++;
+    b = {};
+    const Rect middle = {{2, 2}, {2, 2}};
+    b.draw(&middle, 1, 16, 16);
+    a.merge(b);
+    if (a.cells != (uint64_t(1) << 63 | uint64_t(1) << 9 | 1) || a.fullDraws) failures++;
+    const Rect halves[] = {{{0, 0}, {8, 16}}, {{8, 0}, {8, 16}}};
+    b = {};
+    b.draw(halves, 2, 16, 16);
+    if (b.cells != UINT64_MAX || b.fullDraws) failures++;
+    const Rect full[] = {{{0, 0}, {16, 16}}, {{0, 0}, {16, 16}}};
+    b.draw(full, 2, 16, 16);
+    a.merge(b);
+    if (a.cells != UINT64_MAX || a.fullDraws != 1) failures++;
+}
+
+void sampledStores() {
+    FragmentBindings bindings;
+    bindings.add(0, true, true, false, false, false);
+    bindings.add(2, true, false, true, true, false);
+    bindings.add(4, false, false, false, false, true);
+    if (bindings.prior != 6 || bindings.sources != (4 | 16 | 8 | 64 | 128 | 256)) failures++;
+
+    Memory a, b;
+    FrameStores history;
+    history.record(0, nullptr, &a);                    // resolve from a transient color target
+    if (history.prior(&a) != 1 || history.prior(&b)) failures++;
+    history.record(3, &a, &b);                         // stages 1 and 2 were not render passes
+    history.record(3, &a, nullptr);
+    if (history.prior(&a) != 9 || history.prior(&b) != 8) failures++;
+    history.record(63, &b, nullptr);
+    history.record(64, &b, &a);
+    history.record(65, &a, nullptr);
+    if (history.prior(&b) != (uint64_t(1) << 63 | 8) || history.prior(&a) != 9) failures++;
+    if (FrameStores::stageBit(64) || FrameStores::stageBit(65) || FrameStores().prior(&a)) failures++;
+}
+
+void sampledDrawMix() {
+    struct Rect {
+        struct { uint32_t x, y; } offset;
+        struct { uint32_t width, height; } extent;
+    };
+    const Rect views[] = {{{0, 0}, {8, 8}}, {{0, 0}, {8, 8}}, {{0, 1}, {3, 2}}, {{0, 0}, {0, 8}}};
+    ScissorCoverage a, b;
+    a.draw(views, 4, 8, 8, true, false, true);
+    if (a.pixels != 134 || a.fetchPixels != 134 || a.texturePixels != 134 || a.blendPixels ||
+        a.fullDraws != 1 || a.fullFetch != 1 || a.fullBlend || a.fullTexture != 1) failures++;
+    a.draw(views + 2, 1, 8, 8, false, true, false);     // grid already full
+    b.draw(views, 1, 8, 8, true, true, false);
+    b.draw(views, 1, 8, 8, false, false, true);
+    b.draw(views + 3, 1, 8, 8, true, true, true);
+    a.merge(b);
+    if (a.pixels != 268 || a.fetchPixels != 198 || a.blendPixels != 70 || a.texturePixels != 198 ||
+        a.fullDraws != 3 || a.fullFetch != 2 || a.fullBlend != 1 || a.fullTexture != 2) failures++;
+    const Rect wide = {{0, 0}, {65536, 65536}};
+    b = {};
+    b.draw(&wide, 1, 65536, 65536, false, false, false);
+    if (b.pixels != (uint64_t(1) << 32) || b.fullDraws != 1 || b.fullTexture || b.texturePixels) failures++;
+
+    Memory x, y, z;
+    FrameStores stores;
+    stores.record(0, &x, nullptr);
+    stores.record(1, &z, nullptr);
+    stores.record(2, &y, nullptr);
+    FragmentSources left{stores.prior(&x), stores.prior(&y)};
+    FragmentSources right{stores.prior(&y), stores.prior(&z)};
+    left.merge(right);
+    if (left.textureFrom != 5 || left.declaredFrom != 6) failures++;
+}
+
 }  // namespace
 
 int main() {
+    renderPhases();
+    sampledScissors();
+    sampledStores();
+    sampledDrawMix();
     readsAfterWrites();
     eachReaderHasItsOwnTime();
     aWriteSettlesWhatWasBeforeIt();

@@ -167,10 +167,12 @@ static shader::SamplerState linear(float lodMax) {
 static void equalSamplersShareASlot() {
     const uint32_t a = reserveSampler(device, linear(1)), b = reserveSampler(device, linear(1)), c = reserveSampler(device, linear(2));
     CHECK(a && a == b && c && a != c);
+    CHECK(samplerFilters(device, a) == (2 | 16 | 64));
     releaseSlot(device, a);
     CHECK(reserveSampler(device, linear(1)) == a);     // the other user still has it
     releaseSlot(device, a);
     releaseSlot(device, b);
+    CHECK(samplerFilters(device, a) == 512);
     CHECK(reserveSampler(device, linear(3)) == a);     // with no user left the slot is anyone's
     releaseSlot(device, a);
     releaseSlot(device, c);
@@ -341,6 +343,10 @@ static void writesToATextureNotMadeForThemAreLost(Queue *queue) {
 static void theHeapMovesUnderCommandsBeingRecorded(Queue *queue) {
     const Picture target = picture(64, 64);
     VkPipeline pipeline = graphics("fragment0"), kernel = compute("kernel");
+    const FragmentStats fragment = fragmentStats(device, pipeline);
+    CHECK(fragment.valid && fragment.instructions);
+    CHECK(!fragmentStats(device, kernel).valid);
+    CHECK(!fragmentStats(device, VK_NULL_HANDLE).valid);
     VkCommandBuffer first = commands();
     CHECK(run(queue, first));
     recycle(device, first);
@@ -816,6 +822,209 @@ static std::set<std::string> about(char letter, const std::string &seen) {
 
 constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
 
+// A timestamp slot in tu_query_pool.cc holds availability then result. Use an ordinary timestamp at slot
+// zero to locate this pool in the executed IBs, and check that every marker writes its own complete slot.
+static void checkPhaseWrites(const fake::Job &job, uint32_t count, uint32_t capacity, bool detailed,
+                             std::span<const unsigned> atRun = {}, bool orderedReads = true) {
+    uint64_t result = 0, base = 0;
+    unsigned writes = 0, starts = 0, ends = 0, draws = 0, fences = 0;
+    uint32_t previous = 0, before = 0, counter = 0, reference = 0;
+    bool ordered = false;
+    Streams streams([&](const Packet &packet) {
+        const auto &p = packet.payload;
+        if (packet.opcode == CP_SET_MARKER) {
+            const uint32_t mode = p[0] & A8XX_CP_SET_MARKER_0_MODE__MASK;
+            if (mode == RM6_BIN_RENDER_START) {
+                ++starts;
+                draws = 0;
+            }
+            if (mode == RM6_BIN_RENDER_END) ++ends;
+        }
+        if (packet.opcode == CP_DRAW_INDX_OFFSET) ++draws;
+        if (packet.opcode == CP_EVENT_WRITE7 && (p[0] & CP_EVENT_WRITE7_0_EVENT__MASK) == SUBPASS_SLICE_FENCE)
+            ++fences;
+        if (packet.opcode == CP_REG_TO_MEM && p.size() >= 3) {
+            result = p[1] | uint64_t(p[2]) << 32;
+            ordered = before == CP_WAIT_FOR_IDLE && previous == CP_BARRIER;
+            counter = p[0];
+            if (base) CHECK(result != base + (2 * capacity + 1) * sizeof(uint64_t));
+        } else if (packet.opcode == CP_MEM_WRITE && p.size() == 4 && p[2] == 1 && !p[3]) {
+            const uint64_t slot = p[0] | uint64_t(p[1]) << 32;
+            if (!writes && previous == CP_REG_TO_MEM && result == slot + sizeof(uint64_t)) base = slot;
+            if (base) CHECK(slot != base + capacity * 2 * sizeof(uint64_t));
+            if (base && slot >= base && slot < base + capacity * 2 * sizeof(uint64_t)) {
+                CHECK(previous == CP_REG_TO_MEM && ordered);
+                if (!writes) reference = counter;
+                CHECK(counter == reference);
+                CHECK(result == slot + sizeof(uint64_t));
+                CHECK(slot == base + writes * 2 * sizeof(uint64_t));
+                if (detailed && writes) {
+                    const unsigned mark = writes - 1, stride = 3 + atRun.size(), pos = mark % stride;
+                    CHECK(ends == mark / stride && starts == ends + (pos != 0));
+                    if (pos == 1) CHECK(!draws);
+                    if (pos >= 2 && pos < stride - 1) CHECK(draws == atRun[pos - 2]);
+                    if (orderedReads && !atRun.empty() && (pos == 4 || pos == 7)) CHECK(fences == 1);
+                    if (pos == stride - 1) CHECK(atRun.empty() ? draws != 0 : draws == 6);
+                }
+                fences = 0;
+                ++writes;
+            }
+        }
+        before = previous;
+        previous = packet.opcode;
+    });
+    streams.run(job);
+    CHECK(writes == count + 1);
+}
+
+static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
+    VkPipeline fetch = graphics("fetch");
+    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    const VkCommandBufferInheritanceRenderingInfo inherited = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &format,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    const VkCommandBufferInheritanceInfo inheritance = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .pNext = &inherited};
+    uint32_t tiles = 0;
+    for (bool tight : {false, true}) {
+        // In the tight case the tile markers alone exactly fit after the reference timestamp.
+        const uint32_t capacity = tight ? 2 + 3 * tiles : 4096;
+        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
+        VkQueryPool pool;
+        CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
+        vkResetQueryPool(device->handle, pool, 0, capacity);
+        VkCommandBuffer buffer = commands(), children[2];
+        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+        for (auto &child : children) {
+            child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
+            const uint32_t base = &child == children ? 1 : 2;
+            for (unsigned i = 0; i < 3; ++i) {
+                const uint64_t pixels = (uint64_t(base) << 32) + i;
+                if (i && base == 1)
+                    traceDraw(child, capacity, 0, 0, 0, pixels, i == 1);
+                else
+                    traceDraw(child, capacity, i ? 8u << i : base, 1u << i, i ? uint64_t(1) << (60 + i) : 0, pixels, i == 1);
+                draw(child, i ? fetch : plain, {1024, 1024}, i);
+            }
+            CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
+            vkCmdExecuteCommands(buffer, 1, &child);
+        }
+        const auto r = finishRendering(buffer, {pool, 1, true});
+        CHECK(r.tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 6u));
+        CHECK(r.count == 1 + (3 + r.kinds.size()) * r.tiles);
+        if (tight) CHECK(tiles == r.tiles && r.count == capacity - 1);
+        tiles = r.tiles;
+        CHECK(run(queue, buffer));
+        const uint8_t kinds[] = {6, 8, 1, 6, 8, 7};
+        const unsigned atRun[] = {0, 1, 1, 3, 4, 4};
+        CHECK(std::equal(r.kinds.begin(), r.kinds.end(), kinds));
+        CHECK(r.work.size() == r.kinds.size());
+        for (unsigned j = 0; j < r.work.size(); j += 3) {
+            const uint32_t base = j == 0 ? 1 : 2;
+            const auto &first = r.work[j], &flush = r.work[j + 1], &both = r.work[j + 2];
+            CHECK(first.pixels == uint64_t(base) << 32 && first.draws == 1 && !first.full);
+            CHECK(!first.prior && first.sources == base && first.blends == 1);
+            CHECK(!flush.draws && !flush.full && !flush.pixels && !flush.prior && !flush.sources && !flush.blends);
+            CHECK(both.draws == 2 && both.full == 1 && both.pixels == (uint64_t(base) << 33) + 3);
+            if (base == 1) CHECK(!both.prior && !both.sources && !both.blends);
+            else CHECK(both.prior == uint64_t(3) << 61 && both.sources == 48 && both.blends == 6);
+        }
+        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {atRun, r.kinds.size()});
+        recycle(device, buffer);
+        for (auto child : children) recycle(device, child);
+        vkDestroyQueryPool(device->handle, pool, nullptr);
+    }
+    // Adjacent equal masks from different children must remain distinct. The tight pool
+    // could hold both original runs, but cannot also hold the interior timestamp.
+    for (bool tight : {false, true}) {
+        const uint32_t capacity = tight ? 2 + 5 * tiles : 4096;
+        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
+        VkQueryPool pool;
+        CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
+        vkResetQueryPool(device->handle, pool, 0, capacity);
+        VkCommandBuffer buffer = commands(), children[2];
+        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+        for (auto &child : children) {
+            child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
+            for (unsigned i = 0; i < 3; ++i) {
+                traceDraw(child, capacity, 1u << i, 1u << i, 0, i + 1, !i, true);
+                draw(child, plain, {1024, 1024}, i);
+            }
+            CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
+            vkCmdExecuteCommands(buffer, 1, &child);
+        }
+        const auto r = finishRendering(buffer, {pool, 1, true, 1});
+        CHECK(r.tiles == tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 2u));
+        CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : 6) * tiles);
+        if (tight) CHECK(!r.probeRun && !r.probeAfter);
+        else {
+            CHECK(r.probeRun == 1 && (r.probeAfter == 1 || r.probeAfter == 2));
+            CHECK(r.kinds[0] == 6 && r.kinds[1] == 6);
+            for (const auto &w : r.work)
+                CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
+        }
+        CHECK(run(queue, buffer));
+        const unsigned cuts[] = {0, 3, 3 + r.probeAfter};
+        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {cuts, tight ? 0u : 3u}, false);
+        recycle(device, buffer);
+        for (auto child : children) recycle(device, child);
+        vkDestroyQueryPool(device->handle, pool, nullptr);
+    }
+    vkDestroyPipeline(device->handle, fetch, nullptr);
+}
+
+static void reportedModeMatchesTheDrawStream(Queue *queue) {
+    const Picture target = picture(1024, 1024);
+    VkPipeline pipeline = graphics("fragment0");
+    for (bool tiled : {true, false}) {
+        tu_env.debug = tiled ? tileMemory : noTileMemory;
+        if (tiled) sampledDrawRuns(queue, target, pipeline);
+        VkCommandBuffer buffer = commands();
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}});
+        draw(buffer, pipeline, {1024, 1024});
+        const RenderDecision decision = finishRendering(buffer);
+        CHECK(run(queue, buffer));
+        CHECK((look(fake::jobs.back()).tiles != 0) == tiled);
+        CHECK(decision.mode && !strcmp(decision.mode, tiled ? "gmem" : "sysmem"));
+        CHECK(decision.reason && !strcmp(decision.reason, tiled ? "TU_DEBUG(GMEM)" : "TU_DEBUG(SYSMEM)"));
+        CHECK(!decision.count && !decision.overflow);
+        const unsigned tiles = look(fake::jobs.back()).tiles;
+        recycle(device, buffer);
+        for (bool split : {false, true}) {
+            const uint32_t expected = tiled && split ? 1 + 3 * tiles : 2;
+            for (uint32_t capacity : {2 * expected + 1, expected + 1, expected}) {
+                const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                                    .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
+                VkQueryPool pool;
+                CHECK(device->hostQueryReset);
+                CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
+                vkResetQueryPool(device->handle, pool, 0, capacity);
+                buffer = commands();
+                vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
+                beginPass(buffer, target, {{0, 0}, {1024, 1024}});
+                draw(buffer, pipeline, {1024, 1024});
+                const auto traced = finishRendering(buffer, {pool, 1, split});
+                CHECK(traced.first == 1 && traced.tiles == tiles && traced.count == std::min(expected, capacity - 1));
+                CHECK(traced.overflow == (capacity == expected));
+                beginPass(buffer, target, {{0, 0}, {1024, 1024}});
+                draw(buffer, pipeline, {1024, 1024});
+                vkCmdEndRendering(buffer);
+                CHECK(run(queue, buffer));
+                CHECK(look(fake::jobs.back()).tiles == 2 * tiles);
+                checkPhaseWrites(fake::jobs.back(), traced.count, capacity, tiled && split);
+                recycle(device, buffer);
+                vkDestroyQueryPool(device->handle, pool, nullptr);
+            }
+        }
+    }
+    tu_env.debug = 0;
+    vkDestroyPipeline(device->handle, pipeline, nullptr);
+    destroy(target);
+}
+
 // The commands for two pictures are those for one that has both, but for the addresses.
 static void depthAndStencilMayBeTwoPictures(Queue *queue) {
     constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -1107,7 +1316,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
             CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
         const EventPoint waits[] = {{event, 0}}, signals[] = {{event, count}};
         const size_t before = fake::jobs.size();
-        CHECK(submit(device, queue, buffers, {}, waits, signals) == fake::jobs.back().value);
+        uint64_t last = completed(queue);
+        const uint64_t first = last + 1;
+        const uint64_t value = submit(device, queue, buffers, {}, waits, signals, &last);
+        CHECK(value && value == last && last == fake::jobs.back().value && first == fake::jobs[before].value);
         size_t streams = 0, begins = 0;
         for (size_t i = before; i < fake::jobs.size(); i++) {
             const fake::Job &job = fake::jobs[i];
@@ -1183,11 +1395,24 @@ static void waitingReadsMemoryFirst(Queue *queue) {
     other.join();
     recycle(device, buffer);
 
-    fake::refuseSubmit = true;
+    fake::refuseNthSubmit = 1;
     buffer = commands();
     CHECK(!run(queue, buffer));
-    fake::refuseSubmit = false;
     recycle(device, buffer);
+
+    // More names than one kernel job holds. The first job is still in flight after the second is refused.
+    Event *event = makeEvent(device, 0);
+    const std::vector<EventPoint> waits(256, EventPoint{event, 0});
+    uint64_t last = completed(queue);
+    const uint64_t first = last + 1;
+    fake::refuseNthSubmit = 2;
+    CHECK(!submit(device, queue, {}, {}, waits, {}, &last));
+    CHECK(last == first && completed(queue) < last);
+    fake::refuseNthSubmit = 1;
+    CHECK(!submit(device, queue, {}, {}, {}, {}, &last) && last == first);
+    fake::finish(1);
+    CHECK(completed(queue) == last);
+    freeEvent(device, event);
     fake::finishAtOnce(true);
 }
 
@@ -1291,6 +1516,7 @@ int main(int, char **arguments) {
     memorylessMemoryGetsItsPagesOnce(queue);
     aBarrierForVertexFunctionsLeavesTileMemory(queue);
     onlyTilesOfTheRenderAreaAreDrawn(queue);
+    reportedModeMatchesTheDrawStream(queue);
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);

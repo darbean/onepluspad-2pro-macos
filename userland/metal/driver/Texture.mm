@@ -124,6 +124,19 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     };
 }
 
+// Serial compute dispatches and reads have their own markers. A concurrent
+// encoder or blit keeps a single interval, including the copies it needs.
+void Copies::finish(Recording &recording, const char *kind, bool serial) const {
+    if (!recording.traceStages) return writeBack(recording);
+    FrameStage stage{.kind = serial ? "writeback" : kind};
+    describe(true, stage.copies, stage.bytes);
+    if (!serial) describe(false, stage.copies, stage.bytes);
+    if (serial && !stage.copies) return;
+    if (serial) recording.beginStage(recording.commands());
+    writeBack(recording);
+    recording.endStage(recording.commands(), std::move(stage));
+}
+
 @implementation AdrenoTexture {
     bool _ownsImage;
     os_unfair_lock _lock;
@@ -135,7 +148,6 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     AdrenoBuffer *_source;                             // this is a copy of
     NSUInteger _bufferOffset;                          // of the texels in either
     NSUInteger _texelBytes, _plane;
-    bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
     AdrenoBuffer *_codedRows;                          // adreno::CodedRows: the copy is of colours, and the surface holds codes
     uint32_t _conversionSlot;
 }
@@ -453,6 +465,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     recording.recordBarrier();
     recording.conversions++;
     adreno::convert(_device->_gpu, recording.commands(), conversion, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height));
+}
+
+// Payload of buffer/image transfers only. Coded surfaces use a compute conversion instead.
+- (uint64_t)copyPayload:(bool)writing {
+    const uint64_t second = writing ? 0 : [_second copyPayload:false];
+    return second + (_source && !_codedRows ? _shape.width * _shape.height * _texelBytes : 0);
 }
 
 - (void)refreshIn:(Recording &)recording {

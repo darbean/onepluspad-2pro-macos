@@ -256,6 +256,8 @@ STAGE(Fragment, fragment)
     if ([(id)used isKindOfClass:AdrenoTexture.class] && ((AdrenoTexture *)used)->_copied)
         _part->copies.add((AdrenoTexture *)used, usage & MTLResourceUsageWrite);
     _draws->use(used->_memory, unitsOf(stages), usage & MTLResourceUsageWrite);
+    if (_recording->traceStages && (stages & MTLRenderStageFragment))
+        _part->sources.declaredFrom |= _recording->frameStores->prior(&used->_memory->_place);
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])resources
                count:(NSUInteger)count

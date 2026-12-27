@@ -215,7 +215,7 @@ void Draws::bindVertexBuffers() {
 }
 
 // Everything a draw needs besides itself; false when it cannot be drawn.
-bool Draws::prepare(const Topology &topology) {
+bool Draws::prepare(const Topology &topology, NSUInteger count, NSUInteger instances, uint32_t flags) {
     if (!_pipeline) {
         _recording.fail(@"a draw without a render pipeline");
         return false;
@@ -229,6 +229,32 @@ bool Draws::prepare(const Topology &topology) {
             _bound = fitting->_pipeline;
         }
         writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, nullptr);
+        if (_recording.traceStages) {
+            // Parallel parts only read earlier stores. RenderPass records new stores after all parts finish.
+            _fetches = fitting->_fetches;
+            _blendKinds = fitting->_blendKinds;
+            _bindings = {};
+            if (_recording.probeDraws) {
+                _item = {};
+                _item.pipeline = fitting->_traceId;
+                if (_part.items.size() < _recording.drawSlots) {
+                    // The fitted pipeline is alive here. Parallel encoders own separate parts.
+                    auto [entry, fresh] = _part.fragments.try_emplace(_item.pipeline);
+                    if (fresh) entry->second = adreno::fragmentStats(_recording.device->_gpu, _bound);
+                }
+                _item.filters = _fragment->samplerFilters(_recording.device->_gpu, fitting->_fragment);
+            }
+            _fragment->forEachTexturePlane(fitting->_fragment.arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+                if (_recording.probeDraws) {
+                    const auto &shape = texture->_shape;
+                    _item.plane(uint32_t(shape.width), uint32_t(shape.height), uint32_t(shape.pixelFormat));
+                }
+                AdrenoMemory *__unsafe_unretained memory = texture->_memory;
+                _bindings.add(_recording.frameStores->prior(&memory->_place), memory->_surface, texture->_compressed,
+                              texture->_copied, bool(texture->_codes), written);
+            });
+            _part.sources.textureFrom |= _bindings.prior;
+        }
     }
     if (_pipelineChanged || _vertex.changed()) {
         if (_vertex->coded(_pipeline->_vertex.arguments)) {
@@ -258,17 +284,45 @@ bool Draws::prepare(const Topology &topology) {
         vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
     }
+    if (_recording.traceStages) {
+        auto &coverage = _part.coverage;
+        const auto pixels = coverage.pixels;
+        const auto full = coverage.fullDraws;
+        coverage.draw(_scissors, _viewports, _pass.width(), _pass.height(), _fetches, _blendKinds != 0, _bindings.sources != 0);
+        if (_recording.drawSlots)
+            adreno::traceDraw(_commands, _recording.drawSlots, _bindings.sources, _blendKinds, _bindings.prior,
+                              coverage.pixels - pixels, coverage.fullDraws != full, _recording.probeDraws);
+        if (_recording.probeDraws && _part.items.size() < _recording.drawSlots) {
+            auto &item = _part.items.emplace_back(_item);
+            item.pixels = coverage.pixels - pixels;
+            item.full = coverage.fullDraws != full;
+            item.sources = _bindings.sources;
+            item.blends = _blendKinds;
+            item.views = _viewports;
+            item.x = uint32_t(_scissor.offset.x);
+            item.y = uint32_t(_scissor.offset.y);
+            item.w = _scissor.extent.width;
+            item.h = _scissor.extent.height;
+            item.topology = topology.vulkan;
+            item.flags = flags;                       // bit 0 indexed, bit 1 indirect (counts unknown)
+            item.count = uint32_t(count);
+            item.instances = uint32_t(instances);
+        }
+        ++_part.drawCount;
+        _part.fetches += _fetches;
+        _part.blends += _blendKinds != 0;
+    }
     _part.drawn = join(_part.drawn, _scissor);
     _part.draws = true;
     return true;
 }
 
 void Draws::draw(MTLPrimitiveType type, NSUInteger start, NSUInteger count, NSUInteger instances, NSUInteger baseInstance) {
-    if (prepare(topologies[type])) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
+    if (prepare(topologies[type], count, instances, 0)) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
 }
 void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, NSUInteger count, NSUInteger instances,
                         NSInteger baseVertex, NSUInteger baseInstance) {
-    if (!prepare(topologies[type])) return;
+    if (!prepare(topologies[type], count, instances, 1)) return;
     adreno::bindIndices(_commands, indices, vulkanType(indexType));
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance));
 }
@@ -276,18 +330,18 @@ void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MT
 // Metal and Vulkan lay the arguments of indirect draws out alike.
 void Draws::drawIndirect(MTLPrimitiveType type, uint64_t arguments) {
     static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
-    if (prepare(topologies[type])) adreno::drawIndirect(_commands, arguments);
+    if (prepare(topologies[type], 0, 0, 2)) adreno::drawIndirect(_commands, arguments);
 }
 void Draws::drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, uint64_t arguments) {
     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
-    if (!prepare(topologies[type])) return;
+    if (!prepare(topologies[type], 0, 0, 3)) return;
     adreno::bindIndices(_commands, indices, vulkanType(indexType));
     adreno::drawIndexedIndirect(_commands, arguments);
 }
 
 // A patch is one vertex, whose index is the patch's; see shader::TessellationFactors.
 void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance) {
-    if (!prepare(patches)) return;
+    if (!prepare(patches, count, instances, indices.address != 0)) return;
     if (!indices.address) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
     adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
@@ -300,7 +354,7 @@ bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipel
         _recording.fail(@"a render pipeline without supportIndirectCommandBuffers, or of patches, for an indirect command buffer");
         return false;
     }
-    if (!prepare(topologies[MTLPrimitiveTypeTriangle])) return false;
+    if (!prepare(topologies[MTLPrimitiveTypeTriangle], 0, 0, 4)) return false;
     upkeep.retain(commands);
     use(commands->_memory, bit(UnitCommand) | bit(UnitVertex) | bit(UnitFragment), false);
     return true;

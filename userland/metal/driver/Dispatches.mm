@@ -31,7 +31,10 @@ void Dispatches::setStageInRegion(const MTLRegion &region) {
 // Brings a copy up to date, once: nothing but a dispatch of this encoder that has the rows as a buffer could change them after that.
 void Dispatches::refresh(AdrenoTexture *texture, bool written) {
     if (!_copies.add(texture, written)) return;
+    const bool sample = _serial && _recording.traceStages;
+    if (sample) _recording.beginStage(_recording.commands());
     [texture refreshIn:_recording];
+    if (sample) _recording.endStage(_recording.commands(), FrameStage{.kind = "refresh", .copies = 1, .bytes = [texture copyPayload:false]});
     _recording.hazards.beginScope();
 }
 
@@ -46,6 +49,8 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
     VkCommandBuffer commands = _recording.commands();
 
     _arguments->forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { refresh(texture, written); });
+    const bool sample = _serial && _recording.traceStages;
+    if (sample) _recording.beginStage(commands);
     if (fitting != _bound || _conversions != _recording.conversions) {
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
         _arguments.rewrite();
@@ -76,6 +81,7 @@ void Dispatches::dispatch(const adreno::Dispatch &asked, AdrenoMemory *indirect)
     dispatch.threadgroupBytes = declared;
     forEachBit(used.threadgroupBuffers, [&](unsigned i) { dispatch.threadgroupBytes += (_threadgroupBytes[i] + 15) & ~15u; });
     adreno::dispatch(commands, dispatch);
+    if (sample) _recording.endStage(commands, FrameStage{.kind = "dispatch"});
 }
 
 void Dispatches::dispatchThreadgroups(MTLSize threadgroups, MTLSize threads) {

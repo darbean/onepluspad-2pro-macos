@@ -21,11 +21,12 @@
     _type = type;
     _dispatches = std::make_unique<Dispatches>(*_recording, _copies, type == MTLDispatchTypeSerial);
     _recording->hazards.beginEncoder();
+    if (_recording->traceStages && _type != MTLDispatchTypeSerial) _recording->beginStage(_recording->commands());
     return self;
 }
 
 - (void)endEncoding {
-    _copies.writeBack(*_recording);
+    _copies.finish(*_recording, "compute", _type == MTLDispatchTypeSerial);
     [super endEncoding];
 }
 
