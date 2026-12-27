@@ -10,6 +10,7 @@ import re
 import runpy
 import struct
 import sys
+import tempfile
 import tomllib
 
 DEFAULT_USER = 'erhai'
@@ -241,6 +242,8 @@ def _inventory_tools_key():
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     files = ['image/macho_inventory.c', 'image/trust_gate.py', 'image/apfs_vm.py']
+    if sys.platform == 'darwin':
+        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
     files += ['image/' + p for p in tools['linux-apfs-rw'].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
@@ -255,6 +258,9 @@ def _write_root_inventory_from(inventory, dest):
 
 
 def final_trustcache(work, inputs):
+    if sys.platform == 'darwin':
+        with tempfile.TemporaryDirectory(dir=work, prefix='.cached-inventory-') as folder:
+            return _final_trustcache(work, inputs, Path(folder))
     return _final_trustcache(work, inputs, work)
 
 
@@ -323,7 +329,7 @@ def _final_trustcache(work, inputs, cache_stage):
                     pc['evict'](cache_root, 'root-inventory', root_inv_key)
             prev_env = dict(os.environ)
             try:
-                if inputs is not None:
+                if inputs is not None and sys.platform != 'darwin':
                     tools_lock = tomllib.loads((PROJECT / 'pins/image-tools.lock.toml').read_text())
                     volumes_mod = runpy.run_path(str(SUPPORT / 'volumes.py'))
                     need_headers = not os.environ.get('APFS_PREBUILT_DIR')
@@ -337,7 +343,7 @@ def _final_trustcache(work, inputs, cache_stage):
                         if archive.is_file() and pin['archive_env'] not in os.environ:
                             os.environ[pin['archive_env']] = str(archive)
                 inventory = trust_gate.scan(root, data, work, trust_gate.prepare_scanner(work), root_inventory=system,
-                                            project_image=project)
+                                            project_image=project, binding=binding)
             finally:
                 os.environ.clear()
                 os.environ.update(prev_env)
@@ -366,6 +372,9 @@ def _recipe_volume_digests(profile_path):
     hashes = {}
     for vol in ('Data', 'Project'):
         h = hashlib.sha256()
+        if sys.platform == 'darwin':
+            h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
+            h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
             h.update(json.dumps(cfg.get('project_mounts', [])).encode() + b'\0')
         if vol == 'Data':

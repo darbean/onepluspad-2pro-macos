@@ -5,7 +5,7 @@
 
 本页写给开发者，讲电脑路线（在电脑上构建安装包、经 USB 从电脑安装、升级和恢复）、构建的要求和输入、各个构建目标和它们的产物。只是想装到平板上的，按[安装、升级与恢复](INSTALL.md)在平板上安装就够了。各部件为什么这样设计，见[架构](ARCHITECTURE.md)。
 
-`tools/build` 只在 x86_64 Linux 上运行，在源码目录里执行。`--inputs` 和 `--output` 都要在源码目录之外：构建产物里有 Apple 和原厂的文件，不能进仓库。
+`tools/build` 在 x86_64 Linux 上运行，也支持在 Apple Silicon Mac 上以预构建模式独立构建，见 [在 Apple Silicon Mac 上构建](BUILD-MACOS.md)。在源码目录里执行。`--inputs` 和 `--output` 都要在源码目录之外：构建产物里有 Apple 和原厂的文件，不能进仓库。
 
 ## 两种构建方式
 

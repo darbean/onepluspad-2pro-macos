@@ -5,7 +5,7 @@
 
 This page is for developers: the computer route (building a bundle on a computer, installing, upgrading and recovering from it over USB), what a build needs and takes as input, the build targets and what they produce. To install on a tablet, installing on the tablet itself as in [Installation, upgrades and recovery](INSTALL.en.md) is all you need. Why the parts are designed the way they are is in [Architecture](ARCHITECTURE.en.md).
 
-`tools/build` runs only on x86_64 Linux, from the source directory. `--inputs` and `--output` must both be outside the source directory: build products contain Apple and stock files that must not enter the repository.
+Run `tools/build` from the source directory on x86_64 Linux. This branch also supports prebuilt mode on [Apple Silicon Macs](BUILD-MACOS.md) (guide in Chinese). `--inputs` and `--output` must both be outside the source directory: build products contain Apple and stock files that must not enter the repository.
 
 ## Two ways to build
 

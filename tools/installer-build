@@ -17,6 +17,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 
@@ -259,7 +260,9 @@ def rust_archive(archive, prefix):
     """Merge a Rust release archive into PREFIX: its rust-installer components, or else its programs into bin."""
     (prefix / 'bin').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=prefix.parent) as tmp:
-        subprocess.run(['tar', '-xJf', archive, '-C', tmp], check=True)
+        with tarfile.open(archive, 'r:*') as stream:
+            # Docker Desktop's Rosetta x86_64 container: GNU tar's nested mkdir fails with ENOSYS.
+            stream.extractall(tmp, filter='fully_trusted')
         (top,) = Path(tmp).iterdir()
         if (top / 'components').is_file():
             for component in (top / 'components').read_text().split():
