@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 #include "../shader_abi.h"
+#include "draw_trace.h"
 #include "coded_rows.h"
 
 namespace adreno {
@@ -106,12 +107,14 @@ struct RenderDecision {
     uint32_t first, count, tiles;
     bool overflow;
     uint32_t probeRun, probeAfter;                    // zero draws before the cut means no probe
+    bool targeted;                                   // cut before a repeated final shape
     std::vector<uint8_t> kinds;
     std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
 };
 void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
                bool detail = false);
-RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {});  // vkCmdEndRendering with Turnip's actual choice
+// vkCmdEndRendering with Turnip's actual choice. Items follow secondary execution order.
+RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {}, std::span<const DrawItem> items = {});
 
 struct Dispatch {
     uint32_t threadsPerThreadgroup[3];

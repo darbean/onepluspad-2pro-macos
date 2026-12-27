@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "../backend/draw_trace.h"
 #include <stdint.h>
 #include <span>
 #include <unordered_map>
@@ -71,20 +72,6 @@ struct RenderPhases {
             body = marks[1] - marks[0];
         }
         return true;
-    }
-};
-
-// Direct fragment bindings only. The largest plane and union of filters do not imply a pairing.
-struct DrawItem {
-    uint64_t pixels;
-    uint32_t pipeline, planes, width, height, format, filters, sources, blends;
-    uint32_t views, full, x, y, w, h, topology, flags, count, instances;
-
-    void plane(uint32_t cols, uint32_t rows, uint32_t pixelFormat) {
-        if (planes++ && uint64_t(cols) * rows <= uint64_t(width) * height) return;
-        width = cols;
-        height = rows;
-        format = pixelFormat;
     }
 };
 

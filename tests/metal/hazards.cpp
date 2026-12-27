@@ -218,6 +218,21 @@ void renderPhases() {
     item.plane(7, 20, 2);
     item.plane(14, 10, 3);
     if (item.planes != 3 || item.width != 7 || item.height != 20 || item.format != 2) failures++;
+    DrawItem draws[4] = {};
+    for (auto &d : draws) {
+        d.pipeline = 1;
+        d.plane(128, 64, 2);
+    }
+    if (DrawItem::boundary({}) || DrawItem::boundary(draws)) failures++;
+    draws[0].width = 64;
+    if (DrawItem::boundary(draws) != 1 || DrawItem::boundary({draws, 2})) failures++;
+    draws[1].pipeline = 2;
+    if (DrawItem::boundary(draws) != 2) failures++;
+    draws[2].format = 1;
+    if (DrawItem::boundary(draws)) failures++;
+    draws[2].format = 2;
+    draws[3].plane(1, 1, 3);
+    if (DrawItem::boundary(draws)) failures++;
     const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
     if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
         p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;

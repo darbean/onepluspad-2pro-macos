@@ -66,6 +66,8 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
     if (char *first = static_cast<char *>(IOSurfaceGetBaseAddressOfPlane(surface, 0)))
         memory->_allocation.contents = first - IOSurfaceGetOffsetOfPlane(surface, 0);
     memory->_surface = IOSurfaceRef(CFRetain(surface));
+    static std::atomic<uint64_t> nextImport{1};
+    memory->_traceImport = nextImport.fetch_add(1, std::memory_order_relaxed);
     return memory;
 }
 

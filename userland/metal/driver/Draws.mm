@@ -4,6 +4,7 @@
 #import "States.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace {
 
@@ -244,12 +245,21 @@ bool Draws::prepare(const Topology &topology, NSUInteger count, NSUInteger insta
                 }
                 _item.filters = _fragment->samplerFilters(_recording.device->_gpu, fitting->_fragment);
             }
-            _fragment->forEachTexturePlane(fitting->_fragment.arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+            const auto &args = fitting->_fragment.arguments;
+            _fragment->forEachTexturePlane(args, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+                AdrenoMemory *__unsafe_unretained memory = texture->_memory;
                 if (_recording.probeDraws) {
                     const auto &shape = texture->_shape;
                     _item.plane(uint32_t(shape.width), uint32_t(shape.height), uint32_t(shape.pixelFormat));
+                    // A slot-only binding is absent from this visit. Count all declared slots.
+                    if (_item.planes == 1 && !texture->_second && !written && !texture->_compressed &&
+                        !texture->_copied && !texture->_codes && memory->_surface &&
+                        std::popcount(args.textures[0]) + std::popcount(args.textures[1]) == 1 &&
+                        IOSurfaceGetPlaneCount(memory->_surface) <= 1) {
+                        _item.backing = memory->_traceImport;
+                        _item.seed = IOSurfaceGetSeed(memory->_surface);
+                    }
                 }
-                AdrenoMemory *__unsafe_unretained memory = texture->_memory;
                 _bindings.add(_recording.frameStores->prior(&memory->_place), memory->_surface, texture->_compressed,
                               texture->_copied, bool(texture->_codes), written);
             });
@@ -297,6 +307,7 @@ bool Draws::prepare(const Topology &topology, NSUInteger count, NSUInteger insta
             item.pixels = coverage.pixels - pixels;
             item.full = coverage.fullDraws != full;
             item.sources = _bindings.sources;
+            item.prior = _bindings.prior;
             item.blends = _blendKinds;
             item.views = _viewports;
             item.x = uint32_t(_scissor.offset.x);

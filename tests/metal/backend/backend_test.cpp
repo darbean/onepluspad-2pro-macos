@@ -937,7 +937,9 @@ static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
     }
     // Adjacent equal masks from different children must remain distinct. The tight pool
     // could hold both original runs, but cannot also hold the interior timestamp.
-    for (bool tight : {false, true}) {
+    enum Input { NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate };
+    for (Input input : {NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate}) {
+        const bool tight = input == Tight, flush = input == AfterFlush;
         const uint32_t capacity = tight ? 2 + 5 * tiles : 4096;
         const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
@@ -947,28 +949,52 @@ static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
         VkCommandBuffer buffer = commands(), children[2];
         vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
         beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+        DrawItem items[6] = {};
+        unsigned n = 0;
         for (auto &child : children) {
             child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
             for (unsigned i = 0; i < 3; ++i) {
-                traceDraw(child, capacity, 1u << i, 1u << i, 0, i + 1, !i, true);
-                draw(child, plain, {1024, 1024}, i);
+                auto &d = items[n++];
+                d.pipeline = 1;
+                // An undivided first run is one cut for three draws. Only the second has a shape change.
+                d.plane(&child == children || i ? 128 : 64, 64, 2);
+                d.pixels = i + 1;
+                d.full = !i;
+                d.sources = d.blends = 1u << i;
+                traceDraw(child, capacity, d.sources, d.blends, 0, d.pixels, d.full, input != Aggregate || &child != children);
+                draw(child, flush && &child == children && i ? fetch : plain, {1024, 1024}, i);
             }
             CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
             vkCmdExecuteCommands(buffer, 1, &child);
         }
-        const auto r = finishRendering(buffer, {pool, 1, true, 1});
-        CHECK(r.tiles == tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 2u));
-        CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : 6) * tiles);
-        if (tight) CHECK(!r.probeRun && !r.probeAfter);
-        else {
-            CHECK(r.probeRun == 1 && (r.probeAfter == 1 || r.probeAfter == 2));
-            CHECK(r.kinds[0] == 6 && r.kinds[1] == 6);
-            for (const auto &w : r.work)
-                CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
+        // Same masks, dimensions and total pixels, but the two individual costs are swapped.
+        if (input == Reordered) std::swap(items[4].pixels, items[5].pixels);
+        const unsigned length = input == NoneGiven ? 0 : input == Short ? 5 : 6;
+        const auto r = finishRendering(buffer, {pool, 1, true, flush ? 3u : 1u}, {items, length});
+        CHECK(r.targeted == (input == Matching || input == Aggregate || flush));
+        if (r.targeted) CHECK(r.probeAfter == 1);
+        if (flush) {
+            // The first secondary contributes one draw, a flush, then two ordered draws in one cut.
+            CHECK(r.probeRun == 3 && r.work.size() == 4 && r.tiles == tiles && !r.overflow);
+            CHECK(r.work[0].draws == 1 && !r.work[1].draws && r.work[2].draws == 2 && r.work[3].draws == 3);
+            CHECK(r.count == 1 + 8 * tiles);
+            CHECK(run(queue, buffer));
+            const unsigned cuts[] = {0, 1, 1, 3, 4};
+            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, cuts, false);
+        } else {
+            CHECK(r.tiles == tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 2u));
+            CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : 6) * tiles);
+            if (tight) CHECK(!r.probeRun && !r.probeAfter);
+            else {
+                CHECK(r.probeRun == 1 && (r.probeAfter == 1 || r.probeAfter == 2));
+                CHECK(r.kinds[0] == 6 && r.kinds[1] == 6);
+                for (const auto &w : r.work)
+                    CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
+            }
+            CHECK(run(queue, buffer));
+            const unsigned cuts[] = {0, 3, 3 + r.probeAfter};
+            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {cuts, tight ? 0u : 3u}, false);
         }
-        CHECK(run(queue, buffer));
-        const unsigned cuts[] = {0, 3, 3 + r.probeAfter};
-        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {cuts, tight ? 0u : 3u}, false);
         recycle(device, buffer);
         for (auto child : children) recycle(device, child);
         vkDestroyQueryPool(device->handle, pool, nullptr);

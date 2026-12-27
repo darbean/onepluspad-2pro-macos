@@ -34,15 +34,16 @@ std::span<const DrawItem> runItems(const FrameStage &s, uint32_t run) {
     const auto &work = r.work[run];
     if (total != s.draws || work.draws > 32 || (r.probeAfter && run == r.probeRun && r.probeAfter >= work.draws)) return {};
     const auto items = std::span(s.items).subspan(first, work.draws);
-    uint64_t pixels = 0;
+    uint64_t pixels = 0, prior = 0;
     uint32_t full = 0, sources = 0, blends = 0;
     for (const auto &item : items) {
         pixels += item.pixels;
+        prior |= item.prior;
         full += item.full;
         sources |= item.sources;
         blends |= item.blends;
     }
-    if (pixels != work.pixels || full != work.full || sources != work.sources || blends != work.blends) return {};
+    if (pixels != work.pixels || prior != work.prior || full != work.full || sources != work.sources || blends != work.blends) return {};
     return items;
 }
 
@@ -111,9 +112,9 @@ void Recording::beginStage(VkCommandBuffer commands) {
     vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, _stagePool, _openStage);
 }
 
-adreno::RenderDecision Recording::finishRendering(VkCommandBuffer commands) {
+adreno::RenderDecision Recording::finishRendering(VkCommandBuffer commands, std::span<const DrawItem> items) {
     if (_openStage == UINT32_MAX) return adreno::finishRendering(commands);
-    auto choice = adreno::finishRendering(commands, _phases);
+    auto choice = adreno::finishRendering(commands, _phases, items);
     _phases.first += choice.count;
     return choice;
 }
@@ -168,10 +169,12 @@ void Recording::logStages(uint64_t identity) {
                                  "n=%{public}u item=%{public}u pipe=%{public}u planes=%{public}u width=%{public}u "
                                  "height=%{public}u format=%{public}u filters=%{public}u sources=%{public}u blends=%{public}u "
                                  "views=%{public}u full=%{public}u x=%{public}u y=%{public}u w=%{public}u h=%{public}u "
-                                 "clipPx=%{public}llu topology=%{public}u flags=%{public}u count=%{public}u instances=%{public}u",
+                                 "clipPx=%{public}llu topology=%{public}u flags=%{public}u count=%{public}u instances=%{public}u "
+                                 "targeted=%{public}u backing=%{public}llu seed=%{public}u prior=%{public}llu",
                                  identity, _value, _batchIndex, _submitStart, ordinal, i, d.pipeline, d.planes, d.width,
                                  d.height, d.format, d.filters, d.sources, d.blends, d.views, d.full, d.x, d.y, d.w, d.h,
-                                 d.pixels, d.topology, d.flags, d.count, d.instances);
+                                 d.pixels, d.topology, d.flags, d.count, d.instances,
+                                 unsigned(r.targeted), d.backing, d.seed, d.prior);
                 }
             }
             // The hottest textured blend may differ from the run chosen before execution.

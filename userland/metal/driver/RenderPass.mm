@@ -294,18 +294,26 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
         for (PassPart *part : parts)
             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
         if (sample) {
-            FrameStage stage{.kind = "render", .choice = recording.finishRendering(commands), .scissor = drawn,
+            std::vector<DrawItem> items;
+            FrameStage stage{.kind = "render", .scissor = drawn,
                              .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
             for (PassPart *part : parts) {
                 stage.coverage.merge(part->coverage);
                 stage.sources.merge(part->sources);
                 stage.draws += part->drawCount;
-                if (recording.probeDraws && !stage.choice.work.empty() && stage.draws <= recording.drawSlots) {
-                    stage.items.insert(stage.items.end(), part->items.begin(), part->items.end());
-                    stage.fragments.insert(part->fragments.begin(), part->fragments.end());
-                }
+                if (recording.probeDraws && part->commandsMatter() && stage.draws <= recording.drawSlots)
+                    items.insert(items.end(), part->items.begin(), part->items.end());
                 stage.fetches += part->fetches;
                 stage.blends += part->blends;
+            }
+            // The item order follows ExecuteCommands above, including parallel parts.
+            if (items.size() != stage.draws) items.clear();
+            stage.choice = recording.finishRendering(commands, items);
+            if (!stage.choice.work.empty() && !items.empty()) {
+                stage.items = std::move(items);
+                for (PassPart *part : parts)
+                    if (part->commandsMatter())
+                        stage.fragments.insert(part->fragments.begin(), part->fragments.end());
             }
             forEachAttachment([&](const Attachment &one) {
                 if (!one.texture) return;

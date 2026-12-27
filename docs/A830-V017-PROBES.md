@@ -123,3 +123,37 @@ and page content constant for matched main and later passes. Compare
 median and P95 main stage time against the 5 ms target, and check the
 whole frame against the refresh budget. For intermittent white windows
 keep separate Dock, Finder and Spotlight launch samples and visual labels.
+
+### Repeated texture shapes in arm 4
+
+At 514391cd only one of 31 ten-tile foreground samples placed the interior
+timestamp just before the final strip textures. The same boundary existed
+in 16 samples with focus elsewhere. A change of focus changed the pass
+graph too. These counts motivate a sampling choice only.
+
+The selected run still gets at most one interior timestamp per tile.
+When the last two or more observed single-plane draws agree on pipeline,
+dimensions and pixel format, prefer a cut just before that suffix if it
+leaves a prefix. Match the execution order across secondary buffers and
+the work of each target draw before compacting the cuts. Otherwise retain
+random selection. The query budget and the other arms are unchanged.
+In ErhaiItem, targeted=1 marks this selection. Require every item to
+agree, reconstruct the boundary, and keep targeted observations separate
+from random ones even when the cut happens to be identical.
+
+The prior field is the draw's union of earlier color stores to observed
+direct texture memory. Compare its union with ErhaiHot only for a matching
+run. Zero cannot exclude earlier writes by another command buffer or process.
+A nonzero backing is a process-local import serial for one declared, resolved
+direct read from a single-plane, plain IOSurface without copies or coding.
+Seed is IOSurfaceGetSeed when the binding is inspected. A zero seed may
+be valid. With backing=0 the seed is unavailable. A new import can assign
+a different serial to the same surface. Never join serials across processes.
+Neither a repeated seed nor the same backing proves unchanged GPU contents,
+opacity, absence of indirect reads or safe reuse. No draw is skipped.
+
+Retain the existing visibility and order logs for cold launch tests.
+Separate unmodified launches from notification experiments and warm
+reactivation. A desktop update near a white sample is not attribution to
+a window. Check submissions on all rings for the new process before
+considering an application-side change in Metal.

@@ -46,7 +46,20 @@ void traceDraw(VkCommandBuffer commands, uint32_t slots, uint32_t sources, uint3
     cmd->draw_work = {pixels, prior, 1, full, sources, blends};
 }
 
-RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) {
+static uint32_t shapeCut(std::span<const DrawItem> items, const tu_draw_trace &t, size_t offset, uint32_t first, uint32_t end) {
+    if (items.empty() || items.size() != t.draws) return 0;
+    if (offset > items.size() || end - first > items.size() - offset) return 0;
+    auto run = items.subspan(offset, end - first);
+    for (uint32_t j = first; j < end; ++j) {
+        const auto &w = t.cuts[j].work;
+        const auto &d = run[j - first];
+        if (w.draws != 1 || w.pixels != d.pixels || w.prior != d.prior ||
+            w.full != d.full || w.sources != d.sources || w.blends != d.blends) return 0;
+    }
+    return DrawItem::boundary(run);
+}
+
+RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries, std::span<const DrawItem> items) {
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
     RenderDecision result = {};
     // EndRendering releases the pass storage. Only GMEM reports emitted runs.
@@ -56,6 +69,7 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
         // Restore the original grouping before Turnip checks the query budget. Keep at most
         // one interior timestamp per tile. A new secondary always starts a fresh run.
         uint32_t kept = 0;
+        size_t drawsBefore = 0;
         for (uint32_t i = 0; i < t->count;) {
             const uint32_t first = i++;
             while (i < t->count && t->cuts[i].continuation) ++i;
@@ -64,7 +78,9 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
             // One debug row per draw. Limit bursts to 32 rows per pass.
             if (result.kinds.size() == queries.probeRun && i - first > 1 && i - first <= 32) {
                 result.probeRun = queries.probeRun;
-                result.probeAfter = 1 + arc4random_uniform(i - first - 1);
+                result.probeAfter = shapeCut(items, *t, drawsBefore, first, i);
+                result.targeted = result.probeAfter != 0;
+                if (!result.targeted) result.probeAfter = 1 + arc4random_uniform(i - first - 1);
                 cut = first + result.probeAfter;
             }
             result.kinds.push_back(t->cuts[first].kind);
@@ -79,6 +95,7 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
                 w.blends |= extra.blends;
                 if (j == cut) t->cuts[kept++] = t->cuts[j];
             }
+            drawsBefore += w.draws;
             result.work.push_back({w.pixels, w.prior, w.draws, w.full, w.sources, w.blends});
         }
         t->count = kept;
@@ -104,6 +121,7 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
         result.work.clear();
         result.probeRun = 0;
         result.probeAfter = 0;
+        result.targeted = false;
     }
     return result;
 }

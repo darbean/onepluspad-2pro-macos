@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
     bool _tracked;
     bool _memoryless;                                  // see takeMemoryless:
     bool _givenUp;                                     // made purgeable, and there was no memory to undo that with
+    uint64_t _traceImport;                             // distinct for each successful IOSurface import
     IOSurfaceRef _Nullable _surface;                   // whose memory this is, and other processes' too
 }
 + (nullable instancetype)allocate:(NSUInteger)bytes

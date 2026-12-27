@@ -69,7 +69,7 @@ public:
     size_t stageOrdinal() const { return _stages.size(); }
     void incomplete() { _incomplete = true; }
     void beginStage(VkCommandBuffer commands);
-    adreno::RenderDecision finishRendering(VkCommandBuffer commands);
+    adreno::RenderDecision finishRendering(VkCommandBuffer commands, std::span<const DrawItem> items);
     void endStage(VkCommandBuffer commands, FrameStage stage);
 
     struct Times { uint64_t start, end; };             // as mach_absolute_time
