@@ -45,6 +45,7 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     bool _fetches;
     uint32_t _blendKinds;
     FragmentBindings _bindings;
+    DrawItem _item;
     VkPipeline _bound;
     VkPrimitiveTopology _topology;
     StageArguments _vertex, _fragment;
@@ -362,7 +363,8 @@ STAGE(Fragment, _fragment)
 }
 
 // Everything a draw needs besides itself; false when it cannot be drawn.
-- (bool)prepareToDraw:(const Topology &)topology __attribute__((objc_direct)) {
+- (bool)prepareToDraw:(const Topology &)topology count:(NSUInteger)count instances:(NSUInteger)instances
+                flags:(uint32_t)flags __attribute__((objc_direct)) {
     if (!_pipeline) {
         [_owner fail:@"a draw without a render pipeline"];
         return false;
@@ -385,7 +387,16 @@ STAGE(Fragment, _fragment)
         if (_owner->_traceStages) {
             // Parallel parts only read earlier stores. RenderPass records new stores after all parts finish.
             _bindings = {};
+            if (_owner->_probeDraws) {
+                _item = {};
+                _item.pipeline = fitting->_traceId;
+                _item.filters = _fragment.samplerFilters(_owner->_device->_gpu, fitting->_fragment);
+            }
             _fragment.forEachTexturePlane(fitting->_fragment.arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+                if (_owner->_probeDraws) {
+                    const auto &shape = texture->_shape;
+                    _item.plane(uint32_t(shape.width), uint32_t(shape.height), uint32_t(shape.pixelFormat));
+                }
                 AdrenoMemory *__unsafe_unretained memory = texture->_memory;
                 _bindings.add(_owner->_frameStores->prior(&memory->_place), memory->_surface, texture->_compressed,
                               texture->_copied, bool(texture->_codes), written);
@@ -432,7 +443,23 @@ STAGE(Fragment, _fragment)
         coverage.draw(_scissors, _viewports, _pass->width(), _pass->height(), _fetches, _blendKinds != 0, _bindings.sources != 0);
         if (_owner->_drawSlots)
             adreno::traceDraw(_commands, _owner->_drawSlots, _bindings.sources, _blendKinds, _bindings.prior,
-                              coverage.pixels - pixels, coverage.fullDraws != full);
+                              coverage.pixels - pixels, coverage.fullDraws != full, _owner->_probeDraws);
+        if (_owner->_probeDraws && _part->items.size() < _owner->_drawSlots) {
+            auto &item = _part->items.emplace_back(_item);
+            item.pixels = coverage.pixels - pixels;
+            item.full = coverage.fullDraws != full;
+            item.sources = _bindings.sources;
+            item.blends = _blendKinds;
+            item.views = _viewports;
+            item.x = uint32_t(_scissor.offset.x);
+            item.y = uint32_t(_scissor.offset.y);
+            item.w = _scissor.extent.width;
+            item.h = _scissor.extent.height;
+            item.topology = topology.vulkan;
+            item.flags = flags;                       // bit 0 indexed, bit 1 indirect (counts unknown)
+            item.count = uint32_t(count);
+            item.instances = uint32_t(instances);
+        }
         ++_part->drawCount;
         _part->fetches += _fetches;
         _part->blends += _blendKinds != 0;
@@ -447,7 +474,7 @@ STAGE(Fragment, _fragment)
            vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances
           baseInstance:(NSUInteger)base {
-    if (![self prepareToDraw:topologies[type]]) return;
+    if (![self prepareToDraw:topologies[type] count:count instances:instances flags:0]) return;
     vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(base));
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances {
@@ -470,7 +497,7 @@ STAGE(Fragment, _fragment)
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
-    if (![self prepareToDraw:topologies[type]]) return;
+    if (![self prepareToDraw:topologies[type] count:count instances:instances flags:1]) return;
     AdrenoBuffer *index = (AdrenoBuffer *)buffer;
     [self readBuffer:index by:UnitVertex];
     vkCmdBindIndexBuffer(_commands, index->_buffer, offset, indexType(indices));
@@ -497,7 +524,7 @@ STAGE(Fragment, _fragment)
 // Metal and Vulkan lay the arguments of indirect draws out alike.
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
     static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
-    if (![self prepareToDraw:topologies[type]]) return;
+    if (![self prepareToDraw:topologies[type] count:0 instances:0 flags:2]) return;
     AdrenoBuffer *indirect = (AdrenoBuffer *)buffer;
     [self readBuffer:indirect by:UnitCommand];
     vkCmdDrawIndirect(_commands, indirect->_buffer, offset, 1, 0);
@@ -509,7 +536,7 @@ STAGE(Fragment, _fragment)
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectOffset {
     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
-    if (![self prepareToDraw:topologies[type]]) return;
+    if (![self prepareToDraw:topologies[type] count:0 instances:0 flags:3]) return;
     AdrenoBuffer *index = (AdrenoBuffer *)buffer, *indirect = (AdrenoBuffer *)indirectBuffer;
     [self readBuffer:index by:UnitVertex];
     [self readBuffer:indirect by:UnitCommand];
@@ -525,7 +552,7 @@ STAGE(Fragment, _fragment)
     patchIndexBufferOffset:(NSUInteger)offset
              instanceCount:(NSUInteger)instances
               baseInstance:(NSUInteger)baseInstance {
-    if (![self prepareToDraw:patches]) return;
+    if (![self prepareToDraw:patches count:count instances:instances flags:buffer != nil]) return;
     if (!buffer) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
     AdrenoBuffer *index = (AdrenoBuffer *)buffer;
     [self readBuffer:index by:UnitVertex];

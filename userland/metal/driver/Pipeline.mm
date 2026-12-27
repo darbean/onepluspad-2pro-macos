@@ -5,6 +5,7 @@
 #include "Hazards.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <math.h>
 
@@ -253,6 +254,8 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
         if (error) *error = problem;
         return nil;
     }
+    static std::atomic<uint32_t> nextTraceId{1};
+    _traceId = nextTraceId.fetch_add(1, std::memory_order_relaxed);
     _vertex = _vertexStage.interface();
     _fragment = _fragmentStage.interface();
     for (unsigned i = 0; i < 8 && fragment; i++) {

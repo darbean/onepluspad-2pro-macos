@@ -62,6 +62,14 @@ public:
     bool changed() const { return _changed; }
     void rewrite() { _changed = true; }
 
+    uint32_t samplerFilters(adreno::Device *device, const StageInterface &stage) const {
+        uint32_t filters = 0;
+        forEachBit(stage.arguments.samplers, [&](unsigned i) {
+            filters |= adreno::samplerFilters(device, i < 16 ? _samplers[i] : stage.constantSamplers[i - 16]);
+        });
+        return filters;
+    }
+
     // Writes a record and returns its address.
     uint64_t write(Upkeep &upkeep, const StageInterface &stage, const shader::Grid *_Nullable grid, uint32_t threadgroupStart,
                    const shader::TessellationFactors *_Nullable factors = nullptr) {

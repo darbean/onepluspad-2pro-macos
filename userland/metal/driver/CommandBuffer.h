@@ -23,6 +23,7 @@ struct FrameStage {
     FragmentSources sources;
     uint64_t loadFrom = 0, fragmentFrom = 0;
     bool historyShort = false;
+    std::vector<DrawItem> items;
 };
 
 // The commands between two events: a submission waits before it starts and signals once it is done.
@@ -43,6 +44,7 @@ struct Segment {
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
     bool _traceFrame, _traceStages;
     uint32_t _drawSlots;
+    bool _probeDraws;
     std::unique_ptr<FrameStores> _frameStores;
     uint64_t _passPixels, _submitStart, _firstJob;
     uint32_t _passes, _targetWidth, _targetHeight, _contributors, _batchIndex;

@@ -93,6 +93,29 @@ bool tracingGPU() {
     return !sysctlbyname("machdep.erhai_trace_gpu_on", &on, &size, nullptr, 0) && on == 1;
 }
 
+std::span<const DrawItem> probeItems(const FrameStage &s) {
+    if (s.items.size() != s.draws) return {};
+    const auto &r = s.choice;
+    size_t first = 0, total = 0;
+    for (size_t i = 0; i < r.work.size(); ++i) {
+        if (i == r.probeRun) first = total;
+        total += r.work[i].draws;
+    }
+    const auto &work = r.work[r.probeRun];
+    if (total != s.draws || r.probeAfter >= work.draws) return {};
+    const auto items = std::span(s.items).subspan(first, work.draws);
+    uint64_t pixels = 0;
+    uint32_t full = 0, sources = 0, blends = 0;
+    for (const auto &item : items) {
+        pixels += item.pixels;
+        full += item.full;
+        sources |= item.sources;
+        blends |= item.blends;
+    }
+    if (pixels != work.pixels || full != work.full || sources != work.sources || blends != work.blends) return {};
+    return items;
+}
+
 struct TimedStage {
     uint32_t pair;
     FrameStage info;
@@ -127,6 +150,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     _upkeep.begin(device);
     // Interleave stage-only controls, loop, tile and draw-run markers. Each marker drains the GPU.
     if (_traceStages) _phaseArm = arc4random_uniform(4);
+    if (_phaseArm == 3 && arc4random_uniform(2)) _phaseArm = 4;
     if (_phaseArm && device->_gpu->hostQueryReset) {
         const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * Timestamps::pairs};
@@ -135,7 +159,10 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
             _upkeep.retain(pool);
             vkResetQueryPool(device->_gpu->handle, pool, 0, info.queryCount);
             _phases = {pool, 0, _phaseArm >= 2};
-            if (_phaseArm == 3) _drawSlots = info.queryCount;
+            if (_phaseArm >= 3) _drawSlots = info.queryCount;
+            // The seventh logical run dominated the ten-tile compositor samples. Keep arm 3 as control.
+            _probeDraws = _phaseArm == 4;
+            if (_probeDraws) _phases.probeRun = 6;
         }
     }
     _times = Timestamps::none;
@@ -195,7 +222,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
             const bool valid = r.mode && r.count && !r.overflow &&
                 vkGetQueryPoolResults(_device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
                                       marks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed, r.kinds);
+                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed, r.kinds,
+                         r.probeAfter ? r.probeRun : UINT32_MAX);
             os_log_debug(frameLog(), "ErhaiPhase q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
                          "n=%{public}u arm=%{public}u tiles=%{public}u count=%{public}u overflow=%{public}u valid=%{public}u "
                          "setup=%{public}llu prepare=%{public}llu body=%{public}llu tileEnd=%{public}llu tail=%{public}llu",
@@ -205,9 +233,25 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
                 os_log_debug(frameLog(), "ErhaiDraw q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
                              "n=%{public}u runs=%{public}u entries=%{public}u lead=%{public}llu flush=%{public}llu "
                              "m0=%{public}llu m1=%{public}llu m2=%{public}llu m3=%{public}llu "
-                             "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu",
+                             "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu "
+                             "probe=%{public}u after=%{public}u items=%{public}u prefix=%{public}llu probed=%{public}llu",
                              identity, _value, _batchIndex, _submitStart, ordinal, unsigned(r.kinds.size()), p.entries, p.lead, p.run[8],
-                             p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7]);
+                             p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7],
+                             r.probeRun, r.probeAfter, r.probeAfter ? r.work[r.probeRun].draws : 0u, p.prefix, p.probed);
+            if (valid && r.probeAfter) {
+                const auto items = probeItems(s);
+                for (unsigned i = 0; i < items.size(); ++i) {
+                    const auto &d = items[i];
+                    os_log_debug(frameLog(), "ErhaiItem q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
+                                 "n=%{public}u item=%{public}u pipe=%{public}u planes=%{public}u width=%{public}u "
+                                 "height=%{public}u format=%{public}u filters=%{public}u sources=%{public}u blends=%{public}u "
+                                 "views=%{public}u full=%{public}u x=%{public}u y=%{public}u w=%{public}u h=%{public}u "
+                                 "clipPx=%{public}llu topology=%{public}u flags=%{public}u count=%{public}u instances=%{public}u",
+                                 identity, _value, _batchIndex, _submitStart, ordinal, i, d.pipeline, d.planes, d.width,
+                                 d.height, d.format, d.filters, d.sources, d.blends, d.views, d.full, d.x, d.y, d.w, d.h,
+                                 d.pixels, d.topology, d.flags, d.count, d.instances);
+                }
+            }
             if (valid && p.groups) {
                 uint64_t pixels = 0;
                 uint32_t draws = 0, full = 0;

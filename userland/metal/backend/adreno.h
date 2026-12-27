@@ -61,6 +61,7 @@ Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
 constexpr uint32_t maxLevels = 15;
 uint32_t reserveTexture(Device *, uint32_t writableLevels);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
+uint32_t samplerFilters(Device *, uint32_t slot);
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
 void releaseSlot(Device *, uint32_t slot);
@@ -85,6 +86,7 @@ struct RenderQueries {
     VkQueryPool pool = VK_NULL_HANDLE;
     uint32_t first = 0;
     bool split = false;
+    uint32_t probeRun = UINT32_MAX;                   // logical index including flushes
 };
 struct DrawWork {
     uint64_t pixels, prior;
@@ -94,10 +96,12 @@ struct RenderDecision {
     const char *mode, *reason;
     uint32_t first, count, tiles;
     bool overflow;
+    uint32_t probeRun, probeAfter;                    // zero draws before the cut means no probe
     std::vector<uint8_t> kinds;
-    std::vector<DrawWork> work;                        // one per emitted run, empty work for flushes
+    std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
 };
-void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full);
+void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
+               bool detail = false);
 RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {});  // vkCmdEndRendering with Turnip's actual choice
 
 struct Dispatch {

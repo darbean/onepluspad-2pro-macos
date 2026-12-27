@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "device.h"
 #include "tu_cmd_buffer.h"
+#include <stdlib.h>
 
 namespace adreno {
 
@@ -35,9 +36,11 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
     return commands;
 }
 
-void traceDraw(VkCommandBuffer commands, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full) {
+void traceDraw(VkCommandBuffer commands, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
+               bool detail) {
     auto *cmd = tu_cmd_buffer_from_handle(commands);
     cmd->draw_limit = slots;
+    cmd->draw_detail = detail;
     cmd->draw_tag = ((sources != 0) << 1) | ((blends != 0) << 2);   // Turnip supplies the attachment read bit.
     cmd->draw_work = {pixels, prior, 1, full, sources, blends};
 }
@@ -46,14 +49,38 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
     RenderDecision result = {};
     // EndRendering releases the pass storage. Only GMEM reports emitted runs.
-    if (const auto *t = cmd->draw_trace) {
+    if (auto *t = cmd->draw_trace) {
         result.kinds.reserve(t->count);
         result.work.reserve(t->count);
-        for (uint32_t i = 0; i < t->count; ++i) {
-            const auto &w = t->cuts[i].work;
-            result.kinds.push_back(t->cuts[i].kind);
+        // Restore the original grouping before Turnip checks the query budget. Keep at most
+        // one interior timestamp per tile. A new secondary always starts a fresh run.
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < t->count;) {
+            const uint32_t first = i++;
+            while (i < t->count && t->cuts[i].continuation) ++i;
+            auto w = t->cuts[first].work;
+            uint32_t cut = 0;
+            // One debug row per draw. Limit bursts to 32 rows per pass.
+            if (result.kinds.size() == queries.probeRun && i - first > 1 && i - first <= 32) {
+                result.probeRun = queries.probeRun;
+                result.probeAfter = 1 + arc4random_uniform(i - first - 1);
+                cut = first + result.probeAfter;
+            }
+            result.kinds.push_back(t->cuts[first].kind);
+            t->cuts[kept++] = t->cuts[first];
+            for (uint32_t j = first + 1; j < i; ++j) {
+                const auto &extra = t->cuts[j].work;
+                w.pixels += extra.pixels;
+                w.prior |= extra.prior;
+                w.draws += extra.draws;
+                w.full += extra.full;
+                w.sources |= extra.sources;
+                w.blends |= extra.blends;
+                if (j == cut) t->cuts[kept++] = t->cuts[j];
+            }
             result.work.push_back({w.pixels, w.prior, w.draws, w.full, w.sources, w.blends});
         }
+        t->count = kept;
     }
     cmd->phase_runs = 0;
     cmd->last_render_mode = nullptr;
@@ -71,8 +98,12 @@ RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries) 
     result.count = cmd->phase_next - queries.first;
     result.tiles = cmd->phase_tiles;
     result.overflow = cmd->phase_overflow;
-    result.kinds.resize(cmd->phase_runs);
-    result.work.resize(cmd->phase_runs);
+    if (!cmd->phase_runs) {
+        result.kinds.clear();
+        result.work.clear();
+        result.probeRun = 0;
+        result.probeAfter = 0;
+    }
     return result;
 }
 

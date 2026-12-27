@@ -18,10 +18,13 @@ struct RenderPhases {
     static constexpr uint8_t texturedBlend = 6;
     uint32_t groups = 0, hot = 0, peakTile = 0;
     uint64_t hotTicks = 0, peakTicks = 0;
+    uint64_t prefix = 0, probed = 0;                  // sum over tiles, independent of the winner
 
     bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
-                std::span<const uint8_t> kinds = {}) {
-        const uint64_t step = 3 + kinds.size();
+                std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX) {
+        const bool extra = split != UINT32_MAX;
+        if (extra && (split >= kinds.size() || kinds[split] != texturedBlend)) return false;
+        const uint64_t step = 3 + kinds.size() + extra;
         if (detailed ? (!tiles || count != 1 + step * tiles) : (count != 2 || !kinds.empty())) return false;
         for (auto k : kinds) if (k > 8) return false;
         if (marks[0] < begin || marks[count - 1] > end) return false;
@@ -34,7 +37,7 @@ struct RenderPhases {
             for (uint32_t i = 1; i < count; i += step) {
                 prepare += marks[i] - marks[i - 1];
                 if (!kinds.empty()) lead += marks[i + 1] - marks[i];
-                const uint32_t j = i + 1 + kinds.size();
+                const uint32_t j = i + 1 + kinds.size() + extra;
                 body += marks[j] - marks[i];
                 tileEnd += marks[j + 1] - marks[j];
             }
@@ -44,8 +47,9 @@ struct RenderPhases {
                 uint64_t sum = 0, peak = 0;
                 uint32_t tile = 0;
                 for (uint32_t t = 0; t < tiles; ++t) {
-                    const auto j = 2 + i + t * step;
-                    const uint64_t ticks = marks[j + 1] - marks[j];
+                    const auto j = 2 + i + t * step + (i > split);
+                    const uint64_t ticks = marks[j + 1 + (i == split)] - marks[j];
+                    if (i == split) prefix += marks[j + 1] - marks[j];
                     sum += ticks;
                     if (ticks > peak) {
                         peak = ticks;
@@ -53,6 +57,7 @@ struct RenderPhases {
                     }
                 }
                 run[k] += sum;
+                if (i == split) probed = sum;
                 if (k != texturedBlend) continue;
                 if (!groups || sum > hotTicks) {
                     hot = i;
@@ -66,6 +71,20 @@ struct RenderPhases {
             body = marks[1] - marks[0];
         }
         return true;
+    }
+};
+
+// Direct fragment bindings only. The largest plane and union of filters do not imply a pairing.
+struct DrawItem {
+    uint64_t pixels;
+    uint32_t pipeline, planes, width, height, format, filters, sources, blends;
+    uint32_t views, full, x, y, w, h, topology, flags, count, instances;
+
+    void plane(uint32_t cols, uint32_t rows, uint32_t pixelFormat) {
+        if (planes++ && uint64_t(cols) * rows <= uint64_t(width) * height) return;
+        width = cols;
+        height = rows;
+        format = pixelFormat;
     }
 };
 

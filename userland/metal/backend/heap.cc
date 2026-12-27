@@ -125,6 +125,18 @@ uint32_t reserveSampler(Device *d, const shader::SamplerState &wanted) {
     return slot;
 }
 
+uint32_t samplerFilters(Device *d, uint32_t slot) {
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    auto it = heap.samplerAt.find(slot);
+    if (it == heap.samplerAt.end()) return 512;
+    const auto &s = it->second;
+    if (s.minFilter > shader::filterCubic || s.magFilter > shader::filterCubic) return 512;
+    // Nearest, linear and cubic for min and mag, then mip, linear mip and anisotropy.
+    return (1u << s.minFilter) | (8u << s.magFilter) | (s.mipmapped ? 64u : 0u) |
+           (s.mipmapped && s.mipmapMode ? 128u : 0u) | (s.maxAnisotropy > 1 ? 256u : 0u);
+}
+
 void releaseSlot(Device *d, uint32_t slot) {
     Heap &heap = state(d).heap;
     std::lock_guard lock(heap.mutex);

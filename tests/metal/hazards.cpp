@@ -194,13 +194,27 @@ void renderPhases() {
     const uint64_t uneven[] = {0, 1, 2, 11, 12, 17, 18, 19, 20, 21, 22, 28, 29};
     if (!p.decode(0, 29, uneven, 13, 2, true, repeated) || p.groups != 2 || p.hot != 2 || p.hotTicks != 11 ||
         p.peakTile != 1 || p.peakTicks != 6 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    const uint64_t earlier[] = {0, 1, 2, 7, 11, 12, 17, 18, 19, 20, 20, 21, 22, 28, 29};
+    const uint64_t later[] = {0, 1, 2, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 28, 29};
+    if (!p.decode(0, 29, earlier, 15, 2, true, repeated, 0) || p.probed != 10 || p.prefix != 5 ||
+        p.hot != 2 || p.hotTicks != 11 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    if (!p.decode(0, 29, later, 15, 2, true, repeated, 2) || p.probed != 11 || p.prefix != 6 ||
+        p.hot != 2 || p.peakTile != 1 || p.peakTicks != 6 || p.groups != 2 || p.hotTicks != 11) failures++;
+    if (p.decode(0, 29, later, 15, 2, true, repeated, 1) || p.decode(0, 29, later, 15, 2, true, repeated, 3) ||
+        p.decode(0, 29, uneven, 13, 2, true, repeated, 0) || p.decode(0, 29, later, 15, 2, true, repeated)) failures++;
+    DrawItem item = {};
+    item.plane(10, 10, 1);
+    item.plane(7, 20, 2);
+    item.plane(14, 10, 3);
+    if (item.planes != 3 || item.width != 7 || item.height != 20 || item.format != 2) failures++;
     const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
     if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
         p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;
     const uint8_t last[] = {8, 1, 6};
     const uint64_t zero[7] = {};
     if (!p.decode(0, 0, zero, 7, 1, true, last) || p.groups != 1 || p.hot != 2 || p.hotTicks || p.peakTicks) failures++;
-    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot) failures++;
+    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot ||
+        p.prefix || p.probed) failures++;
 }
 
 void sampledScissors() {

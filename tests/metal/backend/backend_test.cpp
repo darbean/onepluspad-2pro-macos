@@ -166,10 +166,12 @@ static shader::SamplerState linear(float lodMax) {
 static void equalSamplersShareASlot() {
     const uint32_t a = reserveSampler(device, linear(1)), b = reserveSampler(device, linear(1)), c = reserveSampler(device, linear(2));
     CHECK(a && a == b && c && a != c);
+    CHECK(samplerFilters(device, a) == (2 | 16 | 64));
     releaseSlot(device, a);
     CHECK(reserveSampler(device, linear(1)) == a);     // the other user still has it
     releaseSlot(device, a);
     releaseSlot(device, b);
+    CHECK(samplerFilters(device, a) == 512);
     CHECK(reserveSampler(device, linear(3)) == a);     // with no user left the slot is anyone's
     releaseSlot(device, a);
     releaseSlot(device, c);
@@ -698,7 +700,7 @@ constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBU
 // A timestamp slot in tu_query_pool.cc holds availability then result. Use an ordinary timestamp at slot
 // zero to locate this pool in the executed IBs, and check that every marker writes its own complete slot.
 static void checkPhaseWrites(const fake::Job &job, uint32_t count, uint32_t capacity, bool detailed,
-                             std::span<const unsigned> atRun = {}) {
+                             std::span<const unsigned> atRun = {}, bool orderedReads = true) {
     uint64_t result = 0, base = 0;
     unsigned writes = 0, starts = 0, ends = 0, draws = 0, fences = 0;
     uint32_t previous = 0, before = 0, counter = 0, reference = 0;
@@ -736,7 +738,7 @@ static void checkPhaseWrites(const fake::Job &job, uint32_t count, uint32_t capa
                     CHECK(ends == mark / stride && starts == ends + (pos != 0));
                     if (pos == 1) CHECK(!draws);
                     if (pos >= 2 && pos < stride - 1) CHECK(draws == atRun[pos - 2]);
-                    if (!atRun.empty() && (pos == 4 || pos == 7)) CHECK(fences == 1);
+                    if (orderedReads && !atRun.empty() && (pos == 4 || pos == 7)) CHECK(fences == 1);
                     if (pos == stride - 1) CHECK(atRun.empty() ? draws != 0 : draws == 6);
                 }
                 fences = 0;
@@ -804,6 +806,44 @@ static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
             else CHECK(both.prior == uint64_t(3) << 61 && both.sources == 48 && both.blends == 6);
         }
         checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {atRun, r.kinds.size()});
+        recycle(device, buffer);
+        for (auto child : children) recycle(device, child);
+        vkDestroyQueryPool(device->handle, pool, nullptr);
+    }
+    // Adjacent equal masks from different children must remain distinct. The tight pool
+    // could hold both original runs, but cannot also hold the interior timestamp.
+    for (bool tight : {false, true}) {
+        const uint32_t capacity = tight ? 2 + 5 * tiles : 4096;
+        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
+        VkQueryPool pool;
+        CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
+        vkResetQueryPool(device->handle, pool, 0, capacity);
+        VkCommandBuffer buffer = commands(), children[2];
+        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+        for (auto &child : children) {
+            child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
+            for (unsigned i = 0; i < 3; ++i) {
+                traceDraw(child, capacity, 1u << i, 1u << i, 0, i + 1, !i, true);
+                draw(child, plain, {1024, 1024}, i);
+            }
+            CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
+            vkCmdExecuteCommands(buffer, 1, &child);
+        }
+        const auto r = finishRendering(buffer, {pool, 1, true, 1});
+        CHECK(r.tiles == tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 2u));
+        CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : 6) * tiles);
+        if (tight) CHECK(!r.probeRun && !r.probeAfter);
+        else {
+            CHECK(r.probeRun == 1 && (r.probeAfter == 1 || r.probeAfter == 2));
+            CHECK(r.kinds[0] == 6 && r.kinds[1] == 6);
+            for (const auto &w : r.work)
+                CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
+        }
+        CHECK(run(queue, buffer));
+        const unsigned cuts[] = {0, 3, 3 + r.probeAfter};
+        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {cuts, tight ? 0u : 3u}, false);
         recycle(device, buffer);
         for (auto child : children) recycle(device, child);
         vkDestroyQueryPool(device->handle, pool, nullptr);
