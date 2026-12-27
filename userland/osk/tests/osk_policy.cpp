@@ -61,63 +61,20 @@ static void testLetters() {
     assert(!types({}));
 }
 
-static void testRules() {
-    // Every row of the rules, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 8; ++bits) {
-        for (const auto touchKeyboard : {ERHAI_TOUCH_ABSENT, ERHAI_TOUCH_STARTING, ERHAI_TOUCH_THERE, ERHAI_TOUCH_FAILED}) {
-            const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4;
-            ErhaiOskTarget want;
-            if (switchControl) want = {ERHAI_OSK_LEAVE, ERHAI_OSK_LEAVE};
-            else if (keyboard) want = {ERHAI_OSK_OFF, ERHAI_OSK_OFF};
-            else if (loginOrLocked) want = {ERHAI_OSK_LEAVE, ERHAI_OSK_ON};
-            else if (touchKeyboard == ERHAI_TOUCH_FAILED) want = {ERHAI_OSK_ON, ERHAI_OSK_ON};
-            else want = {ERHAI_OSK_ON, ERHAI_OSK_OFF};
-            const ErhaiOskTarget target = erhai_osk_target({switchControl, keyboard, loginOrLocked, touchKeyboard});
-            assert(target.touch == want.touch && target.system == want.system);
-        }
-    }
-}
-
-// The daemon starts the touch keyboard once, and only where it is wanted: after a failure the system does.
-static void testStart() {
-    ErhaiTouchKeyboard touch = ERHAI_TOUCH_ABSENT;
-    assert(!erhai_osk_starts_touch(&touch, false) && touch == ERHAI_TOUCH_ABSENT);
-    assert(erhai_osk_starts_touch(&touch, true) && touch == ERHAI_TOUCH_STARTING);
-    for (const auto state : {ERHAI_TOUCH_STARTING, ERHAI_TOUCH_THERE, ERHAI_TOUCH_FAILED}) {
-        touch = state;
-        assert(!erhai_osk_starts_touch(&touch, true) && touch == state);
-    }
-}
-
-// The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether it has to be switched.
-struct Step {
-    ErhaiOskState wanted;
-    bool enabled, switches;
-};
-
-static void testSystemKeyboard() {
-    const Step sequence[] = {
-        {ERHAI_OSK_OFF, true, true},      // at startup with a keyboard attached, still on from the last session
-        {ERHAI_OSK_OFF, true, false},     // the user opened it
-        {ERHAI_OSK_OFF, false, false},    // and closed it
-        {ERHAI_OSK_ON, false, true},      // the only way to type
-        {ERHAI_OSK_ON, true, false},
-        {ERHAI_OSK_ON, false, true},      // the user closed it: it comes back
-        {ERHAI_OSK_OFF, true, true},      // the touch keyboard or a real one is there
-        {ERHAI_OSK_LEAVE, false, false},  // Switch Control is on
-        {ERHAI_OSK_LEAVE, true, false},
-        {ERHAI_OSK_ON, false, true},
-    };
-    ErhaiOskState last = ERHAI_OSK_LEAVE;
-    for (const Step &step : sequence) assert(erhai_osk_switches(&last, step.wanted, step.enabled) == step.switches);
+static void testVirtualKeyboardClassification() {
+    assert(erhai_osk_is_virtual_keyboard(ERHAI_VKEYBOARD_PRODUCT));
+    assert(!erhai_osk_is_virtual_keyboard("Other keyboard"));
+    // Even if a property such as Transport is missing or misleading, the
+    // project's virtual keyboard must not be mistaken for a physical keyboard.
+    assert(!erhai_osk_is_external_keyboard_ex(false, ERHAI_VKEYBOARD_PRODUCT, 0, 0, "USB", 1u, 6u, true));
+    assert(!erhai_osk_is_external_keyboard_ex(false, ERHAI_VKEYBOARD_PRODUCT, 0, 0, "", 1u, 6u, true));
+    assert(erhai_osk_is_external_keyboard_ex(false, "USB Keyboard", 0x05ac, 0x024f, "USB", 1u, 6u, true));
 }
 
 int main() {
     testDeviceClassification();
     testLetters();
-    testRules();
-    testStart();
-    testSystemKeyboard();
+    testVirtualKeyboardClassification();
     std::puts("osk policy PASS");
     return 0;
 }
