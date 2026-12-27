@@ -67,3 +67,5 @@ requests do not measure DRAM traffic. Use erhai-bench stream 16 4 2 for a
 separate short 48 MiB working-set throughput comparison on a cool device.
 Neither STREAM nor the host vote measures per-frame GPU bytes. Old dumps
 lack these events. A zero event count alone cannot establish zero wait.
+
+[WindowServer measurements on 1c5aa951](measurements/a830-1c5aa951/README.md) include the phase controls, sampled blend runs and untraced display rates.
