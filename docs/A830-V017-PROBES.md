@@ -157,3 +157,42 @@ Separate unmodified launches from notification experiments and warm
 reactivation. A desktop update near a white sample is not attribution to
 a window. Check submissions on all rings for the new process before
 considering an application-side change in Metal.
+
+### Per-run composition and import observations
+
+At 49c8faf9 the foreground main pass took 8.172 ms median in 56 arm 0
+samples. In 24 arm 4 samples with a verified strip split, six textured
+blend runs outside the winner took 3.243 ms median in total. The original
+query layout already measured each run across all tiles.
+
+On valid GMEM passes in arms 3 and 4, join ErhaiBlend to ErhaiHot by
+capture, PID, q, last, index, submit and n. The run index counts flushes.
+Expect one row per textured blend, including zero ticks. Above 32 groups
+the entire list is omitted to bound log volume. Keep the totals separate.
+Otherwise reject missing or duplicate rows. Sum ticks against ErhaiDraw
+m6 and draws, full and clipPx against the ErhaiHot totals. The earliest
+run with maximum ticks must match the winner. A split run includes both
+sides of the cut. Use arm 0 and untraced updates for performance comparisons.
+
+The sources, prior and blends masks are unions. Full and clipPx describe
+scissor rectangles with overlap. Only arm 4 can have checked items.
+When items equals draws, pipe names a common pipeline or zero for a
+mixed or unknown pipeline. The backed field counts draws with a known
+import and maxBacking is their largest serial, zero if none. Multiple
+draws can use one import. With shader=1, instr
+is the static instruction count for that pipeline, independent of draw
+count. No group timings establish opacity, visible pixels or stall cycles.
+
+During tracing ErhaiFrame also describes imports in the recording's hazard
+table without a recorded write. The imports field counts those entries, importXor
+combines their local serials, newest is the largest serial and newestBytes
+its allocation size. A zero count gives three zeros. Registration can
+precede execution and excludes residency-only entries. Import order does
+not establish first use. Different sets can share a summary. Never infer
+content, window identity or safe reuse from these fields.
+
+For cold launches keep the capture's WindowServer PID and the preceding
+display update. Order by shown time, match unique fences, reject partial
+and shared records and mark gaps. Compare changes around first window
+order, the first white sample and recovery. Check log losses and display
+pairing coverage separately from dropped screen samples.

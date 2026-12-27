@@ -20,6 +20,13 @@ struct RenderPhases {
     uint32_t groups = 0, hot = 0, peakTile = 0;
     uint64_t hotTicks = 0, peakTicks = 0;
     uint64_t prefix = 0, probed = 0;                  // sum over tiles, independent of the winner
+    // Same row budget as the per-draw trace in backend/record.cc. Flushes consume no slots here.
+    static constexpr uint32_t blendLimit = 32;
+    uint64_t blendTicks[blendLimit] = {};
+
+    std::span<const uint64_t> blends() const {
+        return {blendTicks, groups <= blendLimit ? groups : 0u};
+    }
 
     bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
                 std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX) {
@@ -60,6 +67,7 @@ struct RenderPhases {
                 run[k] += sum;
                 if (i == split) probed = sum;
                 if (k != texturedBlend) continue;
+                if (groups < blendLimit) blendTicks[groups] = sum;
                 if (!groups || sum > hotTicks) {
                     hot = i;
                     hotTicks = sum;
@@ -72,6 +80,38 @@ struct RenderPhases {
             body = marks[1] - marks[0];
         }
         return true;
+    }
+};
+
+// A logical run can span several imports even when every draw uses the same pipeline.
+struct BlendBindings {
+    uint32_t pipeline = 0, backed = 0;
+    uint64_t maxBacking = 0;
+
+    explicit BlendBindings(std::span<const DrawItem> items) {
+        if (items.empty()) return;
+        pipeline = items.front().pipeline;
+        for (const auto &item : items) {
+            if (pipeline != item.pipeline) pipeline = 0;
+            backed += item.backing != 0;
+            if (item.backing > maxBacking) maxBacking = item.backing;
+        }
+    }
+};
+
+// Hazard entries without recorded writes. Equal summaries can describe different sets of imports.
+struct FrameImports {
+    uint32_t count = 0;
+    uint64_t serialXor = 0, newest = 0, bytes = 0;
+
+    void add(uint64_t serial, uint64_t size, bool written) {
+        if (!serial || written) return;
+        ++count;
+        serialXor ^= serial;
+        if (serial > newest) {
+            newest = serial;
+            bytes = size;
+        }
     }
 };
 

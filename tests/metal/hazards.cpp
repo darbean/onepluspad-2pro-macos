@@ -205,12 +205,15 @@ void renderPhases() {
     const uint64_t uneven[] = {0, 1, 2, 11, 12, 17, 18, 19, 20, 21, 22, 28, 29};
     if (!p.decode(0, 29, uneven, 13, 2, true, repeated) || p.groups != 2 || p.hot != 2 || p.hotTicks != 11 ||
         p.peakTile != 1 || p.peakTicks != 6 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
     const uint64_t earlier[] = {0, 1, 2, 7, 11, 12, 17, 18, 19, 20, 20, 21, 22, 28, 29};
     const uint64_t later[] = {0, 1, 2, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 28, 29};
     if (!p.decode(0, 29, earlier, 15, 2, true, repeated, 0) || p.probed != 10 || p.prefix != 5 ||
         p.hot != 2 || p.hotTicks != 11 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
+    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
     if (!p.decode(0, 29, later, 15, 2, true, repeated, 2) || p.probed != 11 || p.prefix != 6 ||
         p.hot != 2 || p.peakTile != 1 || p.peakTicks != 6 || p.groups != 2 || p.hotTicks != 11) failures++;
+    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
     if (p.decode(0, 29, later, 15, 2, true, repeated, 1) || p.decode(0, 29, later, 15, 2, true, repeated, 3) ||
         p.decode(0, 29, uneven, 13, 2, true, repeated, 0) || p.decode(0, 29, later, 15, 2, true, repeated)) failures++;
     DrawItem item = {};
@@ -236,11 +239,60 @@ void renderPhases() {
     const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
     if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
         p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;
+    if (p.blends().size() != 2 || p.blends()[0] != 6 || p.blends()[1] != 6) failures++;
     const uint8_t last[] = {8, 1, 6};
     const uint64_t zero[7] = {};
     if (!p.decode(0, 0, zero, 7, 1, true, last) || p.groups != 1 || p.hot != 2 || p.hotTicks || p.peakTicks) failures++;
+    if (p.blends().size() != 1 || p.blends()[0]) failures++;
     if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot ||
-        p.prefix || p.probed) failures++;
+        p.prefix || p.probed || !p.blends().empty()) failures++;
+}
+
+void blendDetails() {
+    RenderPhases p;
+    uint8_t kinds[66];
+    uint64_t ticks[70];
+    for (unsigned i = 0; i < 66; ++i) kinds[i] = i % 2 ? 6 : 8;
+    for (unsigned i = 0; i < 70; ++i) ticks[i] = uint64_t(i) * i;
+    // Run 63 is the 32nd blend. An additional pair suppresses the whole list but keeps the winner.
+    if (!p.decode(0, ticks[67], ticks, 68, 1, true, {kinds, 64}) || p.blends().size() != 32 ||
+        p.blends().front() != 7 || p.blends().back() != 131 || p.hot != 63) failures++;
+    if (!p.decode(0, ticks[69], ticks, 70, 1, true, kinds) || !p.blends().empty() ||
+        p.groups != 33 || p.hot != 65 || p.hotTicks != 135 || p.run[6] != 2343) failures++;
+
+    DrawItem draws[3] = {};
+    for (auto &d : draws) {
+        d.pipeline = 7;
+        d.backing = 42;
+    }
+    const BlendBindings same(draws);
+    draws[1].pipeline = 9;
+    draws[1].backing = 77;
+    const BlendBindings mixed(draws);
+    draws[1].pipeline = 7;
+    draws[1].backing = 0;
+    const BlendBindings unknown(draws);
+    const BlendBindings missing(std::span<const DrawItem>{});
+    if (same.pipeline != 7 || same.backed != 3 || same.maxBacking != 42 ||
+        mixed.pipeline || mixed.backed != 3 || mixed.maxBacking != 77 ||
+        unknown.pipeline != 7 || unknown.backed != 2 || unknown.maxBacking != 42 ||
+        missing.pipeline || missing.backed || missing.maxBacking) failures++;
+}
+
+void frameImports() {
+    FrameImports a;
+    a.add(0, 40, false);
+    a.add(10, 80, true);
+    if (a.count || a.newest || a.bytes || a.serialXor) failures++;
+    a.add(1, 10, false);
+    a.add(9, 90, false);
+    a.add(2, 20, false);
+    if (a.count != 3 || a.newest != 9 || a.bytes != 90 || a.serialXor != 10) failures++;
+    FrameImports b;
+    b.add(4, 40, false);
+    b.add(7, 70, false);
+    b.add(9, 90, false);
+    if (a.count != b.count || a.newest != b.newest || a.bytes != b.bytes || a.serialXor != b.serialXor) failures++;
 }
 
 void sampledScissors() {
@@ -330,6 +382,8 @@ void sampledDrawMix() {
 
 int main() {
     renderPhases();
+    blendDetails();
+    frameImports();
     sampledScissors();
     sampledStores();
     sampledDrawMix();

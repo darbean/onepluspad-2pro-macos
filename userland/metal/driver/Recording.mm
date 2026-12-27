@@ -202,11 +202,28 @@ void Recording::logStages(uint64_t identity) {
             if (valid && p.groups) {
                 uint64_t pixels = 0;
                 uint32_t draws = 0, full = 0;
+                auto remaining = p.blends();
                 for (size_t i = 0; i < r.kinds.size(); ++i) {
                     if (r.kinds[i] != RenderPhases::texturedBlend) continue;
-                    pixels += r.work[i].pixels;
-                    draws += r.work[i].draws;
-                    full += r.work[i].full;
+                    const auto &work = r.work[i];
+                    pixels += work.pixels;
+                    draws += work.draws;
+                    full += work.full;
+                    if (remaining.empty()) continue;
+                    const auto items = runItems(s, unsigned(i));
+                    const BlendBindings binding(items);
+                    const auto shader = s.fragments.find(binding.pipeline);
+                    const bool known = binding.pipeline && shader != s.fragments.end() && shader->second.valid;
+                    os_log_debug(frameLog(), "ErhaiBlend q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
+                                 "n=%{public}u run=%{public}u ticks=%{public}llu draws=%{public}u full=%{public}u "
+                                 "clipPx=%{public}llu prior=%{public}llu sources=%{public}u blends=%{public}u "
+                                 "items=%{public}u pipe=%{public}u backed=%{public}u maxBacking=%{public}llu "
+                                 "shader=%{public}u instr=%{public}u",
+                                 identity, _value, _batchIndex, _submitStart, ordinal, unsigned(i), remaining.front(),
+                                 work.draws, work.full, work.pixels, work.prior, work.sources, work.blends,
+                                 unsigned(items.size()), binding.pipeline, binding.backed, binding.maxBacking, unsigned(known),
+                                 known ? shader->second.instructions : 0u);
+                    remaining = remaining.subspan(1);
                 }
                 const auto &w = r.work[p.hot];
                 os_log_debug(frameLog(), "ErhaiHot q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
@@ -241,15 +258,21 @@ void Recording::logStages(uint64_t identity) {
 void Recording::logFrame(bool measured, Times times, Times ticks) {
     if (_submitStart && tracingGPU()) {
         if (traceStages && measured && !_incomplete && _openStage == UINT32_MAX) logStages(_identity);
+        FrameImports imports;
+        hazards.forEach([&](AdrenoMemory *memory, bool written) {
+            if (memory->_surface) imports.add(memory->_traceImport, memory->_allocation.bytes, written);
+        });
         // First and last can differ. A batch can also contain part of the next command buffer.
         os_log_debug(frameLog(), "ErhaiFrame q=%{public}llu first=%{public}llu last=%{public}llu index=%{public}u "
                           "parts=%{public}u submit=%{public}llu valid=%{public}u start=%{public}llu end=%{public}llu "
                           "ticks=%{public}llu passes=%{public}u pixels=%{public}llu w=%{public}u h=%{public}u "
-                          "sampled=%{public}u stages=%{public}u partial=%{public}u origin=%{public}llu arm=%{public}u",
+                          "sampled=%{public}u stages=%{public}u partial=%{public}u origin=%{public}llu arm=%{public}u "
+                          "imports=%{public}u importXor=%{public}llu newest=%{public}llu newestBytes=%{public}llu",
                      _identity, _firstJob, _value, _batchIndex, _contributors, _submitStart,
                      unsigned(measured), times.start, times.end, measured ? ticks.end - ticks.start : 0ULL,
                      passes, passPixels, targetWidth, targetHeight, unsigned(traceStages), unsigned(_stages.size()),
-                     unsigned(_incomplete || _openStage != UINT32_MAX), measured ? ticks.start : 0ULL, _phaseArm);
+                     unsigned(_incomplete || _openStage != UINT32_MAX), measured ? ticks.start : 0ULL, _phaseArm,
+                     imports.count, imports.serialXor, imports.newest, imports.bytes);
     }
 }
 
