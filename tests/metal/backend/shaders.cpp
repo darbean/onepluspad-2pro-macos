@@ -25,6 +25,41 @@ static nir_variable *variable(nir_builder *b, nir_variable_mode mode, const char
     return v;
 }
 
+// Inspect the pass before ldg.k lowering. Turnip has already turned the push constant into load_const_ir3 at this point.
+static bool checkPreamble(ir3_compiler *compiler, const nir_shader_compiler_options *options) {
+    const struct { const char *name; bool pushed; gl_access_qualifier access; bool move; } cases[] = {
+        {"argument record", true, constant, true},
+        {"literal base for ldg.k", false, constant, false},
+        {"ordered read", true, ACCESS_NON_WRITEABLE, false},
+    };
+    for (const auto &[name, pushed, access, move] : cases) {
+        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "%s", name);
+        nir_def *base = pushed ? nir_pack_64_2x32(&b, nir_load_const_ir3(&b, 2, 32, nir_imm_int(&b, 0), .base = 0))
+                               : nir_imm_int64(&b, 0);
+        nir_def *record = nir_load_global_offset(&b, 4, 32, base, nir_imm_int(&b, 0), .access = access, .align_mul = 16);
+        nir_store_var(&b, variable(&b, nir_var_shader_out, "color", FRAG_RESULT_DATA0), record, 0xf);
+
+        struct ir3_const_state constants = {};
+        ir3_shader_variant variant = {};
+        variant.compiler = compiler;
+        variant.type = MESA_SHADER_FRAGMENT;
+        variant.const_state = &constants;
+        ir3_nir_opt_preamble(b.shader, &variant);
+        unsigned mainLoads = 0, preambleLoads = 0;
+        nir_foreach_function_impl(impl, b.shader) nir_foreach_block(block, impl) nir_foreach_instr(i, block) {
+            if (i->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_load_global_offset) continue;
+            if (impl->function->is_preamble) ++preambleLoads;
+            else ++mainLoads;
+        }
+        ralloc_free(b.shader);
+        if (mainLoads + preambleLoads != 1 || preambleLoads != unsigned(move)) {
+            printf("%s: %u main and %u preamble global loads\n", name, mainLoads, preambleLoads);
+            return false;
+        }
+    }
+    return true;
+}
+
 static nir_shader *vertex(const nir_shader_compiler_options *options) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "vertex");
     nir_def *position = nir_load_global_offset(&b, 4, 32, pointer(&b, 0), nir_imul_imm(&b, nir_load_vertex_id(&b), 16),
@@ -136,6 +171,8 @@ int main(int, char **arguments) {
                          vk_default_allocator()) != VK_SUCCESS)
         return 1;
     const nir_shader_compiler_options *options = ir3_get_compiler_options(compiler.ir3);
+    if (!checkPreamble(compiler.ir3, options))
+        return 1;
     tu_pipeline_layout layout = {};
     layout.push_constant_size = pushConstantBytes;
 

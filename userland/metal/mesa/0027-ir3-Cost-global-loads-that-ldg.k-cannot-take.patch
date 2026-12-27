@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doubts <doubts@OnePlusMacBookPro.local>
+Date: Sun, 27 Dec 2026 16:24:03 +0800
+Subject: [PATCH] ir3: Cost global loads that ldg.k cannot take
+
+The ldg.k range collector needs to rematerialize the base. A push
+constant lowered to load_const_ir3 fails that test even if the load
+is aligned and read-only. Giving the load zero cost can then leave
+the work in the main shader.
+
+Use the collector's base check when preferring ldg.k. This lets
+nir_opt_preamble price the other loads normally and decide whether
+their sources, uses and storage allow moving them.
+
+Reference: https://github.com/yzddmr6/onepluspad-2pro-macos/issues/871#issuecomment-8109806161
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 8e356db..c13db87 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -182,10 +182,12 @@ instr_cost(nir_instr *instr, const void *data)
+       }
+ 
+       case nir_intrinsic_load_global_offset: {
+-         /* If we can lower this to ldg.k, that should be preferred as it can
+-          * use shared sources.
++         /* Only discount loads the ldg.k range collector can consider.
++          * A base from push constants cannot be rematerialized there,
++          * but the general preamble pass can move the whole load.
+           */
+-         if (ir3_nir_can_lower_to_ldg_k(intrin))
++         if (ir3_nir_can_lower_to_ldg_k(intrin) &&
++             ir3_def_is_rematerializable_for_preamble(intrin->src[0].ssa, NULL))
+             return 0;
+          return 8;
+       }

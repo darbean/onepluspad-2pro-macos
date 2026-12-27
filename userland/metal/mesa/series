@@ -26,3 +26,4 @@
 0024-tu-Let-the-CP-leave-a-dispatch-that-follows-a-barrie.patch
 0025-nir-deref-Read-a-word-of-a-vector-of-three-halves.patch
 0026-tu-Draw-with-packets-from-memory.patch
+0027-ir3-Cost-global-loads-that-ldg.k-cannot-take.patch
