@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A830 · 桌面合成与冷启动</title>
+<style>
+body{margin:0;background:#f2f6f7;color:#19313a;font:16px/1.65 system-ui;font-variant-numeric:tabular-nums}
+main{max-width:960px;margin:auto;padding:32px 4%}small,p,summary{color:#435a67}h1,h2{line-height:1.35}h2{margin:0;font-size:21px}
+section{background:white;padding:22px;border-radius:14px;margin:22px 0;border:1px solid #dae4e5}
+table{width:100%;white-space:nowrap;border-collapse:collapse;text-align:right}td,th{padding:7px 9px;border-bottom:1px solid #e6eded}
+td:first-child,th:first-child{text-align:left}th{font-size:14px;color:#4a6271}a{color:#096360}summary{cursor:pointer}
+.wrap{overflow-x:auto}b{color:#07756f}em{color:#9a411e;font-style:normal}.row{display:grid;grid-template-columns:62px 1fr 88px;align-items:center;min-height:30px}
+.bar{display:block;background:#61809b;height:14px;border-radius:3px}.value{text-align:right}.track{height:14px;background:#edf1f4}
+.hot{background:#bc4e23}footer{font-size:14px}details{padding:6px 0}p{margin:10px 0;font-size:14px}
+@media(max-width:550px){section{padding:12px}main{padding:18px 3%}h1{font-size:24px}}
+</style>
+<main><small>A830　/　0.17.0 · 30875835　/　模式 3　/　约 144 Hz</small>
+<h1>桌面合成的两个热点与冷启动白窗</h1>
+<section><h2>01　叠窗时主合成超过 5 ms 目标</h2>
+<p>臂 0 仅测阶段边界。主段和整条 GPU 记录均取中位数，P95 单列。更新次数取无追踪轮次的中位数，A 三轮，其他场景各一轮。</p>
+<div class="wrap"><table><thead><tr><th>布局</th><th>样本</th><th>主段 ms</th><th>主段 P95 ms</th><th>整体 ms</th><th>更新/秒</th></tr></thead><tbody>
+<tr><td>A　前台叠窗</td><td>45</td><td><b>10.13</b></td><td>10.82</td><td>13.21</td><td>70.54</td></tr>
+<tr><td>B　移走焦点</td><td>28</td><td><b>7.16</b></td><td>7.40</td><td>7.47</td><td>104.12</td></tr>
+<tr><td>O　增加遮挡</td><td>23</td><td><b>6.95</b></td><td>7.43</td><td>10.85</td><td>84.32</td></tr>
+<tr><td>N　退出遮挡应用</td><td>25</td><td><b>10.15</b></td><td>10.45</td><td>13.27</td><td>70.72</td></tr>
+</tbody></table></div></section>
+<section><h2>02　各组纹理混合耗时</h2><p>各布局取臂 4 最常见的绘制序列，条形刻度为 0 至 5 ms。组号包括刷新指令，跨布局同号不保证工作相同。逐组计时引入额外开销。</p>
+<details open><summary>A 主合成 · 26 条</summary>
+<div class="row"><span>组 2</span><div class="track"><i class="bar" style="width:16.39%"></i></div><span class="value">0.820 ms</span></div>
+<div class="row"><span>组 4</span><div class="track"><i class="bar" style="width:17.83%"></i></div><span class="value">0.892 ms</span></div>
+<div class="row"><span>组 6</span><div class="track"><i class="bar hot" style="width:99.78%"></i></div><span class="value">4.989 ms</span></div>
+<div class="row"><span>组 9</span><div class="track"><i class="bar" style="width:6.99%"></i></div><span class="value">0.349 ms</span></div>
+<div class="row"><span>组 12</span><div class="track"><i class="bar hot" style="width:58.51%"></i></div><span class="value">2.925 ms</span></div>
+<div class="row"><span>组 14</span><div class="track"><i class="bar" style="width:1.37%"></i></div><span class="value">0.068 ms</span></div>
+<div class="row"><span>组 18</span><div class="track"><i class="bar" style="width:1.26%"></i></div><span class="value">0.063 ms</span></div>
+</details>
+<details><summary>A 后续全屏段 · 26 条</summary>
+<div class="row"><span>组 7</span><div class="track"><i class="bar" style="width:19.20%"></i></div><span class="value">0.960 ms</span></div>
+<div class="row"><span>组 10</span><div class="track"><i class="bar" style="width:13.71%"></i></div><span class="value">0.685 ms</span></div>
+<div class="row"><span>组 13</span><div class="track"><i class="bar" style="width:10.84%"></i></div><span class="value">0.542 ms</span></div>
+<div class="row"><span>组 17</span><div class="track"><i class="bar" style="width:0.33%"></i></div><span class="value">0.016 ms</span></div>
+</details>
+<details><summary>B 主合成 · 5 条</summary>
+<div class="row"><span>组 2</span><div class="track"><i class="bar" style="width:15.54%"></i></div><span class="value">0.777 ms</span></div>
+<div class="row"><span>组 4</span><div class="track"><i class="bar" style="width:15.74%"></i></div><span class="value">0.787 ms</span></div>
+<div class="row"><span>组 6</span><div class="track"><i class="bar hot" style="width:61.53%"></i></div><span class="value">3.077 ms</span></div>
+<div class="row"><span>组 9</span><div class="track"><i class="bar" style="width:7.65%"></i></div><span class="value">0.383 ms</span></div>
+<div class="row"><span>组 12</span><div class="track"><i class="bar hot" style="width:41.93%"></i></div><span class="value">2.097 ms</span></div>
+<div class="row"><span>组 14</span><div class="track"><i class="bar" style="width:1.25%"></i></div><span class="value">0.063 ms</span></div>
+<div class="row"><span>组 18</span><div class="track"><i class="bar" style="width:0.75%"></i></div><span class="value">0.037 ms</span></div>
+</details>
+<details><summary>O 主合成 · 14 条</summary>
+<div class="row"><span>组 2</span><div class="track"><i class="bar" style="width:13.97%"></i></div><span class="value">0.699 ms</span></div>
+<div class="row"><span>组 4</span><div class="track"><i class="bar" style="width:9.55%"></i></div><span class="value">0.478 ms</span></div>
+<div class="row"><span>组 6</span><div class="track"><i class="bar hot" style="width:66.50%"></i></div><span class="value">3.325 ms</span></div>
+<div class="row"><span>组 9</span><div class="track"><i class="bar" style="width:2.51%"></i></div><span class="value">0.126 ms</span></div>
+<div class="row"><span>组 12</span><div class="track"><i class="bar hot" style="width:44.10%"></i></div><span class="value">2.205 ms</span></div>
+<div class="row"><span>组 14</span><div class="track"><i class="bar" style="width:1.34%"></i></div><span class="value">0.067 ms</span></div>
+</details>
+<details><summary>N 主合成 · 10 条</summary>
+<div class="row"><span>组 2</span><div class="track"><i class="bar" style="width:16.42%"></i></div><span class="value">0.821 ms</span></div>
+<div class="row"><span>组 4</span><div class="track"><i class="bar" style="width:17.80%"></i></div><span class="value">0.890 ms</span></div>
+<div class="row"><span>组 6</span><div class="track"><i class="bar hot" style="width:99.86%"></i></div><span class="value">4.993 ms</span></div>
+<div class="row"><span>组 9</span><div class="track"><i class="bar" style="width:7.52%"></i></div><span class="value">0.376 ms</span></div>
+<div class="row"><span>组 12</span><div class="track"><i class="bar hot" style="width:52.93%"></i></div><span class="value">2.646 ms</span></div>
+<div class="row"><span>组 14</span><div class="track"><i class="bar" style="width:1.07%"></i></div><span class="value">0.054 ms</span></div>
+<div class="row"><span>组 18</span><div class="track"><i class="bar" style="width:1.27%"></i></div><span class="value">0.063 ms</span></div>
+</details>
+</section><section><h2>03　Telegram 冷启动</h2><p>Δ 为系统首次置前减去应用第二次条件置前。负值代表系统更早。白样本跨度只表示首尾白样本间隔。时间顺序无法单独判断组件责任。</p>
+<details open><summary>版本 30875835</summary><div class="wrap"><table><thead><tr><th>入口</th><th>Δ ms</th><th>透明度</th><th>白样本</th><th>跨度 ms</th><th>配对/更新</th></tr></thead><tbody>
+<tr><td>程序坞 1</td><td>-16.4</td><td>1 → 0 → 1</td><td><em>4</em></td><td>34.7</td><td>57/60</td></tr>
+<tr><td>程序坞 2</td><td>+41.4</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>59/73</td></tr>
+<tr><td>程序坞 3</td><td>+40.1</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>59/63</td></tr>
+<tr><td>Finder 1</td><td>-22.4</td><td>1 → 0 → 1</td><td><em>6</em></td><td>41.7</td><td>93/97</td></tr>
+<tr><td>Finder 2</td><td>-22.3</td><td>1 → 0 → 1</td><td><em>6</em></td><td>41.7</td><td>20/86</td></tr>
+<tr><td>Finder 3</td><td>-18.0</td><td>1 → 0 → 1</td><td><em>6</em></td><td>34.7</td><td>71/72</td></tr>
+<tr><td>Finder 4</td><td>+31.8</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>61/71</td></tr>
+<tr><td>普通启动 1</td><td>+38.5</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>71/87</td></tr>
+<tr><td>普通启动 2</td><td>+37.5</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>62/81</td></tr>
+</tbody></table></div></details>
+<details open><summary>版本 49c8faf9</summary><div class="wrap"><table><thead><tr><th>入口</th><th>Δ ms</th><th>透明度</th><th>白样本</th><th>跨度 ms</th><th>配对/更新</th></tr></thead><tbody>
+<tr><td>程序坞 1</td><td>-22.0</td><td>1 → 0 → 1</td><td><em>8</em></td><td>48.6</td><td>60/92</td></tr>
+<tr><td>程序坞 2</td><td>+38.3</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>81/83</td></tr>
+<tr><td>程序坞 3</td><td>-18.8</td><td>1 → 0 → 1</td><td><em>5</em></td><td>34.7</td><td>114/116</td></tr>
+<tr><td>Finder 1</td><td>-26.3</td><td>1 → 0 → 1</td><td><em>6</em></td><td>41.7</td><td>85/92</td></tr>
+<tr><td>Finder 2</td><td>-20.1</td><td>1 → 0 → 1</td><td><em>5</em></td><td>34.7</td><td>46/63</td></tr>
+<tr><td>Finder 3</td><td>-25.1</td><td>1 → 0 → 1</td><td><em>8</em></td><td>48.6</td><td>75/84</td></tr>
+<tr><td>Finder 4</td><td>-18.2</td><td>1 → 0 → 1</td><td><em>5</em></td><td>34.7</td><td>51/68</td></tr>
+<tr><td>普通启动 1</td><td>+38.8</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>49/67</td></tr>
+<tr><td>普通启动 2</td><td>+35.0</td><td>0 → 1</td><td><b>0</b></td><td>—</td><td>50/65</td></tr>
+</tbody></table></div></details>
+</section><footer><a href="README.md">实验记录</a>　<a href="trials.csv">滚动轮次</a>　<a href="controls.csv">阶段耗时</a>　<a href="blends.csv">纹理混合</a>　<a href="launches.csv">冷启动</a></footer></main></html>

@@ -160,6 +160,9 @@ considering an application-side change in Metal.
 
 ### Per-run composition and import observations
 
+The [30875835 measurements](measurements/a830-30875835/README.md)
+include anonymized timing tables, launch ordering and offline charts.
+
 At 49c8faf9 the foreground main pass took 8.172 ms median in 56 arm 0
 samples. In 24 arm 4 samples with a verified strip split, six textured
 blend runs outside the winner took 3.243 ms median in total. The original
