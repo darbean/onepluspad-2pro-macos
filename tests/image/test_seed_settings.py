@@ -70,6 +70,13 @@ class NativeDefaults(unittest.TestCase):
                 self.assertNotIn('Idle', index['AllSpacesAndDisplays'])
             self.assertFalse([p for p in entries if p.endswith('com.apple.screensaver.plist')])
 
+    def test_keyboard_seed_keeps_other_login_accessibility_settings(self):
+        original = {'accessibilitySettings': {'virtualKeyboardOnOff': True, 'AssistiveControlType': 2, 'zoom': True}}
+        entries = seeded({seed.LOGIN: plistlib.dumps(original)}, accessibility_keyboard=True)
+        self.assertEqual(entries[seed.LOGIN][0]['accessibilitySettings'],
+                         {'virtualKeyboardOnOff': False, 'AssistiveControlType': 0, 'zoom': True})
+        self.assertNotIn(HOME + '/Library/Preferences/com.apple.universalaccess.plist', entries)
+
     def test_display_options_are_the_accessibility_switches(self):
         path = HOME + '/Library/Preferences/com.apple.universalaccess.plist'
         self.assertNotIn(path, seeded())
