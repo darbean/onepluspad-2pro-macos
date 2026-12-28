@@ -2258,6 +2258,13 @@ void dcvsPollFaults(void *)
     if(g830.rings.failed())gpuRingFailed(nullptr);
     else if(g830.rings.overdue(GpuNow()))g830.recovery.report(A830FaultWatchdog,g830.rings.current());
 }
+A830QueueProgress dcvsQueues(void *)
+{
+    const auto work=g830.gpu.queueWork();
+    unsigned apps=0;
+    for(unsigned ring=1;ring<A830Rings::Count;++ring)apps+=work.pending[ring];
+    return {work.retired,work.retired+work.pending[A830Rings::Desktop],0,apps};
+}
 void dcvsEverySecond(void *)
 {
     g830.gpu.tick();
@@ -2282,7 +2289,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.idleWindowMs=gIdle.windowMs;
     gSlumbers={};
     hostVotesToNeeds();
-    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsEverySecond};
+    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsQueues,dcvsEverySecond};
     d->tsens_io={nullptr,tsensRead};
     IOReturn r=d->dcvs.init(config,table,d->power_win,d->power_env,ops,&d->power_state,&d->recovery,
                             mapped(A830WinTsensTm)?&d->tsens_io:nullptr);

@@ -2076,3 +2076,28 @@ for h in IOKit/IOLib.h IOKit/IOService.h IOKit/IOTypes.h IOKit/hidevent/IOHIDEve
 done
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/hid -Idrivers/common/hid/tests -Idrivers/soc/thermal -Idrivers/soc/power drivers/common/hid/tests/hid_sensor_host.cpp -o "$OUT/t" && "$OUT/t"
 '''
+
+[[test]]
+name = "gclk-preflight"
+paths = ["tools/gclk_preflight.py", "tests/tools/test_gclk_preflight.py"]
+run = "python3 -B tests/tools/test_gclk_preflight.py"
+
+[[test]]
+name = "a830-queue-report"
+paths = ["tools/a830_queue_report.py", "tests/tools/test_a830_queue_report.py"]
+run = "python3 -B tests/tools/test_a830_queue_report.py"
+
+[[test]]
+name = "turnipmetal-overlay"
+paths = ["tools/build-support/turnipmetal.py", "tools/build", "drivers/soc/gpu/turnipmetal/", "tests/build/test_turnipmetal_overlay.py"]
+run = "python3 -B tests/build/test_turnipmetal_overlay.py"
+
+[[test]]
+name = "turnipmetal-frame-trace"
+paths = ["drivers/soc/gpu/turnipmetal/", "pins/turnipmetal.lock.toml", "tools/build-support/turnipmetal.py"]
+needs = ["TURNIPMETAL"]
+run = '''
+t=$(tools/build-support/turnipmetal.py "$OUT")
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all "$t/tests/hazards.cpp" -o "$OUT/t"
+"$OUT/t"
+'''

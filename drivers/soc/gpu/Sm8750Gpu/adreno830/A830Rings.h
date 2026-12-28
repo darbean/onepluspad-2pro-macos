@@ -36,6 +36,11 @@ public:
     void look() override;
 
     IOReturn submit(unsigned ring,uint32_t context,const GpuIb *ibs,unsigned count,uint32_t *seq) override;
+#ifndef GPU_HOST_TEST
+    bool tracingJobs() const override;
+    void sourceSurface(uint32_t, uint32_t, uint32_t) override;
+    void submittedJob(unsigned, const GpuJob &) override;
+#endif
     uint32_t completed(unsigned ring) const override {return ring_[ring].completed();}
     NativeAdrenoRing &operator[](unsigned ring) {return ring_[ring];}
     unsigned current() const override {return __atomic_load_n(&current_,__ATOMIC_ACQUIRE);}
@@ -69,6 +74,7 @@ private:
     GpuSpin lock_;
     uint32_t current_=Desktop,next_=Desktop,switching_=0;   /* under lock_, as all below */
     bool stopped_=false,failed_=false;
+    uint64_t ready_[Count]={};                         /* first observation while a ring waits for the CP */
     uint64_t asked_=0;                                 /* when the switch began */
     uint64_t waiting_=0,until_=0;                      /* since when the others have waited for the desktop; the end of their turn */
     uint64_t used_[Count]={};                          /* the GPU time of the program each ring has */

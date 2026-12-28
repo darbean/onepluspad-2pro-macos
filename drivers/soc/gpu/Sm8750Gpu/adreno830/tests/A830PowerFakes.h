@@ -267,11 +267,13 @@ static IOReturn opVote(void *,uint8_t level,uint32_t bw)
 }
 static void opPoll(void *) {++gOps.polls;}
 static void opSecond(void *) {++gOps.seconds;}
-static const A830DcvsOps gDcvsOps={nullptr,opVote,opPoll,opSecond};
+static A830QueueProgress gQueues;
+static A830QueueProgress opQueues(void *) {return gQueues;}
+static const A830DcvsOps gDcvsOps={nullptr,opVote,opPoll,opQueues,opSecond};
 
 static void resetAll()
 {
-    gHw.reset();gEnv=FakeEnv();gOps.reset();gStatus=StatusLog();gPipeRegs.clear();
+    gQueues={};gHw.reset();gEnv=FakeEnv();gOps.reset();gStatus=StatusLog();gPipeRegs.clear();
     adreno830_status=Adreno830Status{};
 }
 

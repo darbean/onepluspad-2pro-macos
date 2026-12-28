@@ -195,7 +195,7 @@ skip_setup = true
 | --- | --- |
 | `user`, `password` | Short name (starts with a lowercase letter; lowercase letters, digits and underscores only) and password of the local administrator account, UID 501 |
 | `auto_login` | Log in to this account automatically at startup |
-| `accessibility_keyboard` | Turn on the Accessibility Keyboard, which types at the login window with the keyboard cover detached; on the desktop this project's own touch keyboard takes its place |
+| `accessibility_keyboard` | This branch uses ErhaiVKeyboard for login, lock and desktop sessions. On a new Data volume, true disables the system Accessibility Keyboard at login. Updates that preserve Data retain existing preferences |
 | `reduce_transparency`, `reduce_motion` | Turn on the account's Reduce transparency and Reduce motion (Accessibility > Display); off by default, as on macOS |
 | `skip_setup` | Skip Setup Assistant; defaults to true when `user` is set |
 | `language`, `locale` | System language and region, default `zh-Hans` and `zh_CN`; with `language = "en"` the region defaults to `en_US`, other languages need `locale` too |

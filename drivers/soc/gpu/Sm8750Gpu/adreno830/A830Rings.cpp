@@ -5,6 +5,7 @@
 #include <string.h>
 #ifndef GPU_HOST_TEST
 #include "FrameTrace.h"
+#include "GpuDevice.h"
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 #define RING_TRACE(...) ERHAI_TRACE(&erhai_trace_gpu,__VA_ARGS__)
 #else
@@ -70,6 +71,7 @@ void A830Rings::restart()
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&failed_,false,__ATOMIC_RELEASE);
     stopped_=working_=false;waiting_=0;
+    for(auto &at:ready_)at=0;
 }
 
 void A830Rings::wipe()
@@ -93,6 +95,32 @@ IOReturn A830Rings::submit(unsigned on,uint32_t context,const GpuIb *ibs,unsigne
     if(!status)RING_TRACE(kErhaiTraceGpuSubmit,*seq,context,on);
     return status;
 }
+
+#ifndef GPU_HOST_TEST
+bool A830Rings::tracingJobs() const {return erhaiTraceOn(&erhai_trace_gpu);}
+void A830Rings::sourceSurface(uint32_t reader,uint32_t surface,uint32_t writer)
+{
+    RING_TRACE(kErhaiTraceGpuSource,reader,surface,writer);
+}
+void A830Rings::submittedJob(unsigned ring,const GpuJob &job)
+{
+    if(!tracingJobs())return;
+    const uint32_t seq=job.seq;
+    const int pid=job.owner->pid;
+    const uint64_t queue=job.queue->queueIdentity,value=job.value,blocked=job.blockedAt;
+    if(job.traceId) {
+        const uint32_t reads=job.surfaces-job.writes;
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuJob,seq,job.traceId,job.skipped || !job.ibs?UINT32_MAX:reads);
+    }
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuLane,seq,uint32_t(pid),ring==Desktop?0x100u:ring);
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuQueue,seq,uint32_t(queue),uint32_t(queue>>32));
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuValue,seq,uint32_t(value),uint32_t(value>>32));
+    if(blocked && ring==Desktop) {
+        const uint64_t us=GpuAbsToNs(GpuNow()-blocked)/1000;
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuLane,seq,us>UINT32_MAX?UINT32_MAX:uint32_t(us),0);
+    }
+}
+#endif
 
 void A830Rings::enter(unsigned ring,uint64_t used)
 {
@@ -134,6 +162,13 @@ unsigned A830Rings::turn(uint64_t *again)
     const uint64_t now=GpuNow(),ahead=GpuNsToAbs(AheadNs);
     charge(now);
     const bool desktop=busy(Desktop),here=busy(current_);
+#ifndef GPU_HOST_TEST
+    const bool tracing=erhaiTraceOn(&erhai_trace_gpu);
+    for(unsigned r=0;r<Count;++r) {
+        if(!tracing || r==current_ || !busy(r))ready_[r]=0;
+        else if(!ready_[r])ready_[r]=now;
+    }
+#endif
     working_=current_!=Desktop && here;
     unsigned other=current_;                           /* of the applications' other rings */
     for(unsigned r=1;r<Count;++r)if(r!=current_ && busy(r) && (other==current_ || used_[r]<used_[other]))other=r;
@@ -192,6 +227,14 @@ bool A830Rings::arrived()
     until_=waiting_?now+GpuNsToAbs(TurnNs):0;
     waiting_=0;
     const uint32_t us=uint32_t(GpuAbsToNs(now-asked_)/1000);
+#ifndef GPU_HOST_TEST
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        const uint64_t otherReady_=ready_[current_];
+        const uint64_t wait=otherReady_ && asked_>=otherReady_?GpuAbsToNs(asked_-otherReady_)/1000:0;
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuSwitch,current_,uint32_t(wait),us);
+    }
+#endif
+    ready_[current_]=0;
     if(times_.add(us))times_.longest=us;
     return true;
 }

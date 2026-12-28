@@ -210,6 +210,19 @@ inline Err scale(const ChannelDesc &c, Reading &r)
   const uint32_t fs = c.fullScale();
   if (c.gen == Gen::gen3 && r.code == kInvalidCodeGen3) return Err::invalidData;
   if (r.code == 0 || (c.gen == Gen::gen3 && (r.code & 0x8000))) return Err::shorted;
+  if (c.role == Role::die) {
+    // PM7 die transfer points in microvolts at -40 C through 140 C, 20 C apart.
+    // linux-sm8750 erhai-v1.0.2 qcom-vadc-common.c:103,628 and qcom-spmi-adc5-gen3.c:476.
+    constexpr int32_t uv[] = {473100,512400,551500,590500,629300,667900,706400,744600,782500,820100};
+    const int32_t v = int32_t(uint64_t(r.code) * 1875000 / 0x70e4);
+    if (v < uv[0]) return Err::implausible;
+    for (int i = 1; i < 10; ++i) {
+      if (v > uv[i]) continue;
+      r.milliC = -40000 + (i-1)*20000 + (v-uv[i-1])*20000/(uv[i]-uv[i-1]);
+      return r.milliC <= 125000 ? Err::none : Err::implausible;
+    }
+    return Err::implausible;
+  }
   if (r.code >= fs) return Err::open;
   r.ohms = ntc::ohmsOf(r.code, fs, kPullUpOhms);
   r.milliC = ntc::milliC(r.ohms);
@@ -222,7 +235,7 @@ inline void commandBytes(const ChannelDesc &c, const uint8_t found[kConfigBytes]
   out[0] = uint8_t(c.bus() << kSidBusShift | c.sid());
   out[1] = kChanConvReq | 0;   // SDAM channel 0, a conversion request
   out[2] = kTimeImmediate;
-  out[3] = uint8_t((found[3] & ~(kDigCalMask | kDigDecMask)) | kCalRatiometric << kDigCalShift |
+  out[3] = uint8_t((found[3] & ~(kDigCalMask | kDigDecMask)) | (c.role == Role::die ? 2u : kCalRatiometric) << kDigCalShift |
                    uint8_t(decimationIndex(c.decimation)) << kDigDecShift);
   out[4] = kFastAvgEnable | 0;  // one sample
   out[5] = c.channel();

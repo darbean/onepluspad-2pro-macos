@@ -586,6 +586,7 @@ private:
     bool fVblIdleStop, fVblIdle;
     uint64_t fIdleStops, fTickRuns, fReportNext, fReportStart;
     uint32_t fStatusLog;
+    goprefresh::LatchCadence fCadence{};
     uint64_t fPresented = 0, fPresentedContent = 0, fPresentedFlips = 0, fPresentedCopies = 0;
     // Damage copies (native-gop-display-damage, default 1, 2026-11-12; docs/drivers/native-gop-display.md §5c): a new frame whose
     // swap carries a dirty region (kSwapDirtyRegion) and whose GPU work was fence-covered recomposes only that region and the cursor's
@@ -1073,6 +1074,7 @@ bool NativeGopDisplay::startExternal()
 
 bool NativeGopDisplay::start(IOService *provider)
 {
+    fCadence = {};
     fPresented = fPresentedContent = fPresentedFlips = fPresentedCopies = 0;
     setProperty("frames-shown", uint64_t(0), 64);
     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
@@ -2871,6 +2873,7 @@ void NativeGopDisplay::countShown(const Job &job, bool latched, uint64_t latchAb
 void NativeGopDisplay::presented(uint64_t content, bool latched, uint32_t what, uint64_t latchAbs)
 {
     ++fPresented;
+    if (what & 2u) fCadence.observe(latched ? latchAbs : 0, effectivePeriodAbs());
     if (!latchAbs) {
         const uint64_t hwVsyncAbs = __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE);
         latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
@@ -2944,6 +2947,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
     GpuFrame frame = {{job.base, job.overlay}, job.refresh ? start : UINT64_MAX,
                       timed ? goprefresh::fenceDeadlineAbs(start, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), period, marginAbs) : 0,
                       period, 0, 0};
+    const bool sparse = timed && !job.refresh && job.kind == Job::kFull && fCadence.sparse(start, period);
     const bool moveCursor = !job.refresh && !job.ordered && !isExternal() && fHwCursor && fPanel.flipped;
     IOReturn status;
     for (;;) {
@@ -2951,7 +2955,7 @@ IOReturn NativeGopDisplay::waitGpu(Job &job, uint32_t *fence)
         if (moveCursor)
             frame.deadline = goprefresh::fenceDeadlineAbs(mach_absolute_time() + flushAbs, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE),
                                                           effectivePeriodAbs(), flushAbs);
-        status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, nullptr, nullptr, nullptr);
+        status = service->callPlatformFunction(fGpuFrameSymbol, false, &frame, reinterpret_cast<void *>(uintptr_t(sparse)), nullptr, nullptr);
         if (!moveCursor || status != kIOReturnTimeout)
             break;
         // Skip if preempted past the target vblank so dpuFlip doesn't block copyLoop for a whole extra period.

@@ -1,0 +1,2796 @@
+diff --git a/backend/adreno.h b/backend/adreno.h
+index acfd4c6..00ffca9 100644
+--- a/backend/adreno.h
++++ b/backend/adreno.h
+@@ -8,6 +8,7 @@
+ #include <vector>
+ #include "../shader_abi.h"
+ #include "steps.h"
++#include "draw_trace.h"
+ 
+ namespace adreno {
+ 
+@@ -24,6 +25,7 @@ struct Device {
+     VkDevice handle;
+     VkPipelineLayout layout;                           // of every pipeline: the heap and the push constants of shader_abi.h
+     Limits limits;
++    bool hostQueryReset;
+ };
+ 
+ // The process's device, opened on the first call; null when the kernel has none.
+@@ -67,6 +69,7 @@ uint32_t reserveTexture(Device *, uint32_t writableLevels);
+ constexpr uint32_t mostPooled = 1 << 22;
+ uint32_t reservePool(Device *, uint32_t count);
+ uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
++uint32_t samplerFilters(Device *, uint32_t slot);
+ void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
+ void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
+ struct TextureSlots { uint32_t first, apart; };        // of one texture, see shader::writableSlot
+@@ -82,6 +85,15 @@ void freeShader(Device *, ShaderCode *);
+ struct ShaderLink { VkStructureType sType; const void *pNext; void *shader; };
+ ShaderLink link(ShaderCode *);
+ 
++// Static IR3 facts for the fitted pipeline. No pointers or shader data leave the backend.
++struct FragmentStats {
++    bool valid = false, safe = false, early = false, perWave = false;
++    uint32_t instructions = 0, preamble = 0, registers = 0, half = 0, waves = 0;
++    uint32_t privateBytes = 0, loads = 0, stores = 0, ss = 0, sy = 0, ssStall = 0, syStall = 0;
++    uint32_t categories[8] = {};
++};
++FragmentStats fragmentStats(Device *, VkPipeline);
++
+ // ---- recording
+ 
+ // A command buffer with the heap bound, ready for vkCmd calls. When the GPU has no memory for it, what is recorded goes nowhere and
+@@ -89,6 +101,35 @@ ShaderLink link(ShaderCode *);
+ VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
+ void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
+ 
++struct RenderQueries {
++    VkQueryPool pool = VK_NULL_HANDLE;
++    uint32_t first = 0;
++    bool split = false;
++    uint32_t probeRun = UINT32_MAX;                   // explicit logical index for the backend tests
++    bool sampleBlend = false;
++};
++struct DrawWork {
++    uint64_t pixels, prior;
++    uint32_t draws, full, sources, blends;
++};
++struct RenderDecision {
++    const char *mode, *reason;
++    uint32_t depthDraws, depthTested, depthWritten, lrzEnabled, lrzWriteBlocked;
++    uint32_t disabledAt, blockedAt;
++    bool finalValid, finalWriteBlocked;
++    const char *disableReason, *blockReason;
++    uint32_t first, count, tiles;
++    bool overflow;
++    uint32_t probeRun, probeAfter;                    // zero draws before the cut means no probe
++    bool targeted;                                   // cut before a repeated final shape
++    std::vector<uint8_t> kinds;
++    std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
++};
++void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
++               bool detail = false);
++// vkCmdEndRendering with Turnip's actual choice. Items follow secondary execution order.
++RenderDecision finishRendering(VkCommandBuffer, RenderQueries = {}, std::span<const DrawItem> items = {});
++
+ struct Dispatch {
+     uint32_t threadsPerThreadgroup[3];
+     uint32_t threadgroups[3];                          // or, when indirect is set, read from there
+@@ -231,10 +272,12 @@ struct EventPoint { Event *event; uint64_t value; };
+ struct SurfaceUse { VkDeviceMemory surface; bool written; };
+ 
+ // Submits on the calling thread and returns the queue's value once this work is done, or zero when the kernel refused it. Without
+-// command buffers the work is done as soon as its waits are.
++// command buffers the work is done as soon as its waits are. Advance lastAccepted even on partial refusal, so retained resources
++// outlive every accepted job. Leave it alone if the queue accepted none.
+ uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
+-                std::span<const EventPoint> signals);
++                std::span<const EventPoint> signals, uint64_t *lastAccepted = nullptr);
+ 
++uint64_t queueIdentity(const Queue *);                 // connection-local index and generation for frame traces
+ uint64_t completed(const Queue *);                     // read from memory, no system call
+ uint64_t newestFault(const Queue *);                   // the newest value whose work hung or faulted
+ bool wait(Device *, const Queue *, uint64_t value, uint64_t deadline);  // mach_absolute_time; false when it passes or the GPU is lost
+diff --git a/backend/device.cc b/backend/device.cc
+index 8742ae8..d03aac7 100644
+--- a/backend/device.cc
++++ b/backend/device.cc
+@@ -26,6 +26,7 @@ static bool makeDevice(Device *d) {
+     VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
+     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v11};
+     vkGetPhysicalDeviceFeatures2(d->physical, &features);
++    d->hostQueryReset = v12.hostQueryReset;
+     features.features.robustBufferAccess = v13.robustImageAccess = v14.pipelineRobustness = false;
+ 
+     std::vector<const char *> extensions = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
+diff --git a/backend/draw_trace.h b/backend/draw_trace.h
+new file mode 100644
+index 0000000..ecf31be
+--- /dev/null
++++ b/backend/draw_trace.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <span>
++
++// Direct fragment bindings only. The largest plane and union of filters do not imply a pairing.
++struct DrawItem {
++    uint64_t pixels, prior;
++    uint64_t backing;                                // process-local import lifetime, zero if unknown
++    uint32_t seed;                                   // at binding, meaningful only with backing
++    uint32_t pipeline, planes, width, height, format, filters, sources, blends;
++    uint32_t views, full, x, y, w, h, topology, flags, count, instances;
++
++    void plane(uint32_t cols, uint32_t rows, uint32_t pixelFormat) {
++        if (planes++ && uint64_t(cols) * rows <= uint64_t(width) * height) return;
++        width = cols;
++        height = rows;
++        format = pixelFormat;
++    }
++
++    // Prefer a single interior cut before the trailing repeated texture shape.
++    // This says nothing about whether the images have the same contents.
++    static uint32_t boundary(std::span<const DrawItem> items) {
++        if (items.size() < 3) return 0;
++        const auto &last = items.back();
++        if (last.planes != 1 || !last.pipeline || !last.width || !last.height) return 0;
++        size_t start = items.size() - 1;
++        while (start) {
++            const auto &d = items[start - 1];
++            if (d.planes != 1 || d.pipeline != last.pipeline || d.format != last.format ||
++                d.width != last.width || d.height != last.height) break;
++            --start;
++        }
++        return start + 1 < items.size() ? uint32_t(start) : 0;
++    }
++};
+diff --git a/backend/heap.cc b/backend/heap.cc
+index 9fdc0dc..adc9e07 100644
+--- a/backend/heap.cc
++++ b/backend/heap.cc
+@@ -155,6 +155,18 @@ uint32_t reserveSampler(Device *d, const shader::SamplerState &wanted) {
+     return slot;
+ }
+ 
++uint32_t samplerFilters(Device *d, uint32_t slot) {
++    Heap &heap = state(d).heap;
++    std::lock_guard lock(heap.mutex);
++    auto it = heap.samplerAt.find(slot);
++    if (it == heap.samplerAt.end()) return 512;
++    const auto &s = it->second;
++    if (s.minFilter > shader::filterCubic || s.magFilter > shader::filterCubic) return 512;
++    // Nearest, linear and cubic for min and mag, then mip, linear mip and anisotropy.
++    return (1u << s.minFilter) | (8u << s.magFilter) | (s.mipmapped ? 64u : 0u) |
++           (s.mipmapped && s.mipmapMode ? 128u : 0u) | (s.maxAnisotropy > 1 ? 256u : 0u);
++}
++
+ void releaseSlot(Device *d, uint32_t slot) {
+     Heap &heap = state(d).heap;
+     std::lock_guard lock(heap.mutex);
+diff --git a/backend/queue.cc b/backend/queue.cc
+index 994c79b..d803c42 100644
+--- a/backend/queue.cc
++++ b/backend/queue.cc
+@@ -52,7 +52,7 @@ static std::vector<GpuPoint> points(std::span<const EventPoint> events) {
+ }
+ 
+ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
+-                std::span<const EventPoint> waits, std::span<const EventPoint> signals) {
++                std::span<const EventPoint> waits, std::span<const EventPoint> signals, uint64_t *lastAccepted) {
+     std::vector<GpuSurfaceUse> uses;
+     for (const SurfaceUse &use : surfaces)
+         uses.push_back({.bo = tu_darwin_handle(tu_device_memory_from_handle(use.surface)->bo),
+@@ -71,11 +71,14 @@ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> comman
+     queue->signals = signalled;
+     queue->value = 0;
+     const bool accepted = queue->tu.vk.driver_submit(&queue->tu.vk, &job) == VK_SUCCESS;
+-    if (queue->value)                                  // the first jobs of a refused submission may be running
++    if (queue->value) {                                // the first jobs of a refused submission may be running
+         state(d).jobs.add(queue, queue->value);
++        if (lastAccepted) *lastAccepted = queue->value;
++    }
+     return accepted ? queue->value : 0;
+ }
+ 
++uint64_t queueIdentity(const Queue *queue) { return queue->kernel.handle; }
+ uint64_t completed(const Queue *queue) { return kernel::slot(queue->kernel.value_slot); }
+ uint64_t newestFault(const Queue *queue) { return kernel::slot(queue->kernel.fault_slot); }
+ 
+diff --git a/backend/record.cc b/backend/record.cc
+index e014413..4d264c7 100644
+--- a/backend/record.cc
++++ b/backend/record.cc
+@@ -2,6 +2,7 @@
+ #include <utility>
+ #include "device.h"
+ #include "tu_cmd_buffer.h"
++#include <stdlib.h>
+ 
+ namespace adreno {
+ 
+@@ -36,6 +37,118 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
+     return commands;
+ }
+ 
++void traceDraw(VkCommandBuffer commands, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
++               bool detail) {
++    auto *cmd = tu_cmd_buffer_from_handle(commands);
++    cmd->draw_limit = slots;
++    cmd->draw_detail = detail;
++    cmd->draw_tag = ((sources != 0) << 1) | ((blends != 0) << 2);   // Turnip supplies the attachment read bit.
++    cmd->draw_work = {pixels, prior, 1, full, sources, blends};
++}
++
++static uint32_t shapeCut(std::span<const DrawItem> items, const tu_draw_trace &t, size_t offset, uint32_t first, uint32_t end) {
++    if (items.empty() || items.size() != t.draws) return 0;
++    if (offset > items.size() || end - first > items.size() - offset) return 0;
++    auto run = items.subspan(offset, end - first);
++    for (uint32_t j = first; j < end; ++j) {
++        const auto &w = t.cuts[j].work;
++        const auto &d = run[j - first];
++        if (w.draws != 1 || w.pixels != d.pixels || w.prior != d.prior ||
++            w.full != d.full || w.sources != d.sources || w.blends != d.blends) return 0;
++    }
++    return DrawItem::boundary(run);
++}
++
++RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries, std::span<const DrawItem> items) {
++    tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
++    RenderDecision result = {};
++    // EndRendering releases the pass storage. Only GMEM reports emitted runs.
++    if (auto *t = cmd->draw_trace) {
++        result.depthDraws = t->draws;
++        result.depthTested = t->depth_tested;
++        result.depthWritten = t->depth_written;
++        result.lrzEnabled = t->lrz_enabled;
++        result.lrzWriteBlocked = t->lrz_write_blocked;
++        result.kinds.reserve(t->count);
++        result.work.reserve(t->count);
++        // Restore the original grouping before Turnip checks the query budget. Keep at most
++        // one interior timestamp per tile. A new secondary always starts a fresh run.
++        if (queries.sampleBlend) {
++            // Reservoir sampling over splittable textured blends. Keep one cut regardless of pass length.
++            uint32_t eligible = 0, run = 0;
++            for (uint32_t i = 0; i < t->count; ++run) {
++                const uint32_t first = i++;
++                while (i < t->count && t->cuts[i].continuation) ++i;
++                if (t->cuts[first].kind == 6 && i - first > 1 && i - first <= 32 &&
++                    !arc4random_uniform(++eligible)) queries.probeRun = run;
++            }
++        }
++        uint32_t kept = 0;
++        size_t drawsBefore = 0;
++        for (uint32_t i = 0; i < t->count;) {
++            const uint32_t first = i++;
++            while (i < t->count && t->cuts[i].continuation) ++i;
++            auto w = t->cuts[first].work;
++            uint32_t cut = 0;
++            // One debug row per draw. Limit bursts to 32 rows per pass.
++            if (result.kinds.size() == queries.probeRun && i - first > 1 && i - first <= 32) {
++                result.probeRun = queries.probeRun;
++                result.probeAfter = shapeCut(items, *t, drawsBefore, first, i);
++                result.targeted = result.probeAfter != 0;
++                if (!result.targeted) result.probeAfter = 1 + arc4random_uniform(i - first - 1);
++                cut = first + result.probeAfter;
++            }
++            result.kinds.push_back(t->cuts[first].kind);
++            t->cuts[kept++] = t->cuts[first];
++            for (uint32_t j = first + 1; j < i; ++j) {
++                const auto &extra = t->cuts[j].work;
++                w.pixels += extra.pixels;
++                w.prior |= extra.prior;
++                w.draws += extra.draws;
++                w.full += extra.full;
++                w.sources |= extra.sources;
++                w.blends |= extra.blends;
++                if (j == cut) t->cuts[kept++] = t->cuts[j];
++            }
++            drawsBefore += w.draws;
++            result.work.push_back({w.pixels, w.prior, w.draws, w.full, w.sources, w.blends});
++        }
++        t->count = kept;
++    }
++    cmd->phase_runs = 0;
++    cmd->last_render_mode = nullptr;
++    cmd->last_render_reason = nullptr;
++    cmd->phase_pool = queries.pool;
++    cmd->phase_next = queries.first;
++    cmd->phase_tiles = 0;
++    cmd->phase_split = queries.split;
++    cmd->phase_overflow = false;
++    vkCmdEndRendering(commands);
++    cmd->phase_pool = VK_NULL_HANDLE;
++    result.mode = cmd->last_render_mode;
++    result.reason = cmd->last_render_reason;
++    if (result.mode) {
++        result.finalValid = cmd->last_lrz_valid;
++        result.finalWriteBlocked = cmd->last_lrz_blocked;
++        result.disabledAt = cmd->last_lrz_disable_draw;
++        result.blockedAt = cmd->last_lrz_write_disable_draw;
++        result.disableReason = cmd->last_lrz_reason;
++        result.blockReason = cmd->last_lrz_write_reason;
++    }
++    result.first = queries.first;
++    result.count = cmd->phase_next - queries.first;
++    result.tiles = cmd->phase_tiles;
++    result.overflow = cmd->phase_overflow;
++    if (!cmd->phase_runs) {
++        result.kinds.clear();
++        result.work.clear();
++        result.probeRun = 0;
++        result.probeAfter = 0;
++        result.targeted = false;
++    }
++    return result;
++}
++
+ void recycle(Device *d, VkCommandBuffer commands) {
+     std::lock_guard lock(state(d).commandsMutex);
+     vkFreeCommandBuffers(d->handle, state(d).commands, 1, &commands);
+diff --git a/backend/shader.cc b/backend/shader.cc
+index 7aff8be..c42ea32 100644
+--- a/backend/shader.cc
++++ b/backend/shader.cc
+@@ -5,6 +5,7 @@
+ #include "tu_cmd_buffer.h"
+ #include "tu_pipeline.h"
+ #include "tu_shader.h"
++#include <cstring>
+ #include "util/blob.h"
+ 
+ namespace adreno {
+@@ -196,4 +197,42 @@ bool makeRenderPipeline(Device *d, const ChosenPipeline &chosen, Allocation *mem
+     return true;
+ }
+ 
++FragmentStats fragmentStats(Device *d, VkPipeline handle) {
++    if (!handle) return {};
++    const auto *pipeline = tu_pipeline_from_handle(handle);
++    if (pipeline->type != TU_PIPELINE_GRAPHICS) return {};
++    const auto *fs = pipeline->shaders[MESA_SHADER_FRAGMENT];
++    if (!fs || !fs->variant) return {};
++
++    // Match tu_emit_program_state after linking, including a tighter constant budget.
++    // Check its recorded stage identity as well. Never report a different cached variant.
++    const ir3_shader_variant *variants[MESA_SHADER_STAGES] = {};
++    for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i)
++        if (pipeline->shaders[i]) variants[i] = pipeline->shaders[i]->variant;
++    const bool safe = ir3_trim_constlen(variants, state(d).tu->compiler) & (1u << MESA_SHADER_FRAGMENT);
++    const auto *v = safe ? fs->safe_const_variant : fs->variant;
++    if (!v || std::memcmp(pipeline->program.stage_blake3[MESA_SHADER_FRAGMENT], v->blake3_str, sizeof v->blake3_str))
++        return {};
++    const auto &info = v->info;
++    FragmentStats result;
++    result.valid = true;
++    result.safe = safe;
++    result.early = info.early_preamble;
++    result.perWave = v->pvtmem_per_wave;
++    result.instructions = info.instrs_count;
++    result.preamble = info.preamble_instrs_count;
++    result.registers = uint32_t(info.max_reg + 1);
++    result.half = uint32_t(info.max_half_reg + 1);
++    result.waves = info.max_waves > 0 ? uint32_t(info.max_waves) : 0;
++    result.privateBytes = v->pvtmem_size;
++    result.loads = info.ldp_count;
++    result.stores = info.stp_count;
++    result.ss = info.ss;
++    result.sy = info.sy;
++    result.ssStall = info.sstall;
++    result.syStall = info.systall;
++    for (unsigned i = 0; i < 8; ++i) result.categories[i] = info.instrs_per_cat[i];
++    return result;
++}
++
+ }  // namespace adreno
+diff --git a/driver/Arguments.h b/driver/Arguments.h
+index d457007..ce6e3ae 100644
+--- a/driver/Arguments.h
++++ b/driver/Arguments.h
+@@ -79,6 +79,14 @@ public:
+         const uint32_t *_Nullable threadgroup;         // the word of each index
+         const void *_Nullable draw;                    // the TessellationFactors or PassArguments
+     };
++    uint32_t samplerFilters(adreno::Device *device, const StageInterface &stage) const {
++        uint32_t filters = 0;
++        forEachBit(stage.arguments.samplers, [&](unsigned i) {
++            filters |= adreno::samplerFilters(device, i < 16 ? _samplers[i] : stage.constantSamplers[i - 16]);
++        });
++        return filters;
++    }
++
+     // Writes a record and returns its address.
+     uint64_t write(Upkeep &upkeep, const StageInterface &stage, const Rest &rest) const {
+         const shader::Arguments &arguments = stage.arguments;
+@@ -129,9 +137,14 @@ public:
+         forEachBit(arguments.buffers, [&](unsigned i) {
+             if (_buffers[i].memory) visit(_buffers[i].memory, arguments.writtenBuffers >> i & 1);
+         });
+-        forEachTexture(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
++        forEachTexturePlane(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
+             visit(texture->_memory, written);
+-            if (texture->_second) visit(texture->_second->_memory, false);
++        });
++    }
++    template <typename Visit> void forEachTexturePlane(const shader::Arguments &arguments, Visit visit) const {
++        forEachTexture(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
++            visit(texture, written);
++            if (texture->_second) visit(texture->_second, false);
+         });
+     }
+     // Calls VISIT(texture, written) for the function's textures that are copies, see AdrenoTexture.
+diff --git a/driver/BlitEncoder.mm b/driver/BlitEncoder.mm
+index e6ba314..9965320 100644
+--- a/driver/BlitEncoder.mm
++++ b/driver/BlitEncoder.mm
+@@ -27,6 +27,7 @@ - (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer *)commandBuffer sampl
+     _samples.start(*_recording);
+     _transfers = std::make_unique<Transfers>(*_recording, _copies, true);
+     _recording->hazards.beginEncoder();
++    if (_recording->traceStages) _recording->beginStage(_recording->commands());
+     return self;
+ }
+ 
+@@ -34,7 +35,7 @@ - (void)refuse:(SEL)method { _recording->refuse(method); }
+ - (NSUInteger)getType { return 2; }                    // blit, as the base class numbers its encoders
+ 
+ - (void)endEncoding {
+-    _copies.writeBack(*_recording);
++    _copies.finish(*_recording, "blit", false);
+     _samples.end(*_recording);
+     [super endEncoding];
+ }
+diff --git a/driver/ComputeEncoder.mm b/driver/ComputeEncoder.mm
+index 06d326f..cdfe171 100644
+--- a/driver/ComputeEncoder.mm
++++ b/driver/ComputeEncoder.mm
+@@ -25,11 +25,12 @@ - (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer *)commandBuffer dispa
+     _type = type;
+     _dispatches = std::make_unique<Dispatches>(*_recording, _copies, type == MTLDispatchTypeSerial);
+     _recording->hazards.beginEncoder();
++    if (_recording->traceStages && _type != MTLDispatchTypeSerial) _recording->beginStage(_recording->commands());
+     return self;
+ }
+ 
+ - (void)endEncoding {
+-    _copies.writeBack(*_recording);
++    _copies.finish(*_recording, "compute", _type == MTLDispatchTypeSerial);
+     _samples.end(*_recording);
+     [super endEncoding];
+ }
+diff --git a/driver/Dispatches.mm b/driver/Dispatches.mm
+index c1e9625..ed5a6a3 100644
+--- a/driver/Dispatches.mm
++++ b/driver/Dispatches.mm
+@@ -35,7 +35,10 @@
+ // Brings a copy up to date, once: nothing but a dispatch of this encoder that has the rows as a buffer could change them after that.
+ void Dispatches::refresh(AdrenoTexture *texture, bool written) {
+     if (!_copies.add(texture, written)) return;
++    const bool sample = _serial && _recording.traceStages;
++    if (sample) _recording.beginStage(_recording.commands());
+     [texture refreshIn:_recording];
++    if (sample) _recording.endStage(_recording.commands(), FrameStage{.kind = "refresh", .copies = 1, .bytes = [texture copyPayload:false]});
+     _recording.hazards.beginScope();
+ }
+ void Dispatches::refreshCopies(const shader::Arguments &used) {
+@@ -94,6 +97,8 @@
+     VkCommandBuffer commands = _recording.commands();
+ 
+     refreshCopies(used);
++    const bool sample = _serial && _recording.traceStages;
++    if (sample) _recording.beginStage(commands);
+     if (fitting != _bound || _steps != _recording.steps) {
+         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
+         _arguments.rewrite();
+@@ -119,6 +124,7 @@
+         _arguments.written();
+     }
+     adreno::dispatch(commands, dispatch);
++    if (sample) _recording.endStage(commands, FrameStage{.kind = "dispatch"});
+ }
+ 
+ void Dispatches::dispatchThreadgroups(MTLSize threadgroups, MTLSize threads) {
+diff --git a/driver/Draws.h b/driver/Draws.h
+index 5950b68..26922cb 100644
+--- a/driver/Draws.h
++++ b/driver/Draws.h
+@@ -81,8 +81,8 @@ private:
+     void bindVertexBuffers(const VertexBuffers &wanted);
+     void push(uint32_t offset, const auto &constants);
+     void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *_Nullable draw);
+-    bool prepare(MTLPrimitiveType type);
+-    bool prepare(const Topology &topology, bool meshed = false);
++    bool prepare(MTLPrimitiveType type, NSUInteger count, NSUInteger instances, uint32_t flags);
++    bool prepare(const Topology &topology, bool meshed = false, NSUInteger count = 0, NSUInteger instances = 0, uint32_t flags = 4);
+     bool prepare(KernelStage &stage, const KernelFunction &function, MTLSize threads, const void *_Nullable draw, MeshDraw::Run &run);
+     void drawMeshes(const adreno::Dispatch &first, uint64_t threadgroups, MTLSize object, MTLSize mesh);
+     void readArguments();
+@@ -90,6 +90,10 @@ private:
+     void expectPipelines(AdrenoIndirectCommands *commands);
+     AdrenoRenderPipeline *_Nullable anyPipelineOf(AdrenoIndirectCommands *commands);
+     uint64_t tiles();                                  // the address of the shader::Tiles for the pipeline's functions, or zero if they cannot run
++    bool _fetches = false;
++    uint32_t _blendKinds = 0;
++    FragmentBindings _bindings = {};
++    DrawItem _item = {};
+ 
+     Recording &_recording;
+     RenderPass &_pass;
+diff --git a/driver/Draws.mm b/driver/Draws.mm
+index c830d89..0d055b8 100644
+--- a/driver/Draws.mm
++++ b/driver/Draws.mm
+@@ -4,6 +4,7 @@
+ #import "States.h"
+ 
+ #include <algorithm>
++#include <bit>
+ 
+ namespace {
+ 
+@@ -246,8 +247,8 @@
+     adreno::bindVertexBuffers(_commands, first, {buffers + first, count}, strides + first);
+ }
+ 
+-bool Draws::prepare(MTLPrimitiveType type) {
+-    if (type < std::size(topologies)) return prepare(topologies[type]);
++bool Draws::prepare(MTLPrimitiveType type, NSUInteger count, NSUInteger instances, uint32_t flags) {
++    if (type < std::size(topologies)) return prepare(topologies[type], false, count, instances, flags);
+     _recording.fail([NSString stringWithFormat:@"a draw of primitive type %lu", type]);
+     return false;
+ }
+@@ -286,7 +287,7 @@
+ }
+ 
+ // Everything a draw needs besides itself; false when it cannot be drawn.
+-bool Draws::prepare(const Topology &topology, bool meshed) {
++bool Draws::prepare(const Topology &topology, bool meshed, NSUInteger count, NSUInteger instances, uint32_t flags) {
+     if (!_pipeline || _pipeline->_tile.pipeline || (_pipeline->_mesh.pipeline && !meshed)) {
+         _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
+         return false;
+@@ -303,6 +304,41 @@
+         if (fitting->_fragment.arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
+         if (fitting->_fragment.arguments.readsTiles && !(pass.tiles = tiles())) return false;
+         writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, &pass);
++        if (_recording.traceStages) {
++            // Parallel parts only read earlier stores. RenderPass records new stores after all parts finish.
++            _fetches = fitting->_fetches;
++            _blendKinds = fitting->_blendKinds;
++            _bindings = {};
++            if (_recording.probeDraws) {
++                _item = {};
++                _item.pipeline = fitting->_traceId;
++                if (_part.items.size() < _recording.drawSlots) {
++                    // The fitted pipeline is alive here. Parallel encoders own separate parts.
++                    auto [entry, fresh] = _part.fragments.try_emplace(_item.pipeline);
++                    if (fresh) entry->second = adreno::fragmentStats(_recording.device->_gpu, _bound);
++                }
++                _item.filters = _fragment->samplerFilters(_recording.device->_gpu, fitting->_fragment);
++            }
++            const auto &args = fitting->_fragment.arguments;
++            _fragment->forEachTexturePlane(args, [&](AdrenoTexture *__unsafe_unretained texture, bool written) {
++                AdrenoMemory *__unsafe_unretained memory = texture->_memory;
++                if (_recording.probeDraws) {
++                    const auto &shape = texture->_shape;
++                    _item.plane(uint32_t(shape.width), uint32_t(shape.height), uint32_t(shape.pixelFormat));
++                    // A slot-only binding is absent from this visit. Count all declared slots.
++                    if (_item.planes == 1 && !texture->_second && !written && !texture->_compressed &&
++                        !texture->_copied && !texture->_codes && memory->_surface &&
++                        std::popcount(args.textures[0]) + std::popcount(args.textures[1]) == 1 &&
++                        IOSurfaceGetPlaneCount(memory->_surface) <= 1) {
++                        _item.backing = memory->_traceImport;
++                        _item.seed = IOSurfaceGetSeed(memory->_surface);
++                    }
++                }
++                _bindings.add(_recording.frameStores->prior(&memory->_place), memory->_surface, texture->_compressed,
++                              texture->_copied, bool(texture->_codes), written);
++            });
++            _part.sources.textureFrom |= _bindings.prior;
++        }
+     }
+     if (!meshed && (_pipelineChanged || _vertex.changed())) {
+         if (_vertex->coded(_pipeline->_vertex.arguments)) {
+@@ -338,17 +374,46 @@
+         vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
+         vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
+     }
++    if (_recording.traceStages) {
++        auto &coverage = _part.coverage;
++        const auto pixels = coverage.pixels;
++        const auto full = coverage.fullDraws;
++        coverage.draw(_scissors, _viewports, _pass.width(), _pass.height(), _fetches, _blendKinds != 0, _bindings.sources != 0);
++        if (_recording.drawSlots)
++            adreno::traceDraw(_commands, _recording.drawSlots, _bindings.sources, _blendKinds, _bindings.prior,
++                              coverage.pixels - pixels, coverage.fullDraws != full, _recording.probeDraws);
++        if (_recording.probeDraws && _part.items.size() < _recording.drawSlots) {
++            auto &item = _part.items.emplace_back(_item);
++            item.pixels = coverage.pixels - pixels;
++            item.full = coverage.fullDraws != full;
++            item.sources = _bindings.sources;
++            item.prior = _bindings.prior;
++            item.blends = _blendKinds;
++            item.views = _viewports;
++            item.x = uint32_t(_scissor.offset.x);
++            item.y = uint32_t(_scissor.offset.y);
++            item.w = _scissor.extent.width;
++            item.h = _scissor.extent.height;
++            item.topology = topology.vulkan;
++            item.flags = flags;                       // bit 0 indexed, bit 1 indirect (counts unknown)
++            item.count = uint32_t(count);
++            item.instances = uint32_t(instances);
++        }
++        ++_part.drawCount;
++        _part.fetches += _fetches;
++        _part.blends += _blendKinds != 0;
++    }
+     _part.drawn = join(_part.drawn, _scissor);
+     _part.draws = true;
+     return true;
+ }
+ 
+ void Draws::draw(MTLPrimitiveType type, NSUInteger start, NSUInteger count, NSUInteger instances, NSUInteger baseInstance) {
+-    if (prepare(type)) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
++    if (prepare(type, count, instances, 0)) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
+ }
+ void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, NSUInteger count, NSUInteger instances,
+                         NSInteger baseVertex, NSUInteger baseInstance) {
+-    if (!prepare(type)) return;
++    if (!prepare(type, count, instances, 1)) return;
+     adreno::bindIndices(_commands, indices, vulkanType(indexType));
+     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance));
+ }
+@@ -356,13 +421,13 @@
+ // Metal and Vulkan lay the arguments of indirect draws out alike.
+ void Draws::drawIndirect(MTLPrimitiveType type, uint64_t arguments) {
+     static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
+-    if (!prepare(type)) return;
++    if (!prepare(type, 0, 0, 2)) return;
+     readArguments();
+     adreno::drawIndirect(_commands, arguments);
+ }
+ void Draws::drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, uint64_t arguments) {
+     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
+-    if (!prepare(type)) return;
++    if (!prepare(type, 0, 0, 3)) return;
+     readArguments();
+     adreno::bindIndices(_commands, indices, vulkanType(indexType));
+     adreno::drawIndexedIndirect(_commands, arguments);
+@@ -370,7 +435,7 @@
+ 
+ // A patch is one vertex, whose index is the patch's; see shader::TessellationFactors.
+ void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance) {
+-    if (!prepare(patches)) return;
++    if (!prepare(patches, false, count, instances, indices.address != 0)) return;
+     if (!indices.address) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
+     adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
+     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
+@@ -465,7 +530,7 @@
+         _recording.fail(@"a render pipeline of patches for an indirect command buffer that draws none");
+         return false;
+     }
+-    if (!(patched ? prepare(patches) : prepare(MTLPrimitiveTypeTriangle))) return false;
++    if (!(patched ? prepare(patches, false, 0, 0, 4) : prepare(MTLPrimitiveTypeTriangle, 0, 0, 4))) return false;
+     if (any) expectPipelines(commands);
+     if (commands->_layout.patches) adreno::expectPatches(_commands);
+     readArguments();
+diff --git a/driver/FrameTrace.h b/driver/FrameTrace.h
+new file mode 100644
+index 0000000..fb5abb4
+--- /dev/null
++++ b/driver/FrameTrace.h
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "../backend/draw_trace.h"
++#include <stdint.h>
++#include <span>
++#include <unordered_map>
++
++// GPU ticks. Coarse samples put the entire loop in body. Detailed GMEM samples split each emitted tile
++// into preparation, the draw IB (including loads), and the rest of the tile (including stores and waits).
++struct RenderPhases {
++    uint64_t setup = 0, prepare = 0, body = 0, tileEnd = 0, tail = 0;
++
++    // Before the first run are loads, clears and initial state. Bits 0/1/2 indicate attachment read,
++    // texture binding and blending. Bucket 8 includes all flushes on entry after a timestamp's idle wait.
++    uint64_t lead = 0, run[9] = {};
++    uint32_t entries = 0;
++    // Longest textured, blended run without ordered reads, summed across tiles. Both indices
++    // are in execution order, starting at zero. The run index includes flushes.
++    static constexpr uint8_t texturedBlend = 6;
++    uint32_t groups = 0, hot = 0, peakTile = 0;
++    uint64_t hotTicks = 0, peakTicks = 0;
++    uint64_t prefix = 0, probed = 0;                  // sum over tiles, independent of the winner
++    // Same row budget as the per-draw trace in backend/record.cc. Flushes consume no slots here.
++    static constexpr uint32_t blendLimit = 32;
++    uint64_t blendTicks[blendLimit] = {};
++
++    std::span<const uint64_t> blends() const {
++        return {blendTicks, groups <= blendLimit ? groups : 0u};
++    }
++
++    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
++                std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX) {
++        const bool extra = split != UINT32_MAX;
++        if (extra && (split >= kinds.size() || kinds[split] != texturedBlend)) return false;
++        const uint64_t step = 3 + kinds.size() + extra;
++        if (detailed ? (!tiles || count != 1 + step * tiles) : (count != 2 || !kinds.empty())) return false;
++        for (auto k : kinds) if (k > 8) return false;
++        if (marks[0] < begin || marks[count - 1] > end) return false;
++        for (uint32_t i = 1; i < count; ++i)
++            if (marks[i] < marks[i - 1]) return false;
++        *this = {};
++        setup = marks[0] - begin;
++        tail = end - marks[count - 1];
++        if (detailed) {
++            for (uint32_t i = 1; i < count; i += step) {
++                prepare += marks[i] - marks[i - 1];
++                if (!kinds.empty()) lead += marks[i + 1] - marks[i];
++                const uint32_t j = i + 1 + kinds.size() + extra;
++                body += marks[j] - marks[i];
++                tileEnd += marks[j + 1] - marks[j];
++            }
++            for (uint32_t i = 0; i < kinds.size(); ++i) {
++                const auto k = kinds[i];
++                entries += k == 8;
++                uint64_t sum = 0, peak = 0;
++                uint32_t tile = 0;
++                for (uint32_t t = 0; t < tiles; ++t) {
++                    const auto j = 2 + i + t * step + (i > split);
++                    const uint64_t ticks = marks[j + 1 + (i == split)] - marks[j];
++                    if (i == split) prefix += marks[j + 1] - marks[j];
++                    sum += ticks;
++                    if (ticks > peak) {
++                        peak = ticks;
++                        tile = t;
++                    }
++                }
++                run[k] += sum;
++                if (i == split) probed = sum;
++                if (k != texturedBlend) continue;
++                if (groups < blendLimit) blendTicks[groups] = sum;
++                if (!groups || sum > hotTicks) {
++                    hot = i;
++                    hotTicks = sum;
++                    peakTile = tile;
++                    peakTicks = peak;
++                }
++                ++groups;
++            }
++        } else {
++            body = marks[1] - marks[0];
++        }
++        return true;
++    }
++};
++
++// A logical run can span several imports even when every draw uses the same pipeline.
++struct BlendBindings {
++    uint32_t pipeline = 0, backed = 0;
++    uint64_t maxBacking = 0;
++
++    explicit BlendBindings(std::span<const DrawItem> items) {
++        if (items.empty()) return;
++        pipeline = items.front().pipeline;
++        for (const auto &item : items) {
++            if (pipeline != item.pipeline) pipeline = 0;
++            backed += item.backing != 0;
++            if (item.backing > maxBacking) maxBacking = item.backing;
++        }
++    }
++};
++
++// Hazard entries without recorded writes. Equal summaries can describe different sets of imports.
++struct FrameImports {
++    uint32_t count = 0;
++    uint64_t serialXor = 0, newest = 0, bytes = 0;
++
++    void add(uint64_t serial, uint64_t size, bool written) {
++        if (!serial || written) return;
++        ++count;
++        serialXor ^= serial;
++        if (serial > newest) {
++            newest = serial;
++            bytes = size;
++        }
++    }
++};
++
++// One bit per cell of an 8 x 8 grid over the render target. Scissors bound where fragments may land.
++// The encoder clamps each rectangle to the target before it gets here.
++struct ScissorCoverage {
++    uint64_t cells = 0;
++    // Sum rectangles, counting overlap between viewports or draws. Categories can overlap too.
++    uint64_t pixels = 0, fetchPixels = 0, blendPixels = 0, texturePixels = 0;
++    uint32_t fullDraws = 0, fullFetch = 0, fullBlend = 0, fullTexture = 0;
++
++    template <typename Rect>
++    void draw(const Rect *rects, uint32_t count, uint32_t width, uint32_t height,
++              bool fetch = false, bool blend = false, bool texture = false) {
++        if (!width || !height) return;
++        bool full = false;
++        uint64_t area = 0;
++        for (uint32_t i = 0; i < count; ++i) {
++            const auto &r = rects[i];
++            if (!r.extent.width || !r.extent.height) continue;
++            area += uint64_t(r.extent.width) * r.extent.height;
++            if (r.extent.width == width && r.extent.height == height) {
++                full = true;
++                cells = UINT64_MAX;
++            }
++            if (cells == UINT64_MAX) continue;
++            const uint64_t x = r.offset.x, y = r.offset.y;
++            const unsigned left = x * 8 / width, top = y * 8 / height;
++            const unsigned right = ((x + r.extent.width) * 8 - 1) / width;
++            const unsigned bottom = ((y + r.extent.height) * 8 - 1) / height;
++            const uint64_t row = (uint64_t(2) << right) - (uint64_t(1) << left);
++            for (unsigned j = top; j <= bottom; ++j) cells |= row << (8 * j);
++        }
++        fullDraws += full;
++        fullFetch += full && fetch;
++        fullBlend += full && blend;
++        fullTexture += full && texture;
++        pixels += area;
++        if (fetch) fetchPixels += area;
++        if (blend) blendPixels += area;
++        if (texture) texturePixels += area;
++    }
++    void merge(const ScissorCoverage &part) {
++        cells |= part.cells;
++        fullDraws += part.fullDraws;
++        fullFetch += part.fullFetch;
++        fullBlend += part.fullBlend;
++        fullTexture += part.fullTexture;
++        pixels += part.pixels;
++        fetchPixels += part.fetchPixels;
++        blendPixels += part.blendPixels;
++        texturePixels += part.texturePixels;
++    }
++};
++
++// Unions over directly bound fragment texture planes. Bits 0..2 describe current backing without
++// a known earlier store, 3..5 with one. Copy includes a copy of a binding's second plane.
++struct FragmentBindings {
++    enum : uint32_t { Ordinary = 1, PlainSurface = 2, CompressedSurface = 4, Copy = 64, Coded = 128, Written = 256 };
++    uint64_t prior = 0;
++    uint32_t sources = 0;
++
++    void add(uint64_t stores, bool surface, bool compressed, bool copy, bool coded, bool written) {
++        const uint32_t backing = !surface ? Ordinary : compressed ? CompressedSurface : PlainSurface;
++        sources |= backing << (stores ? 3 : 0);
++        if (copy) sources |= Copy;
++        if (coded) sources |= Coded;
++        if (written) sources |= Written;
++        prior |= stores;
++    }
++};
++
++// Both sets can include writes, overlap one another, and omit buffer arguments.
++struct FragmentSources {
++    uint64_t textureFrom = 0, declaredFrom = 0;
++    void merge(const FragmentSources &part) {
++        textureFrom |= part.textureFrom;
++        declaredFrom |= part.declaredFrom;
++    }
++};
++
++// Keys are local to one command buffer. Its hazard tracker keeps the memory objects alive.
++// A bit means an earlier color store to the same memory, including aliases and superseded stores.
++class FrameStores {
++    std::unordered_map<const void *, uint64_t> _stores;
++
++public:
++    static uint64_t stageBit(uint64_t ordinal) { return ordinal < 64 ? uint64_t(1) << ordinal : 0; }
++
++    uint64_t prior(const void *memory) const {
++        auto it = _stores.find(memory);
++        return it == _stores.end() ? 0 : it->second;
++    }
++
++    void record(uint64_t ordinal, const void *stored, const void *resolved) {
++        const uint64_t bit = stageBit(ordinal);
++        if (!bit) return;
++        if (stored) _stores[stored] |= bit;
++        if (resolved) _stores[resolved] |= bit;
++    }
++};
+diff --git a/driver/Memory.h b/driver/Memory.h
+index 836a137..f83f971 100644
+--- a/driver/Memory.h
++++ b/driver/Memory.h
+@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
+     bool _memoryless;                                  // see takeMemoryless:
+     bool _sparse;                                      // addresses, whose memory others own: see SparseTiles
+     bool _givenUp;                                     // made purgeable, and there was no memory to undo that with
++    uint64_t _traceImport;                             // distinct for each successful IOSurface import
+     IOSurfaceRef _Nullable _surface;                   // whose memory this is, and other processes' too
+ }
+ + (nullable instancetype)allocate:(NSUInteger)bytes
+diff --git a/driver/Memory.mm b/driver/Memory.mm
+index b0d06fb..ee7e2cb 100644
+--- a/driver/Memory.mm
++++ b/driver/Memory.mm
+@@ -76,6 +76,8 @@ + (instancetype)importSurface:(IOSurfaceRef)surface device:(AdrenoDevice *)devic
+     if (char *first = static_cast<char *>(IOSurfaceGetBaseAddressOfPlane(surface, 0)))
+         memory->_allocation.contents = first - IOSurfaceGetOffsetOfPlane(surface, 0);
+     memory->_surface = IOSurfaceRef(CFRetain(surface));
++    static std::atomic<uint64_t> nextImport{1};
++    memory->_traceImport = nextImport.fetch_add(1, std::memory_order_relaxed);
+     return memory;
+ }
+ 
+diff --git a/driver/Pipeline.h b/driver/Pipeline.h
+index 3226f28..dcb2e7e 100644
+--- a/driver/Pipeline.h
++++ b/driver/Pipeline.h
+@@ -49,6 +49,9 @@ struct KernelFunction {
+     MTLTessellationFactorStepFunction _factorStep;
+     bool _scalesFactors;
+     float _mostFactor;
++    bool _fetches;
++    uint32_t _blendKinds;
++    uint32_t _traceId;                                // process-local, per fitted pipeline
+     uint8_t _usedColors;                               // the colour attachments its fragments or tiles read or may write
+     uint32_t _imageblockBytes;                         // of a pixel, for an imageblock whose layout its functions give
+     bool _takesCommands;                               // from indirect command buffers
+diff --git a/driver/Pipeline.mm b/driver/Pipeline.mm
+index c55cd56..67c9c3d 100644
+--- a/driver/Pipeline.mm
++++ b/driver/Pipeline.mm
+@@ -5,6 +5,7 @@
+ #include "Hazards.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
+ #include <math.h>
+ #include <mutex>
+@@ -121,6 +122,23 @@ VkPipelineColorBlendAttachmentState blendState(MTLRenderPipelineColorAttachmentD
+ static_assert(int(MTLBlendOperationAdd) == VK_BLEND_OP_ADD && int(MTLBlendOperationReverseSubtract) == VK_BLEND_OP_REVERSE_SUBTRACT &&
+               int(MTLBlendOperationMin) == VK_BLEND_OP_MIN && int(MTLBlendOperationMax) == VK_BLEND_OP_MAX);
+ 
++// Union over blending attachments with writes. RGB factors alone cannot tell us pixel opacity.
++uint32_t blendKind(const VkPipelineColorBlendAttachmentState &s) {
++    enum : uint32_t { Premultiplied = 1, Straight = 2, Replace = 4, Additive = 8, Other = 16, AlphaOnly = 32 };
++    if (!s.blendEnable) return 0;
++    if (!(s.colorWriteMask & (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT))) return AlphaOnly;
++    if (s.colorBlendOp != VK_BLEND_OP_ADD) return Other;
++    if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
++        if (s.srcColorBlendFactor == VK_BLEND_FACTOR_ONE) return Premultiplied;
++        if (s.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA) return Straight;
++    }
++    if (s.srcColorBlendFactor == VK_BLEND_FACTOR_ONE) {
++        if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO) return Replace;
++        if (s.dstColorBlendFactor == VK_BLEND_FACTOR_ONE) return Additive;
++    }
++    return Other;
++}
++
+ VkLogicOp logicOp(MTLLogicOperation operation) {
+     static constexpr VkLogicOp all[] = {
+         VK_LOGIC_OP_CLEAR, VK_LOGIC_OP_SET, VK_LOGIC_OP_COPY, VK_LOGIC_OP_COPY_INVERTED, VK_LOGIC_OP_NO_OP, VK_LOGIC_OP_INVERT,
+@@ -269,6 +287,7 @@ - (instancetype)initWithDevice:(AdrenoDevice *)device
+             problem = [NSString stringWithFormat:@"attribute %u cannot be fetched from vertex format %lu", location,
+                                                  descriptor.vertexDescriptor.attributes[location].format];
+     });
++    _fetches = fragment && fragment->_compiled.readsAttachments;
+     _ordered = fragment && (fragment->_compiled.readsAttachments || fragment->_compiled.ordered);
+     _vertexCode = vertex->_compiled;
+     if (descriptor.maxVertexAmplificationCount > 2) problem = @"vertices of more than two views are not supported";
+@@ -290,11 +309,14 @@ - (instancetype)initWithDevice:(AdrenoDevice *)device
+         if (error) *error = problem;
+         return nil;
+     }
++    static std::atomic<uint32_t> nextTraceId{1};
++    _traceId = nextTraceId.fetch_add(1, std::memory_order_relaxed);
+     if (!meshed) _vertex = _vertexStage.interface();
+     _fragment = _fragmentStage.interface();
+     for (unsigned i = 0; i < 8 && fragment; i++) {
+         const shader::CompiledStage &compiled = fragment->_compiled;
+         const bool writes = compiled.writesAttachments >> i & 1 && descriptor.colorAttachments[i].writeMask != MTLColorWriteMaskNone;
++        if (writes && !descriptor.logicOperationEnabled) _blendKinds |= blendKind(blendState(descriptor.colorAttachments[i]));
+         if (writes || compiled.readsAttachments >> i & 1) _usedColors |= 1 << i;
+     }
+     _takesCommands = vertex->_compiled.key.takesCommands;
+diff --git a/driver/Recording.h b/driver/Recording.h
+index 2686f60..b9f4b41 100644
+--- a/driver/Recording.h
++++ b/driver/Recording.h
+@@ -4,6 +4,7 @@
+ #import "Barriers.h"
+ #import "Upkeep.h"
+ 
++#import "FrameTrace.h"
+ #include <initializer_list>
+ #include <memory>
+ #include <os/lock.h>
+@@ -17,6 +18,22 @@ class MeshMemory;
+ // even if CALL gives the queue it gets here, which is not the one of the commands, jobs for them.
+ using QueueCall = void (^)(adreno::Queue *_Nonnull queue);
+ 
++struct FrameStage {
++    const char *kind;
++    adreno::RenderDecision choice = {};
++    VkRect2D scissor = {}, area = {};
++    uint32_t draws = 0, fetches = 0, blends = 0, samples = 0, layers = 0;
++    uint32_t depthFormat = 0;
++    uint32_t loads = 0, stores = 0, resolves = 0, temporary = 0;
++    uint64_t copies = 0, bytes = 0;
++    ScissorCoverage coverage;
++    FragmentSources sources;
++    uint64_t loadFrom = 0, fragmentFrom = 0;
++    bool historyShort = false;
++    std::vector<DrawItem> items;
++    std::unordered_map<uint32_t, adreno::FragmentStats> fragments;
++};
++
+ // The commands between two events: a submission waits before it starts and signals once it is done.
+ struct Segment {
+     QueueCall _Nullable call;                          // before all of it
+@@ -55,6 +72,19 @@ public:
+     const std::vector<Segment> &segments() const { return _segments; }
+     const std::vector<AdrenoResidencySet *> &residencySets() const { return _residencySets; }
+ 
++    // Diagnostic state belongs to one recording, also inside a Metal 4 commit.
++    bool traceFrame = false, traceStages = false, probeDraws = false;
++    uint32_t drawSlots = 0;
++    std::unique_ptr<FrameStores> frameStores;
++    uint64_t passPixels = 0;
++    uint32_t passes = 0, targetWidth = 0, targetHeight = 0;
++    void submitted(uint64_t identity, uint64_t first, uint64_t value, uint64_t when, uint32_t index, uint32_t contributors);
++    size_t stageOrdinal() const { return _stages.size(); }
++    void incomplete() { _incomplete = true; }
++    void beginStage(VkCommandBuffer commands);
++    adreno::RenderDecision finishRendering(VkCommandBuffer commands, std::span<const DrawItem> items);
++    void endStage(VkCommandBuffer commands, FrameStage stage);
++
+     struct Times { uint64_t start, end; };             // as mach_absolute_time
+     Times finish(bool ran);                            // once the GPU is done with it, and it with what it used
+ 
+@@ -65,6 +95,17 @@ public:
+     uint32_t steps = 0;                                // each of which left another compute pipeline and other push constants behind
+ 
+ private:
++    struct TimedStage { uint32_t pair; FrameStage info; };
++    std::vector<TimedStage> _stages;
++    adreno::RenderQueries _phases;
++    VkQueryPool _stagePool = VK_NULL_HANDLE;
++    static constexpr uint32_t queryCount = 4096;       // capacity of the previous sampled pass trace
++    uint32_t _openStage = UINT32_MAX, _phaseArm = 0, _batchIndex = 0, _contributors = 0;
++    uint64_t _identity = 0, _submitStart = 0, _firstJob = 0, _value = 0;
++    bool _incomplete = false, _refused = false;
++    void logStages(uint64_t identity);
++    void logFrame(bool measured, Times times, Times ticks);
++
+     std::vector<Segment> _segments;
+     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
+     std::vector<AdrenoResidencySet *> _residencySets;
+diff --git a/driver/Recording.mm b/driver/Recording.mm
+index e3c245e..bec79f3 100644
+--- a/driver/Recording.mm
++++ b/driver/Recording.mm
+@@ -4,13 +4,289 @@
+ #import "MeshDraws.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <mach/mach_time.h>
++#include <os/log.h>
++#include <stdlib.h>
++#include <sys/sysctl.h>
++
++namespace {
++
++os_log_t frameLog() {
++    static os_log_t log = os_log_create("org.erhai.metal", "frame");
++    return log;
++}
++
++bool tracingGPU() {
++    int on = 0;
++    size_t size = sizeof on;
++    return !sysctlbyname("machdep.erhai_trace_gpu_on", &on, &size, nullptr, 0) && on == 1;
++}
++
++std::span<const DrawItem> runItems(const FrameStage &s, uint32_t run) {
++    if (s.items.size() != s.draws) return {};
++    const auto &r = s.choice;
++    if (run >= r.work.size()) return {};
++    size_t first = 0, total = 0;
++    for (size_t i = 0; i < r.work.size(); ++i) {
++        if (i == run) first = total;
++        total += r.work[i].draws;
++    }
++    const auto &work = r.work[run];
++    if (total != s.draws || work.draws > 32 || (r.probeAfter && run == r.probeRun && r.probeAfter >= work.draws)) return {};
++    const auto items = std::span(s.items).subspan(first, work.draws);
++    uint64_t pixels = 0, prior = 0;
++    uint32_t full = 0, sources = 0, blends = 0;
++    for (const auto &item : items) {
++        pixels += item.pixels;
++        prior |= item.prior;
++        full += item.full;
++        sources |= item.sources;
++        blends |= item.blends;
++    }
++    if (pixels != work.pixels || prior != work.prior || full != work.full || sources != work.sources || blends != work.blends) return {};
++    return items;
++}
++
++}  // namespace
+ 
+ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
+     return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: text}];
+ }
+ 
+-Recording::Recording(AdrenoDevice *device) : device(device) { upkeep.begin(device); }
++Recording::Recording(AdrenoDevice *device) : device(device) {
++    upkeep.begin(device);
++    static const bool desktop = !strcmp(getprogname(), "WindowServer");
++    traceFrame = desktop && os_log_debug_enabled(frameLog()) && tracingGPU();
++    // ALL_COMMANDS drains the GPU. Leave seven of eight buffers uninstrumented on average for comparison.
++    traceStages = traceFrame && arc4random_uniform(8) == 0;
++    if (!traceStages) return;
++    const VkQueryPoolCreateInfo stages = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                          .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = queryCount};
++    if (vkCreateQueryPool(device->_gpu->handle, &stages, nullptr, &_stagePool) != VK_SUCCESS) {
++        _incomplete = true;
++        traceStages = false;
++        return;
++    }
++    upkeep.retain(_stagePool);
++    frameStores = std::make_unique<FrameStores>();
++    // Interleave stage-only controls, loop, tile and draw-run markers. Each marker drains the GPU.
++    _phaseArm = arc4random_uniform(4);
++    if (_phaseArm == 3 && arc4random_uniform(2)) _phaseArm = 4;
++    if (!device->_gpu->hostQueryReset) _phaseArm = 0;
++    if (_phaseArm) {
++        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = queryCount};
++        VkQueryPool pool;
++        if (vkCreateQueryPool(device->_gpu->handle, &info, nullptr, &pool) == VK_SUCCESS) {
++            upkeep.retain(pool);
++            vkResetQueryPool(device->_gpu->handle, pool, 0, info.queryCount);
++            _phases = {pool, 0, _phaseArm >= 2};
++            if (_phaseArm >= 3) drawSlots = info.queryCount;
++            // Draw order can change with the compositor. Sample one eligible blend run in arm 4.
++            probeDraws = _phaseArm == 4;
++            _phases.sampleBlend = probeDraws;
++        } else _incomplete = true;
++    }
++}
++
++// One recording may span submits. Several recordings may share the same last
++// fence. Retain the first value and the recording's position in its last batch.
++void Recording::submitted(uint64_t identity, uint64_t first, uint64_t value, uint64_t when, uint32_t index, uint32_t contributors) {
++    if (!value) _refused = true;
++    if (!_firstJob && value) _firstJob = first;
++    _identity = identity;
++    _value = value;
++    _submitStart = when;
++    _batchIndex = index;
++    _contributors = contributors;
++}
++
++void Recording::beginStage(VkCommandBuffer commands) {
++    if (_incomplete) return;
++    if (_stages.size() >= queryCount / 2 || _openStage != UINT32_MAX) {
++        _incomplete = true;
++        return;
++    }
++    _openStage = uint32_t(_stages.size() * 2);
++    vkCmdResetQueryPool(commands, _stagePool, _openStage, 2);
++    vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, _stagePool, _openStage);
++}
++
++adreno::RenderDecision Recording::finishRendering(VkCommandBuffer commands, std::span<const DrawItem> items) {
++    if (_openStage == UINT32_MAX) return adreno::finishRendering(commands);
++    auto choice = adreno::finishRendering(commands, _phases, items);
++    _phases.first += choice.count;
++    return choice;
++}
++
++void Recording::endStage(VkCommandBuffer commands, FrameStage stage) {
++    if (_openStage == UINT32_MAX) return;
++    vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, _stagePool, _openStage + 1);
++    _stages.push_back({_openStage, std::move(stage)});
++    _openStage = UINT32_MAX;
++}
++
++void Recording::logStages(uint64_t identity) {
++    unsigned ordinal = 0;
++    std::vector<uint64_t> marks;
++    for (const auto &stage : _stages) {
++        uint64_t ticks[2];
++        if (vkGetQueryPoolResults(device->_gpu->handle, _stagePool, stage.pair, 2, sizeof ticks, ticks,
++                                  sizeof ticks[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || ticks[1] < ticks[0]) {
++            _incomplete = true;
++            break;
++        }
++        const FrameStage &s = stage.info;
++        if (_phaseArm && !strcmp(s.kind, "render")) {
++            const auto &r = s.choice;
++            // Per-draw counts describe recorded secondary state. The primary may further inhibit LRZ writes.
++            if (drawSlots && r.mode)
++                os_log_debug(frameLog(), "ErhaiDepth q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                             "n=%{public}u format=%{public}u expected=%{public}u captured=%{public}u test=%{public}u "
++                             "write=%{public}u enabled=%{public}u blocked=%{public}u finalValid=%{public}u "
++                             "finalBlocked=%{public}u disableAt=%{public}u blockAt=%{public}u "
++                             "reason=%{public}s writeReason=%{public}s",
++                             identity, _value, _batchIndex, _submitStart, ordinal, s.depthFormat, s.draws, r.depthDraws,
++                             r.depthTested, r.depthWritten, r.lrzEnabled, r.lrzWriteBlocked,
++                             unsigned(r.finalValid), unsigned(r.finalWriteBlocked), r.disabledAt, r.blockedAt,
++                             r.disableReason ?: "none", r.blockReason ?: "none");
++            RenderPhases p;
++            marks.resize(r.count);
++            const bool detailed = _phases.split && r.mode && !strcmp(r.mode, "gmem");
++            const bool valid = r.mode && r.count && !r.overflow &&
++                vkGetQueryPoolResults(device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
++                                      marks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
++                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed, r.kinds,
++                         r.probeAfter ? r.probeRun : UINT32_MAX);
++            os_log_debug(frameLog(), "ErhaiPhase q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                         "n=%{public}u arm=%{public}u tiles=%{public}u count=%{public}u overflow=%{public}u valid=%{public}u "
++                         "setup=%{public}llu prepare=%{public}llu body=%{public}llu tileEnd=%{public}llu tail=%{public}llu",
++                         identity, _value, _batchIndex, _submitStart, ordinal, _phaseArm, r.tiles, r.count,
++                         unsigned(r.overflow), unsigned(valid), p.setup, p.prepare, p.body, p.tileEnd, p.tail);
++            if (drawSlots && detailed)
++                os_log_debug(frameLog(), "ErhaiDraw q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                             "n=%{public}u runs=%{public}u entries=%{public}u lead=%{public}llu flush=%{public}llu "
++                             "m0=%{public}llu m1=%{public}llu m2=%{public}llu m3=%{public}llu "
++                             "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu "
++                             "probe=%{public}u after=%{public}u items=%{public}u prefix=%{public}llu probed=%{public}llu",
++                             identity, _value, _batchIndex, _submitStart, ordinal, unsigned(r.kinds.size()), p.entries, p.lead, p.run[8],
++                             p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7],
++                             r.probeRun, r.probeAfter, r.probeAfter ? r.work[r.probeRun].draws : 0u, p.prefix, p.probed);
++            if (valid && r.probeAfter) {
++                const auto items = runItems(s, r.probeRun);
++                for (unsigned i = 0; i < items.size(); ++i) {
++                    const auto &d = items[i];
++                    os_log_debug(frameLog(), "ErhaiItem q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                                 "n=%{public}u item=%{public}u pipe=%{public}u planes=%{public}u width=%{public}u "
++                                 "height=%{public}u format=%{public}u filters=%{public}u sources=%{public}u blends=%{public}u "
++                                 "views=%{public}u full=%{public}u x=%{public}u y=%{public}u w=%{public}u h=%{public}u "
++                                 "clipPx=%{public}llu topology=%{public}u flags=%{public}u count=%{public}u instances=%{public}u "
++                                 "targeted=%{public}u backing=%{public}llu seed=%{public}u prior=%{public}llu",
++                                 identity, _value, _batchIndex, _submitStart, ordinal, i, d.pipeline, d.planes, d.width,
++                                 d.height, d.format, d.filters, d.sources, d.blends, d.views, d.full, d.x, d.y, d.w, d.h,
++                                 d.pixels, d.topology, d.flags, d.count, d.instances,
++                                 unsigned(r.targeted), d.backing, d.seed, d.prior);
++                }
++            }
++            // The hottest textured blend may differ from the run chosen before execution.
++            // Use the existing timestamps even if this pass had no eligible interior cut.
++            if (valid && probeDraws && p.groups) {
++                const auto items = runItems(s, p.hot);
++                for (unsigned i = 0; i < items.size(); ++i) {
++                    const auto &d = items[i];
++                    const auto shader = s.fragments.find(d.pipeline);
++                    if (shader == s.fragments.end()) continue;
++                    const auto &f = shader->second;
++                    const auto &c = f.categories;
++                    os_log_debug(frameLog(), "ErhaiShader q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                                 "n=%{public}u item=%{public}u pipe=%{public}u run=%{public}u valid=%{public}u safe=%{public}u "
++                                 "instr=%{public}u preamble=%{public}u early=%{public}u regs=%{public}u half=%{public}u waves=%{public}u "
++                                 "privateBytes=%{public}u perWave=%{public}u ldp=%{public}u stp=%{public}u "
++                                 "ss=%{public}u sy=%{public}u ssStall=%{public}u syStall=%{public}u "
++                                 "cats=%{public}u,%{public}u,%{public}u,%{public}u,%{public}u,%{public}u,%{public}u,%{public}u",
++                                 identity, _value, _batchIndex, _submitStart, ordinal, i, d.pipeline, p.hot, unsigned(f.valid), unsigned(f.safe),
++                                 f.instructions, f.preamble, unsigned(f.early), f.registers, f.half, f.waves,
++                                 f.privateBytes, unsigned(f.perWave), f.loads, f.stores, f.ss, f.sy, f.ssStall, f.syStall,
++                                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
++                }
++            }
++            if (valid && p.groups) {
++                uint64_t pixels = 0;
++                uint32_t draws = 0, full = 0;
++                auto remaining = p.blends();
++                for (size_t i = 0; i < r.kinds.size(); ++i) {
++                    if (r.kinds[i] != RenderPhases::texturedBlend) continue;
++                    const auto &work = r.work[i];
++                    pixels += work.pixels;
++                    draws += work.draws;
++                    full += work.full;
++                    if (remaining.empty()) continue;
++                    const auto items = runItems(s, unsigned(i));
++                    const BlendBindings binding(items);
++                    const auto shader = s.fragments.find(binding.pipeline);
++                    const bool known = binding.pipeline && shader != s.fragments.end() && shader->second.valid;
++                    os_log_debug(frameLog(), "ErhaiBlend q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                                 "n=%{public}u run=%{public}u ticks=%{public}llu draws=%{public}u full=%{public}u "
++                                 "clipPx=%{public}llu prior=%{public}llu sources=%{public}u blends=%{public}u "
++                                 "items=%{public}u pipe=%{public}u backed=%{public}u maxBacking=%{public}llu "
++                                 "shader=%{public}u instr=%{public}u",
++                                 identity, _value, _batchIndex, _submitStart, ordinal, unsigned(i), remaining.front(),
++                                 work.draws, work.full, work.pixels, work.prior, work.sources, work.blends,
++                                 unsigned(items.size()), binding.pipeline, binding.backed, binding.maxBacking, unsigned(known),
++                                 known ? shader->second.instructions : 0u);
++                    remaining = remaining.subspan(1);
++                }
++                const auto &w = r.work[p.hot];
++                os_log_debug(frameLog(), "ErhaiHot q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                             "n=%{public}u groups=%{public}u m6Draws=%{public}u m6Full=%{public}u m6Px=%{public}llu "
++                             "at=%{public}u ticks=%{public}llu tile=%{public}u peak=%{public}llu "
++                             "draws=%{public}u full=%{public}u clipPx=%{public}llu prior=%{public}llu sources=%{public}u blends=%{public}u",
++                             identity, _value, _batchIndex, _submitStart, ordinal, p.groups, draws, full, pixels,
++                             p.hot, p.hotTicks, p.peakTile, p.peakTicks, w.draws, w.full, w.pixels, w.prior, w.sources, w.blends);
++            }
++        }
++        os_log_debug(frameLog(), "ErhaiStage q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                     "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "
++                     "scissor=%{public}d,%{public}d,%{public}u,%{public}u area=%{public}d,%{public}d,%{public}u,%{public}u "
++                     "draws=%{public}u fetch=%{public}u blend=%{public}u samples=%{public}u layers=%{public}u "
++                     "load=%{public}u store=%{public}u resolve=%{public}u temp=%{public}u copies=%{public}llu bytes=%{public}llu "
++                     "grid=%{public}llu fullDraws=%{public}u loadFrom=%{public}llu fragmentFrom=%{public}llu historyShort=%{public}u "
++                     "clipPx=%{public}llu fetchPx=%{public}llu blendPx=%{public}llu texturePx=%{public}llu "
++                     "fullFetch=%{public}u fullBlend=%{public}u fullTexture=%{public}u textureFrom=%{public}llu declaredFrom=%{public}llu "
++                     "reason=%{public}s",
++                     identity, _value, _batchIndex, _submitStart, ordinal, s.kind, ticks[0], ticks[1],
++                     s.choice.mode ?: "unknown", s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height,
++                     s.area.offset.x, s.area.offset.y, s.area.extent.width, s.area.extent.height,
++                     s.draws, s.fetches, s.blends, s.samples, s.layers, s.loads, s.stores, s.resolves, s.temporary, s.copies, s.bytes,
++                     s.coverage.cells, s.coverage.fullDraws, s.loadFrom, s.fragmentFrom, unsigned(s.historyShort),
++                     s.coverage.pixels, s.coverage.fetchPixels, s.coverage.blendPixels, s.coverage.texturePixels,
++                     s.coverage.fullFetch, s.coverage.fullBlend, s.coverage.fullTexture, s.sources.textureFrom, s.sources.declaredFrom,
++                     s.choice.reason ?: "unlabelled");
++        ++ordinal;
++    }
++}
++
++void Recording::logFrame(bool measured, Times times, Times ticks) {
++    if (_submitStart && tracingGPU()) {
++        if (traceStages && measured && !_incomplete && _openStage == UINT32_MAX) logStages(_identity);
++        FrameImports imports;
++        hazards.forEach([&](AdrenoMemory *memory, bool written) {
++            if (memory->_surface) imports.add(memory->_traceImport, memory->_allocation.bytes, written);
++        });
++        // First and last can differ. A batch can also contain part of the next command buffer.
++        os_log_debug(frameLog(), "ErhaiFrame q=%{public}llu first=%{public}llu last=%{public}llu index=%{public}u "
++                          "parts=%{public}u submit=%{public}llu valid=%{public}u start=%{public}llu end=%{public}llu "
++                          "ticks=%{public}llu passes=%{public}u pixels=%{public}llu w=%{public}u h=%{public}u "
++                          "sampled=%{public}u stages=%{public}u partial=%{public}u origin=%{public}llu arm=%{public}u "
++                          "imports=%{public}u importXor=%{public}llu newest=%{public}llu newestBytes=%{public}llu",
++                     _identity, _firstJob, _value, _batchIndex, _contributors, _submitStart,
++                     unsigned(measured), times.start, times.end, measured ? ticks.end - ticks.start : 0ULL,
++                     passes, passPixels, targetWidth, targetHeight, unsigned(traceStages), unsigned(_stages.size()),
++                     unsigned(_incomplete || _openStage != UINT32_MAX), measured ? ticks.start : 0ULL, _phaseArm,
++                     imports.count, imports.serialXor, imports.newest, imports.bytes);
++    }
++}
+ Recording::~Recording() = default;
+ 
+ VkCommandBuffer Recording::commands() {
+@@ -118,14 +394,18 @@
+ Recording::Times Recording::finish(bool ran) {
+     const uint64_t now = mach_absolute_time();
+     Times times = {now, now};
+-    if (ran && !_failure && _times.contents) {
+-        Times ticks;
++    Times ticks = {};
++    const bool measured = ran && !_failure && _times.contents;
++    if (measured) {
+         memcpy(&ticks, _times.contents, sizeof ticks);
+         times = {adreno::hostTime(device->_gpu, ticks.start), adreno::hostTime(device->_gpu, ticks.end)};
+     }
+     if (meshMemory && ran && !_failure)
+         if (NSString *shortage = meshMemory->shortage()) failWith(commandBufferError(MTLCommandBufferErrorOutOfMemory, shortage));
+     meshMemory.reset();
++    if (traceFrame) logFrame(measured && !_refused && ticks.end >= ticks.start, times, ticks);
++    _stages.clear();
++    frameStores.reset();
+     // A client may keep the command buffer long after; what it used is free from here on.
+     hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });
+     upkeep.release();
+diff --git a/driver/RenderEncoder.mm b/driver/RenderEncoder.mm
+index a364fa2..b25645e 100644
+--- a/driver/RenderEncoder.mm
++++ b/driver/RenderEncoder.mm
+@@ -322,6 +322,8 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stag
+     if ([(id)used isKindOfClass:AdrenoTexture.class] && ((AdrenoTexture *)used)->_copied)
+         _part->copies.add((AdrenoTexture *)used, usage & MTLResourceUsageWrite);
+     _draws->use(used->_memory, unitsOf(stages), usage & MTLResourceUsageWrite);
++    if (_recording->traceStages && (stages & MTLRenderStageFragment))
++        _part->sources.declaredFrom |= _recording->frameStores->prior(&used->_memory->_place);
+ }
+ - (void)useResources:(const id<MTLResource> __unsafe_unretained [])resources
+                count:(NSUInteger)count
+diff --git a/driver/RenderPass.h b/driver/RenderPass.h
+index 994d204..e62cca4 100644
+--- a/driver/RenderPass.h
++++ b/driver/RenderPass.h
+@@ -39,6 +39,11 @@ struct PassPart {
+         VkDeviceSize offset;                           // in the visibility result buffer
+     };
+     std::vector<Query> queries;
++    uint32_t drawCount = 0, fetches = 0, blends = 0;
++    ScissorCoverage coverage;
++    FragmentSources sources;
++    std::vector<DrawItem> items;
++    std::unordered_map<uint32_t, adreno::FragmentStats> fragments;
+     std::vector<MeshDraw> meshes;                      // the draws that have functions to run first
+     bool draws, readsArguments;                        // from memory, or whole commands
+     VkRect2D drawn;                                    // the scissors of every draw together
+diff --git a/driver/RenderPass.mm b/driver/RenderPass.mm
+index fb7982c..e83d88c 100644
+--- a/driver/RenderPass.mm
++++ b/driver/RenderPass.mm
+@@ -325,6 +325,12 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
+     Hazards &hazards = recording.hazards;
+     VkCommandBuffer commands = recording.commands();
+ 
++    const bool sample = recording.traceStages;
++    FrameStage refresh{.kind = "refresh"}, writeBack{.kind = "writeback"};
++    const auto account = [&](const Copies &copies) {
++        copies.describe(false, refresh.copies, refresh.bytes);
++        copies.describe(true, writeBack.copies, writeBack.bytes);
++    };
+     bool matters = false;
+     std::vector<uint64_t> tiles;
+     VkRect2D drawn = {};
+@@ -335,7 +341,7 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
+         drawn = join(drawn, part->drawn);
+         usedColors |= part->usedColors;
+         if (part->tiles.address) tiles.push_back(part->tiles.address);
+-        part->copies.refresh(recording);
++        if (sample) account(part->copies);
+     }
+     leaveOutUnused(usedColors);
+     Copies targets;
+@@ -343,7 +349,11 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
+         if (one.texture && one.texture->_copied) targets.add(one.texture, stores(one.store));
+         if (one.resolveTexture && one.resolveTexture->_copied) targets.add(one.resolveTexture, resolves(one.store));
+     });
++    if (sample) account(targets);
++    if (refresh.copies) recording.beginStage(commands);
++    for (PassPart *part : parts) part->copies.refresh(recording);
+     targets.refresh(recording);
++    if (refresh.copies) recording.endStage(commands, std::move(refresh));
+ 
+     hazards.beginScope();
+     for (PassPart *part : parts) {
+@@ -399,13 +409,79 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
+             .pStencilAttachment = _stencil.texture ? &stencil : nullptr,
+         };
+         if (!tiles.empty()) adreno::expectTileFunctions(commands, tiles, _tile);
++        if (recording.traceFrame) {
++            const auto extent = rendering.renderArea.extent;
++            ++recording.passes;
++            recording.passPixels += uint64_t(extent.width) * extent.height * rendering.layerCount;
++            if (uint64_t(_width) * _height > uint64_t(recording.targetWidth) * recording.targetHeight) {
++                recording.targetWidth = _width;
++                recording.targetHeight = _height;
++            }
++        }
++        if (sample) recording.beginStage(commands);
+         vkCmdBeginRendering(commands, &rendering);
+         for (PassPart *part : parts)
+             if (part->commandsMatter()) vkCmdExecuteCommands(commands, 1, &part->commands);
+-        vkCmdEndRendering(commands);
++        if (sample) {
++            std::vector<DrawItem> items;
++            FrameStage stage{.kind = "render", .scissor = drawn,
++                             .area = rendering.renderArea, .samples = uint32_t(_samples), .layers = _layers};
++            for (PassPart *part : parts) {
++                stage.coverage.merge(part->coverage);
++                stage.sources.merge(part->sources);
++                stage.draws += part->drawCount;
++                if (recording.probeDraws && part->commandsMatter() && stage.draws <= recording.drawSlots)
++                    items.insert(items.end(), part->items.begin(), part->items.end());
++                stage.fetches += part->fetches;
++                stage.blends += part->blends;
++            }
++            // The item order follows ExecuteCommands above, including parallel parts.
++            if (items.size() != stage.draws) items.clear();
++            if (rendering.pDepthAttachment) stage.depthFormat = uint32_t(_depth.texture.pixelFormat);
++            stage.choice = recording.finishRendering(commands, items);
++            if (!stage.choice.work.empty() && !items.empty()) {
++                stage.items = std::move(items);
++                for (PassPart *part : parts)
++                    if (part->commandsMatter())
++                        stage.fragments.insert(part->fragments.begin(), part->fragments.end());
++            }
++            forEachAttachment([&](const Attachment &one) {
++                if (!one.texture) return;
++                stage.loads += one.load == MTLLoadActionLoad;
++                stage.stores += stores(one.store);
++                stage.resolves += resolves(one.store) && one.resolveTexture && one.resolveMode != VK_RESOLVE_MODE_NONE;
++                stage.temporary += one.texture.storageMode == MTLStorageModeMemoryless;
++            });
++            const size_t ordinal = recording.stageOrdinal();
++            FrameStores &history = *recording.frameStores;
++            stage.historyShort = !FrameStores::stageBit(ordinal);
++            for (PassPart *part : parts)
++                for (const auto &entry : part->accesses.entries())
++                    if (entry.state.reads & bit(UnitFragment))
++                        stage.fragmentFrom |= history.prior(&entry.memory->_place);
++            // All attachments see the history before this pass, even when they alias each other.
++            for (uint32_t i = 0; i < _colors; ++i) {
++                const Attachment &one = _color[i];
++                if (one.texture && !one.texture.isMemoryless && colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
++                    stage.loadFrom |= history.prior(&one.texture->_memory->_place);
++            }
++            for (uint32_t i = 0; i < _colors; ++i) {
++                const Attachment &one = _color[i];
++                if (!one.texture) continue;
++                const bool stored = !one.texture.isMemoryless && colors[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE;
++                const bool resolved = colors[i].resolveMode != VK_RESOLVE_MODE_NONE && !one.resolveTexture.isMemoryless;
++                history.record(ordinal, stored ? &one.texture->_memory->_place : nullptr,
++                               resolved ? &one.resolveTexture->_memory->_place : nullptr);
++            }
++            recording.endStage(commands, std::move(stage));
++        } else {
++            vkCmdEndRendering(commands);
++        }
+         if (picks(_depth) || picks(_stencil)) resolvePicked(recording);
++        if (writeBack.copies) recording.beginStage(commands);
+         targets.writeBack(recording);
+         for (PassPart *part : parts) part->copies.writeBack(recording);
++        if (writeBack.copies) recording.endStage(commands, std::move(writeBack));
+     }
+ 
+     bool counted = false;
+diff --git a/driver/Submissions.mm b/driver/Submissions.mm
+index 9c87185..cd4a23c 100644
+--- a/driver/Submissions.mm
++++ b/driver/Submissions.mm
+@@ -69,6 +69,7 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     std::vector<VkCommandBuffer> commands;
+     std::vector<adreno::SurfaceUse> surfaces;
+     std::vector<adreno::EventPoint> waits, signals;
++    std::vector<Recording *> traces;                   // in job order, once per recording in this batch
+     std::vector<Submitted> finished;                   // work whose last commands these are
+ };
+ 
+@@ -116,16 +117,21 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     State &state = *_state;
+     adreno::Device *gpu = state.device->_gpu;
+     const uint64_t first = state.submitted + 1;
+-    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
++    const uint64_t before = batch.traces.empty() ? 0 : mach_absolute_time();
++    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals, &state.submitted);
+     NSError *refusal = nil;
+     if (!value) {
+         refusal = adreno::lost(gpu) ? gpuIsGone() : commandBufferError(MTLCommandBufferErrorNotPermitted, @"The GPU did not take the work");
+         logRefusal(refusal.localizedDescription);
+         for (const adreno::EventPoint &point : batch.signals) adreno::signal(gpu, point.event, point.value);
+     }
++    for (size_t i = 0; i < batch.traces.size(); ++i)
++        batch.traces[i]->submitted(adreno::queueIdentity(state.queue), first, value, before, uint32_t(i), uint32_t(batch.traces.size()));
+     for (Submitted &one : batch.finished) {
+         if (!one.first) one.first = first;
+-        one.value = value;
++        // Earlier segments can have no finished work of their own. A single batch can also span kernel jobs.
++        // Preserve the refusal for the caller, but retire only after the last accepted job on this queue.
++        one.value = state.submitted;
+         one.refusal = refusal;
+         [one.work wasSubmittedAs:value since:start error:refusal];
+     }
+@@ -133,7 +139,6 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     if (!value)                                        // which no completed value will tell anyone of
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = state.retirement] { retirement->finishDone(); });
+     batch = {};
+-    if (value) state.submitted = value;
+     return refusal;
+ }
+ 
+@@ -190,7 +195,10 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+                 else submit(batch, start);
+             }
+             if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
+-            if (named != recording) nameSurfaces(*recording, batch.surfaces);
++            if (named != recording) {
++                nameSurfaces(*recording, batch.surfaces);
++                if (recording->traceFrame) batch.traces.push_back(recording);
++            }
+             named = recording;
+             if (segment->commands && !failure) batch.commands.push_back(segment->commands);
+             batch.waits.insert(batch.waits.end(), segment->waits.begin(), segment->waits.end());
+diff --git a/driver/Texture.h b/driver/Texture.h
+index 4aac0ef..1a2155f 100644
+--- a/driver/Texture.h
++++ b/driver/Texture.h
+@@ -42,6 +42,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
+     NSUInteger _bytesPerRow;
+     bool _hostTransfer;                                // the CPU can reach the texels of _image
+     bool _shadersWrite;                                // through slots of their own; else such writes are lost
++    bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
+     bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:
+     AdrenoTexture *_Nullable _second;                  // the second plane, of a video frame or of alpha
+     std::shared_ptr<SparseTiles> _sparse;              // of _image, null for one with memory of its own
+@@ -69,6 +70,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
+ // A texture over rows that the GPU cannot reach where they are is a copy, and so is one to draw an extended range to, see
+ // adreno::CodedRows. Each encoder that uses it brings it up to date first, and one that writes it writes it back afterwards, in scopes of
+ // their own.
++- (uint64_t)copyPayload:(bool)writing;
+ - (void)refreshIn:(Recording &)recording;
+ - (void)writeBackIn:(Recording &)recording;
+ @end
+@@ -86,6 +88,14 @@ public:
+         _uses.push_back({texture, written});
+         return true;
+     }
++    void finish(Recording &recording, const char *kind, bool serial) const;
++    void describe(bool writing, uint64_t &copies, uint64_t &bytes) const {
++        for (const Use &one : _uses) {
++            if (writing && !one.written) continue;
++            ++copies;
++            bytes += [one.texture copyPayload:writing];
++        }
++    }
+     void refresh(Recording &recording) const {
+         for (const Use &one : _uses) [one.texture refreshIn:recording];
+     }
+diff --git a/driver/Texture.mm b/driver/Texture.mm
+index 86f9661..0fb6084 100644
+--- a/driver/Texture.mm
++++ b/driver/Texture.mm
+@@ -142,6 +142,19 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
+     };
+ }
+ 
++// Serial compute dispatches and reads have their own markers. A concurrent
++// encoder or blit keeps a single interval, including the copies it needs.
++void Copies::finish(Recording &recording, const char *kind, bool serial) const {
++    if (!recording.traceStages) return writeBack(recording);
++    FrameStage stage{.kind = serial ? "writeback" : kind};
++    describe(true, stage.copies, stage.bytes);
++    if (!serial) describe(false, stage.copies, stage.bytes);
++    if (serial && !stage.copies) return;
++    if (serial) recording.beginStage(recording.commands());
++    writeBack(recording);
++    recording.endStage(recording.commands(), std::move(stage));
++}
++
+ @implementation AdrenoTexture {
+     bool _ownsImage;
+     os_unfair_lock _lock;
+@@ -153,7 +166,6 @@ @implementation AdrenoTexture {
+     AdrenoBuffer *_source;                             // this is a copy of
+     NSUInteger _bufferOffset;                          // of the texels in either
+     NSUInteger _texelBytes, _plane;
+-    bool _compressed;                                  // a surface's pixels are, see SurfacePixels.h
+     AdrenoBuffer *_codedRows;                          // adreno::CodedRows: the copy is of colours, and the surface holds codes
+     uint32_t _conversionSlot;
+ }
+@@ -493,6 +505,12 @@ - (void)convert:(adreno::Step)step in:(Recording &)recording __attribute__((objc
+     recording.step(step, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height), {decodes ? rows : _memory}, decodes ? _memory : rows);
+ }
+ 
++// Payload of buffer/image transfers only. Coded surfaces use a compute conversion instead.
++- (uint64_t)copyPayload:(bool)writing {
++    const uint64_t second = writing ? 0 : [_second copyPayload:false];
++    return second + (_source && !_codedRows ? _shape.width * _shape.height * _texelBytes : 0);
++}
++
+ - (void)refreshIn:(Recording &)recording {
+     if (_second) [_second refreshIn:recording];
+     if (!_source) return;
+diff --git a/driver/metal4/ComputeEncoder4.mm b/driver/metal4/ComputeEncoder4.mm
+index 11e2091..22b87b7 100644
+--- a/driver/metal4/ComputeEncoder4.mm
++++ b/driver/metal4/ComputeEncoder4.mm
+@@ -25,11 +25,12 @@ - (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer4 *)commandBuffer {
+     _transfers = std::make_unique<Transfers>(*_recording, _copies, false);
+     _builds = std::make_unique<Builds>(*_recording, false);
+     _recording->hazards.beginEncoder();
++    if (_recording->traceStages) _recording->beginStage(_recording->commands());
+     return self;
+ }
+ 
+ - (void)endEncoding {
+-    _copies.writeBack(*_recording);
++    _copies.finish(*_recording, "compute4", false);
+     _recording->hazards.wait(_after);
+     [super endEncoding];
+ }
+diff --git a/driver/metal4/Queue4.mm b/driver/metal4/Queue4.mm
+index 4559ac7..fcda6be 100644
+--- a/driver/metal4/Queue4.mm
++++ b/driver/metal4/Queue4.mm
+@@ -32,8 +32,12 @@ void recordOpenPasses(std::vector<std::unique_ptr<Recorded>> &all) {
+         owner = nullptr;
+     };
+     for (const auto &one : all) {
+-        if (one->head.pass && owner) owner->tail.join(std::move(one->head));
+-        else if (one->head.pass) one->recording->fail(@"a render encoder that resumes none");
++        if (one->head.pass && owner) {
++            // The GPU executes both parts in the owner. Neither recording represents one complete sample.
++            owner->recording->incomplete();
++            one->recording->incomplete();
++            owner->tail.join(std::move(one->head));
++        } else if (one->head.pass) one->recording->fail(@"a render encoder that resumes none");
+         if (one->headSuspends) continue;
+         finish();
+         if (one->tail.pass) owner = one.get();
+diff --git a/mesa/0057-tu-Trace-sampled-desktop-passes.patch b/mesa/0057-tu-Trace-sampled-desktop-passes.patch
+new file mode 100644
+index 0000000..8bc14aa
+--- /dev/null
++++ b/mesa/0057-tu-Trace-sampled-desktop-passes.patch
+@@ -0,0 +1,405 @@
++Subject: [PATCH] tu: record sampled compositor timings and depth state
++
++Origin: darbean/onepluspad-2pro-macos 30875835b7523f657fd5e7ccc479282e033d0132
++Keep the 1.0.0 render-pass dispatch and LRZ changes. Replay only when
++timestamp queries are requested. Count depth state in each secondary
++and record the final primary render pass decision separately.
++
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -3260,6 +3260,15 @@
++ tu_trace_end_render_pass(struct tu_cmd_buffer *cmd, bool gmem,
++                          struct tu_bin_layout_data *bin_info)
++ {
+++   cmd->last_render_mode = gmem ? "gmem" : "sysmem";
+++   cmd->last_render_reason = cmd->state.rp.force_render_mode_reason;
+++   cmd->last_lrz_valid = cmd->state.lrz.valid;
+++   cmd->last_lrz_blocked = cmd->state.rp.lrz_write_disabled;
+++   cmd->last_lrz_reason = cmd->state.rp.lrz_disable_reason;
+++   cmd->last_lrz_write_reason = cmd->state.rp.lrz_write_disable_reason;
+++   cmd->last_lrz_disable_draw = cmd->last_lrz_reason ? cmd->state.rp.lrz_disabled_at_draw : ~0u;
+++   cmd->last_lrz_write_disable_draw = cmd->last_lrz_write_reason ? cmd->state.rp.lrz_write_disabled_at_draw : ~0u;
+++
++    if (!u_trace_enabled(&cmd->device->trace_context))
++       return;
++ 
++@@ -4058,6 +4067,84 @@
++    tu_cs_emit_qw(cs, attachments | BINDLESS_DESCRIPTOR_64B);
++ }
++ 
+++static struct tu_draw_trace *
+++tu_get_draw_trace(struct tu_cmd_buffer *cmd, uint32_t extra, uint32_t limit)
+++{
+++   if (!cmd->draw_trace && cmd->patchpoints_ctx)
+++      cmd->draw_trace = rzalloc(cmd->patchpoints_ctx, struct tu_draw_trace);
+++   auto *t = cmd->draw_trace;
+++   if (!t || t->count + extra > limit || cmd->draw_cs.cond_stack_depth)
+++      return nullptr;
+++   if (t->count + extra > t->capacity) {
+++      uint32_t size = MIN2(limit, MAX2(2 * t->capacity, t->count + extra));
+++      auto *cuts = reralloc(t, t->cuts, struct tu_draw_cut, size);
+++      if (!cuts)
+++         return nullptr;
+++      t->cuts = cuts;
+++      t->capacity = size;
+++   }
+++   return t;
+++}
+++
+++/* No packets in the secondary, even if binning will replay it. */
+++static void
+++tu_note_run(struct tu_draw_trace *t, struct tu_cs *cs, uint32_t kind,
+++            bool separate = false)
+++{
+++   const bool same = t->count && t->cuts[t->count - 1].kind == kind;
+++   if (!same || separate)
+++      t->cuts[t->count++] = {cs->entry_count, tu_cs_get_size(cs) * 4, kind, same, {}};
+++}
+++
+++static uint32_t
+++tu_count_runs(struct tu_cmd_buffer *cmd, const struct tu_vsc_config *vsc)
+++{
+++   const struct tu_draw_trace *t = cmd->draw_trace;
+++   if (!t || !t->count || t->draws != cmd->state.rp.drawcall_count)
+++      return 0;
+++
+++   /* The full grid bounds even a partial render or merged tiles. */
+++   VK_FROM_HANDLE(tu_query_pool, pool, cmd->phase_pool);
+++   uint64_t tiles = (uint64_t) vsc->tile_count.width * vsc->tile_count.height;
+++   if (cmd->phase_next >= pool->size ||
+++       tiles > (pool->size - cmd->phase_next - 1) / (3 + t->count))
+++      return 0;
+++
+++   for (uint32_t i = 0; i < t->count; i++) {
+++      const auto &c = t->cuts[i];
+++      if (c.entry >= cmd->draw_cs.entry_count ||
+++          c.offset > cmd->draw_cs.entries[c.entry].size ||
+++          (i && (c.entry < t->cuts[i - 1].entry ||
+++                 (c.entry == t->cuts[i - 1].entry && c.offset < t->cuts[i - 1].offset))))
+++         return 0;
+++   }
+++   return t->count;
+++}
+++
+++template <chip CHIP>
+++static void
+++tu_emit_draw_runs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+++{
+++   uint32_t next = 0;
+++   for (uint32_t i = 0; i < cmd->draw_cs.entry_count; i++) {
+++      const auto &entry = cmd->draw_cs.entries[i];
+++      uint32_t start = 0;
+++      while (next < cmd->phase_runs && cmd->draw_trace->cuts[next].entry == i) {
+++         uint32_t end = cmd->draw_trace->cuts[next++].offset;
+++         if (end > start) {
+++            struct tu_cs_entry part = {entry.bo, end - start, entry.offset + start};
+++            tu_cs_emit_ib(cs, &part);
+++         }
+++         tu_render_mark<CHIP>(cmd);
+++         start = end;
+++      }
+++      if (entry.size > start) {
+++         struct tu_cs_entry part = {entry.bo, entry.size - start, entry.offset + start};
+++         tu_cs_emit_ib(cs, &part);
+++      }
+++   }
+++}
+++
++ template <chip CHIP>
++ static void
++ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
++@@ -4067,6 +4154,8 @@
++                 const struct tu_vsc_config *vsc,
++                 uint64_t attachments)
++ {
+++   if (cmd->phase_pool)
+++      cmd->phase_tiles++;
++    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
++    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
++    tu_lrz_before_tile<CHIP>(cmd, &cmd->cs);
++@@ -4089,9 +4178,16 @@
++    if (cmd->state.prim_generated_query_running_before_rp)
++       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
++ 
+++   if (cmd->phase_pool && cmd->phase_split)
+++      tu_render_mark<CHIP>(cmd);
++    tu_occlusion_query_draws_begin<CHIP>(cmd, cs);
++-   tu_cs_emit_call(cs, &cmd->draw_cs);
+++   if (cmd->phase_runs)
+++      tu_emit_draw_runs<CHIP>(cmd, cs);
+++   else
+++      tu_cs_emit_call(cs, &cmd->draw_cs);
++    tu_occlusion_query_draws_end<CHIP>(cmd, cs);
+++   if (cmd->phase_pool && cmd->phase_split)
+++      tu_render_mark<CHIP>(cmd);
++ 
++    if (cmd->state.prim_generated_query_running_before_rp)
++       tu_emit_event_write<CHIP>(cmd, cs, FD_START_PRIMITIVE_CTRS);
++@@ -4128,6 +4224,8 @@
++    tu_cs_sanity_check(cs);
++ 
++    trace_end_draw_ib_gmem(&cmd->trace, &cmd->cs);
+++   if (cmd->phase_pool && cmd->phase_split)
+++      tu_render_mark<CHIP>(cmd);
++ }
++ 
++ template <chip CHIP>
++@@ -4340,6 +4438,9 @@
++       cmd->state.pass_blocks.count ? tu_describe_attachments<CHIP>(cmd, true) : 0;
++ 
++    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
+++   cmd->phase_runs = cmd->phase_pool && cmd->phase_split ? tu_count_runs(cmd, vsc) : 0;
+++   if (cmd->phase_pool)
+++      tu_render_mark<CHIP>(cmd);
++ 
++ #ifdef HAVE_PERFETTO
++    const unsigned views = tu_fdm_num_layers(cmd);
++@@ -4407,6 +4508,8 @@
++       }
++    }
++ 
+++   if (cmd->phase_pool && !cmd->phase_split)
+++      tu_render_mark<CHIP>(cmd);
++    tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
++ 
++    /* Outside of renderpasses we assume all draw states are disabled. We do
++@@ -4457,6 +4560,8 @@
++    tu_trace_start_render_pass(cmd);
++ 
++    tu6_sysmem_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx);
+++   if (cmd->phase_pool)
+++      tu_render_mark<CHIP>(cmd);
++ 
++    if (cmd->state.pass_blocks.count) {
++       const struct tu_framebuffer *fb = cmd->state.framebuffer;
++@@ -4473,6 +4578,8 @@
++ 
++    trace_end_draw_ib_sysmem(&cmd->trace, &cmd->cs);
++ 
+++   if (cmd->phase_pool)
+++      tu_render_mark<CHIP>(cmd);
++    tu6_sysmem_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
++ 
++    /* Outside of renderpasses we assume all draw states are disabled. */
++@@ -4507,6 +4614,8 @@
++ 
++ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
++ {
+++   cmd_buffer->draw_trace = NULL;
+++   cmd_buffer->draw_limit = 0;
++    /* discard draw_cs and draw_epilogue_cs entries now that the tiles are
++       rendered */
++    tu_cs_discard_entries(&cmd_buffer->draw_cs);
++@@ -4831,6 +4940,8 @@
++                       const VkCommandBufferBeginInfo *pBeginInfo)
++ {
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
+++   cmd_buffer->draw_trace = NULL;
+++   cmd_buffer->draw_limit = 0;
++    VkResult result = tu_cmd_buffer_begin(cmd_buffer, pBeginInfo);
++    if (result != VK_SUCCESS)
++       return result;
++@@ -6925,6 +7036,23 @@
++          if (result != VK_SUCCESS) {
++             vk_command_buffer_set_error(&cmd->vk, result);
++             break;
+++         }
+++
+++         if (secondary->draw_trace) {
+++            const auto *src = secondary->draw_trace;
+++            if (auto *dst = tu_get_draw_trace(cmd, src->count, secondary->draw_limit)) {
+++               /* The append can first close a partial primary entry. */
+++               uint32_t base = cmd->draw_cs.entry_count - secondary->draw_cs.entry_count;
+++               for (uint32_t j = 0; j < src->count; j++) {
+++                  dst->cuts[dst->count] = src->cuts[j];
+++                  dst->cuts[dst->count++].entry += base;
+++               }
+++               dst->draws += src->draws;
+++               dst->depth_tested += src->depth_tested;
+++               dst->depth_written += src->depth_written;
+++               dst->lrz_enabled += src->lrz_enabled;
+++               dst->lrz_write_blocked += src->lrz_write_blocked;
+++            }
++          }
++ 
++          result = tu_cs_add_entries(&cmd->draw_epilogue_cs,
++@@ -9165,6 +9293,19 @@
++    tu_cond_exec_end(cs);
++ }
++ 
+++/* Record the effective secondary state once per draw, including draws that
+++ * reuse it without emitting new packets. The primary can inhibit writes later.
+++ */
+++static inline void
+++tu_trace_draw_depth(struct tu_cmd_buffer *cmd, struct tu_draw_trace *trace)
+++{
+++   const bool test = cmd->vk.dynamic_graphics_state.ds.depth.test_enable;
+++   trace->depth_tested += test;
+++   trace->depth_written += tu6_writes_depth(cmd, test);
+++   trace->lrz_enabled += test && cmd->state.lrz.enabled;
+++   trace->lrz_write_blocked += cmd->state.rp.lrz_write_disabled;
+++}
+++
++ template <chip CHIP>
++ static VkResult
++ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -9230,12 +9371,29 @@
++    const bool reads_attachments =
++       cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
++    /* Overlapping primitives take turns only with others in raster order. */
++-   if (reads_attachments && !rp->last_draw_ordered)
+++   const bool entering = reads_attachments && !rp->last_draw_ordered;
+++   auto *trace = cmd->draw_limit ? tu_get_draw_trace(cmd, entering ? 2 : 1, cmd->draw_limit) : nullptr;
+++   if (trace)
+++      tu_note_run(trace, cs, entering ? 8 : cmd->draw_tag | reads_attachments,
+++                  cmd->draw_detail && !reads_attachments && cmd->draw_tag == 6);
+++   if (entering)
++       cmd->state.renderpass_cache.flush_bits |=
++          TU_CMD_FLAG_CACHE_INVALIDATE_GMEM | TU_CMD_FLAG_SUBPASS_SLICE_FENCE;
++    rp->last_draw_ordered = reads_attachments;
++ 
++    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+++   if (trace) {
+++      if (entering)
+++         tu_note_run(trace, cs, cmd->draw_tag | reads_attachments);
+++      auto &work = trace->cuts[trace->count - 1].work;
+++      work.pixels += cmd->draw_work.pixels;
+++      work.prior |= cmd->draw_work.prior;
+++      work.draws += cmd->draw_work.draws;
+++      work.full += cmd->draw_work.full;
+++      work.sources |= cmd->draw_work.sources;
+++      work.blends |= cmd->draw_work.blends;
+++      trace->draws++;
+++   }
++ 
++    if (reads_attachments)
++       tu_flush_attachments_for_sysmem_read<CHIP>(cmd, cs);
++@@ -9277,8 +9435,10 @@
++ 
++    /* Early exit if there is nothing to emit, saves CPU cycles */
++    uint32_t dirty = cmd->state.dirty;
++-   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
+++   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
+++      if (trace) tu_trace_draw_depth(cmd, trace);
++       return VK_SUCCESS;
+++   }
++ 
++    struct tu_tess_params *tess_params = &cmd->state.tess_params;
++    if ((dirty & TU_CMD_DIRTY_TESS_PARAMS) ||
++@@ -9355,6 +9515,8 @@
++       tu6_emit_lrz<CHIP>(cmd, &cs);
++       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
++    }
+++
+++   if (trace) tu_trace_draw_depth(cmd, trace);
++ 
++    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
++--- a/src/freedreno/vulkan/tu_cmd_buffer.h
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
++@@ -736,6 +736,27 @@
++    uint32_t original_value;
++ };
++ 
+++template <chip CHIP>
+++void tu_render_mark(struct tu_cmd_buffer *cmd);
+++
+++struct tu_draw_work {
+++   uint64_t pixels, prior;
+++   uint32_t draws, full, sources, blends;
+++};
+++
+++/* Packet boundaries in draw_cs. Only allocated for sampled render passes. */
+++struct tu_draw_cut {
+++   uint32_t entry, offset, kind;
+++   bool continuation; /* Optional interior cut within this secondary. */
+++   struct tu_draw_work work;
+++};
+++
+++struct tu_draw_trace {
+++   uint32_t draws, count, capacity;
+++   uint32_t depth_tested, depth_written, lrz_enabled, lrz_write_blocked;
+++   struct tu_draw_cut *cuts;
+++};
+++
++ struct tu_cmd_buffer
++ {
++    struct vk_command_buffer vk;
++@@ -743,6 +764,17 @@
++    struct tu_device *device;
++ 
++    struct u_trace_iterator trace_renderpass_start;
+++   const char *last_render_mode, *last_render_reason;
+++   bool last_lrz_valid, last_lrz_blocked;
+++   uint32_t last_lrz_disable_draw, last_lrz_write_disable_draw;
+++   const char *last_lrz_reason, *last_lrz_write_reason;
+++   VkQueryPool phase_pool;
+++   uint32_t phase_next, phase_tiles;
+++   bool phase_split, phase_overflow;
+++   struct tu_draw_trace *draw_trace;
+++   uint32_t draw_limit, draw_tag, phase_runs;
+++   struct tu_draw_work draw_work;
+++   bool draw_detail;
++    struct u_trace trace, rp_trace;
++ 
++    tu_autotune::cmd_buf_ctx autotune_ctx;
++diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
++--- a/src/freedreno/vulkan/tu_query_pool.cc
+++++ b/src/freedreno/vulkan/tu_query_pool.cc
++@@ -2276,6 +2276,34 @@
++ TU_GENX(tu_CmdEndQueryIndexedEXT);
++ 
++ template <chip CHIP>
+++static void
+++emit_timestamp_slot(struct tu_cs *cs, struct tu_cs *available_cs,
+++                    struct tu_query_pool *pool, uint32_t query)
+++{
+++   cs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0), CP_ALWAYS_ON_COUNTER(CHIP));
+++   tu_cs_emit_pkt7(available_cs, CP_MEM_WRITE, 4);
+++   tu_cs_emit_qw(available_cs, query_available_iova(pool, query));
+++   tu_cs_emit_qw(available_cs, 0x1);
+++}
+++
+++/* The primary stream executes once. A timestamp in draw_cs would be
+++ * overwritten by every tile, leaving only the last tile's result.
+++ */
+++template <chip CHIP>
+++void
+++tu_render_mark(struct tu_cmd_buffer *cmd)
+++{
+++   VK_FROM_HANDLE(tu_query_pool, pool, cmd->phase_pool);
+++   if (cmd->phase_next >= pool->size) {
+++      cmd->phase_overflow = true;
+++      return;
+++   }
+++   emit_counter_barrier<CHIP>(&cmd->cs);
+++   emit_timestamp_slot<CHIP>(&cmd->cs, &cmd->cs, pool, cmd->phase_next++);
+++}
+++TU_GENX(tu_render_mark);
+++
+++template <chip CHIP>
++ VKAPI_ATTR void VKAPI_CALL
++ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
++                       VkPipelineStageFlagBits2 pipelineStage,
++@@ -2311,16 +2339,9 @@
++       emit_counter_barrier<CHIP>(cs);
++    }
++ 
++-   cs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0), CP_ALWAYS_ON_COUNTER(CHIP));
++-
++-   /* Only flag availability once the entire renderpass is done, similar to
++-    * the begin/end path.
++-    */
++-   cs = cmd->state.pass ? &cmd->draw_epilogue_cs : &cmd->cs;
++-
++-   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
++-   tu_cs_emit_qw(cs, query_available_iova(pool, query));
++-   tu_cs_emit_qw(cs, 0x1);
+++   /* Only flag availability once the entire renderpass is done. */
+++   emit_timestamp_slot<CHIP>(cs, cmd->state.pass ? &cmd->draw_epilogue_cs : &cmd->cs,
+++                             pool, query);
++ 
++    /* From the spec for vkCmdWriteTimestamp:
++     *
+diff --git a/mesa/0057-tu-Trace-sampled-desktop-passes.patch.license b/mesa/0057-tu-Trace-sampled-desktop-passes.patch.license
+new file mode 100644
+index 0000000..59d7f40
+--- /dev/null
++++ b/mesa/0057-tu-Trace-sampled-desktop-passes.patch.license
+@@ -0,0 +1 @@
++SPDX-License-Identifier: MIT
+diff --git a/mesa/series b/mesa/series
+index bad55b7..45ef27f 100644
+--- a/mesa/series
++++ b/mesa/series
+@@ -52,3 +52,4 @@
+ 0054-ir3-Keep-the-end-block-of-a-shader-that-never-ends.patch
+ 0055-ir3-Allocate-registers-for-loops-of-one-block.patch
+ 0056-ir3-Keep-liveness-and-next-uses-only-for-what-is-liv.patch
++0057-tu-Trace-sampled-desktop-passes.patch
+diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
+index cb99a1c..125872e 100644
+--- a/tests/backend/backend_test.cpp
++++ b/tests/backend/backend_test.cpp
+@@ -171,10 +171,12 @@ static shader::SamplerState linear(float lodMax) {
+ static void equalSamplersShareASlot() {
+     const uint32_t a = reserveSampler(device, linear(1)), b = reserveSampler(device, linear(1)), c = reserveSampler(device, linear(2));
+     CHECK(a && a == b && c && a != c);
++    CHECK(samplerFilters(device, a) == (2 | 16 | 64));
+     releaseSlot(device, a);
+     CHECK(reserveSampler(device, linear(1)) == a);     // the other user still has it
+     releaseSlot(device, a);
+     releaseSlot(device, b);
++    CHECK(samplerFilters(device, a) == 512);
+     CHECK(reserveSampler(device, linear(3)) == a);     // with no user left the slot is anyone's
+     releaseSlot(device, a);
+     releaseSlot(device, c);
+@@ -398,6 +400,10 @@ static void aPoolIsAsLongAsItsSlotsLieApart(Queue *queue) {
+ static void theHeapMovesUnderCommandsBeingRecorded(Queue *queue) {
+     const Picture target = picture(64, 64);
+     VkPipeline pipeline = graphics("fragment0"), kernel = compute("kernel");
++    const FragmentStats fragment = fragmentStats(device, pipeline);
++    CHECK(fragment.valid && fragment.instructions);
++    CHECK(!fragmentStats(device, kernel).valid);
++    CHECK(!fragmentStats(device, VK_NULL_HANDLE).valid);
+     VkCommandBuffer first = commands();
+     CHECK(run(queue, first));
+     recycle(device, first);
+@@ -1221,6 +1227,268 @@ static std::set<std::string> about(char letter, const std::string &seen) {
+ 
+ constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
+ 
++// A timestamp slot in tu_query_pool.cc holds availability then result. Use an ordinary timestamp at slot
++// zero to locate this pool in the executed IBs, and check that every marker writes its own complete slot.
++static void checkPhaseWrites(const fake::Job &job, uint32_t count, uint32_t capacity, bool detailed,
++                             std::span<const unsigned> atRun = {}, bool orderedReads = true) {
++    uint64_t result = 0, base = 0;
++    unsigned writes = 0, starts = 0, ends = 0, draws = 0, fences = 0;
++    uint32_t previous = 0, before = 0, counter = 0, reference = 0;
++    bool ordered = false;
++    Streams streams([&](const Packet &packet) {
++        const auto &p = packet.payload;
++        if (packet.opcode == CP_SET_MARKER) {
++            const uint32_t mode = p[0] & A8XX_CP_SET_MARKER_0_MODE__MASK;
++            if (mode == RM6_BIN_RENDER_START) {
++                ++starts;
++                draws = 0;
++            }
++            if (mode == RM6_BIN_RENDER_END) ++ends;
++        }
++        if (packet.opcode == CP_DRAW_INDX_OFFSET) ++draws;
++        if (packet.opcode == CP_EVENT_WRITE7 && (p[0] & CP_EVENT_WRITE7_0_EVENT__MASK) == SUBPASS_SLICE_FENCE)
++            ++fences;
++        if (packet.opcode == CP_REG_TO_MEM && p.size() >= 3) {
++            result = p[1] | uint64_t(p[2]) << 32;
++            ordered = before == CP_WAIT_FOR_IDLE && previous == CP_BARRIER;
++            counter = p[0];
++            if (base) CHECK(result != base + (2 * capacity + 1) * sizeof(uint64_t));
++        } else if (packet.opcode == CP_MEM_WRITE && p.size() == 4 && p[2] == 1 && !p[3]) {
++            const uint64_t slot = p[0] | uint64_t(p[1]) << 32;
++            if (!writes && previous == CP_REG_TO_MEM && result == slot + sizeof(uint64_t)) base = slot;
++            if (base) CHECK(slot != base + capacity * 2 * sizeof(uint64_t));
++            if (base && slot >= base && slot < base + capacity * 2 * sizeof(uint64_t)) {
++                CHECK(previous == CP_REG_TO_MEM && ordered);
++                if (!writes) reference = counter;
++                CHECK(counter == reference);
++                CHECK(result == slot + sizeof(uint64_t));
++                CHECK(slot == base + writes * 2 * sizeof(uint64_t));
++                if (detailed && writes) {
++                    const unsigned mark = writes - 1, stride = 3 + atRun.size(), pos = mark % stride;
++                    CHECK(ends == mark / stride && starts == ends + (pos != 0));
++                    if (pos == 1) CHECK(!draws);
++                    if (pos >= 2 && pos < stride - 1) CHECK(draws == atRun[pos - 2]);
++                    if (orderedReads && !atRun.empty() && (pos == 4 || pos == 7)) CHECK(fences == 1);
++                    if (pos == stride - 1) CHECK(atRun.empty() ? draws != 0 : draws == 6);
++                }
++                fences = 0;
++                ++writes;
++            }
++        }
++        before = previous;
++        previous = packet.opcode;
++    });
++    streams.run(job);
++    CHECK(writes == count + 1);
++}
++
++static void sampledDrawRuns(Queue *queue, Picture target, VkPipeline plain) {
++    VkPipeline fetch = graphics("fetch");
++    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
++    const VkCommandBufferInheritanceRenderingInfo inherited = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &format,
++        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
++    const VkCommandBufferInheritanceInfo inheritance = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .pNext = &inherited};
++    uint32_t tiles = 0;
++    for (bool tight : {false, true}) {
++        // In the tight case the tile markers alone exactly fit after the reference timestamp.
++        const uint32_t capacity = tight ? 2 + 3 * tiles : 4096;
++        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
++        VkQueryPool pool;
++        CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
++        vkResetQueryPool(device->handle, pool, 0, capacity);
++        VkCommandBuffer buffer = commands(), children[2];
++        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
++        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
++        for (auto &child : children) {
++            child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
++            const uint32_t base = &child == children ? 1 : 2;
++            for (unsigned i = 0; i < 3; ++i) {
++                const uint64_t pixels = (uint64_t(base) << 32) + i;
++                if (i && base == 1)
++                    traceDraw(child, capacity, 0, 0, 0, pixels, i == 1);
++                else
++                    traceDraw(child, capacity, i ? 8u << i : base, 1u << i, i ? uint64_t(1) << (60 + i) : 0, pixels, i == 1);
++                draw(child, i ? fetch : plain, {1024, 1024}, i);
++            }
++            CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
++            vkCmdExecuteCommands(buffer, 1, &child);
++        }
++        const auto r = finishRendering(buffer, {pool, 1, true});
++        CHECK(r.tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 6u));
++        CHECK(r.count == 1 + (3 + r.kinds.size()) * r.tiles);
++        if (tight) CHECK(tiles == r.tiles && r.count == capacity - 1);
++        tiles = r.tiles;
++        CHECK(run(queue, buffer));
++        const uint8_t kinds[] = {6, 8, 1, 6, 8, 7};
++        const unsigned atRun[] = {0, 1, 1, 3, 4, 4};
++        CHECK(std::equal(r.kinds.begin(), r.kinds.end(), kinds));
++        CHECK(r.work.size() == r.kinds.size());
++        for (unsigned j = 0; j < r.work.size(); j += 3) {
++            const uint32_t base = j == 0 ? 1 : 2;
++            const auto &first = r.work[j], &flush = r.work[j + 1], &both = r.work[j + 2];
++            CHECK(first.pixels == uint64_t(base) << 32 && first.draws == 1 && !first.full);
++            CHECK(!first.prior && first.sources == base && first.blends == 1);
++            CHECK(!flush.draws && !flush.full && !flush.pixels && !flush.prior && !flush.sources && !flush.blends);
++            CHECK(both.draws == 2 && both.full == 1 && both.pixels == (uint64_t(base) << 33) + 3);
++            if (base == 1) CHECK(!both.prior && !both.sources && !both.blends);
++            else CHECK(both.prior == uint64_t(3) << 61 && both.sources == 48 && both.blends == 6);
++        }
++        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {atRun, r.kinds.size()});
++        recycle(device, buffer);
++        for (auto child : children) recycle(device, child);
++        vkDestroyQueryPool(device->handle, pool, nullptr);
++    }
++    // Adjacent equal masks from different children must remain distinct. The tight pool
++    // could hold both original runs, but cannot also hold the interior timestamp.
++    enum Input { NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate };
++    for (Input input : {NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate}) {
++        const bool tight = input == Tight, flush = input == AfterFlush;
++        const uint32_t capacity = tight ? 2 + 5 * tiles : 4096;
++        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
++        VkQueryPool pool;
++        CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
++        vkResetQueryPool(device->handle, pool, 0, capacity);
++        VkCommandBuffer buffer = commands(), children[2];
++        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
++        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
++        DrawItem items[6] = {};
++        unsigned n = 0;
++        for (auto &child : children) {
++            child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
++            for (unsigned i = 0; i < 3; ++i) {
++                auto &d = items[n++];
++                d.pipeline = 1;
++                // An undivided first run is one cut for three draws. Only the second has a shape change.
++                d.plane(&child == children || i ? 128 : 64, 64, 2);
++                d.pixels = i + 1;
++                d.full = !i;
++                d.sources = d.blends = 1u << i;
++                traceDraw(child, capacity, d.sources, d.blends, 0, d.pixels, d.full, input != Aggregate || &child != children);
++                draw(child, flush && &child == children && i ? fetch : plain, {1024, 1024}, i);
++            }
++            CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
++            vkCmdExecuteCommands(buffer, 1, &child);
++        }
++        // Same masks, dimensions and total pixels, but the two individual costs are swapped.
++        if (input == Reordered) std::swap(items[4].pixels, items[5].pixels);
++        const unsigned length = input == NoneGiven ? 0 : input == Short ? 5 : 6;
++        const auto r = finishRendering(buffer, {pool, 1, true, flush ? UINT32_MAX : 1u, flush}, {items, length});
++        CHECK(r.targeted == (input == Matching || input == Aggregate || flush));
++        if (r.targeted) CHECK(r.probeAfter == 1);
++        if (flush) {
++            // The first secondary contributes one draw, a flush, then two ordered draws in one cut.
++            CHECK(r.probeRun == 3 && r.work.size() == 4 && r.tiles == tiles && !r.overflow);
++            CHECK(r.work[0].draws == 1 && !r.work[1].draws && r.work[2].draws == 2 && r.work[3].draws == 3);
++            CHECK(r.count == 1 + 8 * tiles);
++            CHECK(run(queue, buffer));
++            const unsigned cuts[] = {0, 1, 1, 3, 4};
++            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, cuts, false);
++        } else {
++            CHECK(r.tiles == tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 2u));
++            CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : 6) * tiles);
++            if (tight) CHECK(!r.probeRun && !r.probeAfter);
++            else {
++                CHECK(r.probeRun == 1 && (r.probeAfter == 1 || r.probeAfter == 2));
++                CHECK(r.kinds[0] == 6 && r.kinds[1] == 6);
++                for (const auto &w : r.work)
++                    CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
++            }
++            CHECK(run(queue, buffer));
++            const unsigned cuts[] = {0, 3, 3 + r.probeAfter};
++            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {cuts, tight ? 0u : 3u}, false);
++        }
++        recycle(device, buffer);
++        for (auto child : children) recycle(device, child);
++        vkDestroyQueryPool(device->handle, pool, nullptr);
++    }
++    vkDestroyPipeline(device->handle, fetch, nullptr);
++}
++
++static void reportedModeMatchesTheDrawStream(Queue *queue) {
++    const Picture target = picture(1024, 1024);
++    VkPipeline pipeline = graphics("fragment0");
++    for (bool tiled : {true, false}) {
++        tu_env.debug = tiled ? tileMemory : noTileMemory;
++        if (tiled) sampledDrawRuns(queue, target, pipeline);
++        VkCommandBuffer buffer = commands();
++        beginPass(buffer, target, {{0, 0}, {1024, 1024}});
++        draw(buffer, pipeline, {1024, 1024});
++        const RenderDecision decision = finishRendering(buffer);
++        CHECK(run(queue, buffer));
++        CHECK((look(fake::jobs.back()).tiles != 0) == tiled);
++        CHECK(decision.mode && !strcmp(decision.mode, tiled ? "gmem" : "sysmem"));
++        CHECK(decision.reason && !strcmp(decision.reason, tiled ? "TU_DEBUG(GMEM)" : "TU_DEBUG(SYSMEM)"));
++        CHECK(!decision.count && !decision.overflow);
++        const unsigned tiles = look(fake::jobs.back()).tiles;
++        recycle(device, buffer);
++        for (bool split : {false, true}) {
++            const uint32_t expected = tiled && split ? 1 + 3 * tiles : 2;
++            for (uint32_t capacity : {2 * expected + 1, expected + 1, expected}) {
++                const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                                    .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
++                VkQueryPool pool;
++                CHECK(device->hostQueryReset);
++                CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
++                vkResetQueryPool(device->handle, pool, 0, capacity);
++                buffer = commands();
++                vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
++                beginPass(buffer, target, {{0, 0}, {1024, 1024}});
++                draw(buffer, pipeline, {1024, 1024});
++                const auto traced = finishRendering(buffer, {pool, 1, split});
++                CHECK(traced.first == 1 && traced.tiles == tiles && traced.count == std::min(expected, capacity - 1));
++                CHECK(traced.overflow == (capacity == expected));
++                beginPass(buffer, target, {{0, 0}, {1024, 1024}});
++                draw(buffer, pipeline, {1024, 1024});
++                vkCmdEndRendering(buffer);
++                CHECK(run(queue, buffer));
++                CHECK(look(fake::jobs.back()).tiles == 2 * tiles);
++                checkPhaseWrites(fake::jobs.back(), traced.count, capacity, tiled && split);
++                recycle(device, buffer);
++                vkDestroyQueryPool(device->handle, pool, nullptr);
++            }
++        }
++    }
++    tu_env.debug = 0;
++    vkDestroyPipeline(device->handle, pipeline, nullptr);
++    destroy(target);
++}
++
++// Draw twice without rebinding state. The second draw can take Turnip's no-dirty-state exit.
++static void depthTraceWithUnchangedState(Queue *queue) {
++    constexpr VkExtent2D size = {128, 128};
++    constexpr auto format = VK_FORMAT_D32_SFLOAT;
++    const auto target = depthStencil(size, format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, "ds");
++    const auto pipeline = graphics("fragment0", false, VK_SAMPLE_COUNT_1_BIT, format);
++    const VkCommandBufferInheritanceRenderingInfo inherited = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
++        .depthAttachmentFormat = format, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
++    const VkCommandBufferInheritanceInfo inheritance = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .pNext = &inherited};
++    VkCommandBuffer child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
++    traceDraw(child, 8, 0, 0, 0, size.width * size.height, true);
++    draw(child, pipeline, size);
++    traceDraw(child, 8, 0, 0, 0, size.width * size.height, true);
++    vkCmdDraw(child, 3, 1, 0, 0);
++    CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
++    const VkRenderingAttachmentInfo depth = {
++        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target.depth.view,
++        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
++    const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
++                                  .renderArea = {{0, 0}, size}, .layerCount = 1, .pDepthAttachment = &depth};
++    VkCommandBuffer buffer = commands();
++    vkCmdBeginRendering(buffer, &info);
++    vkCmdExecuteCommands(buffer, 1, &child);
++    const auto r = finishRendering(buffer);
++    CHECK(r.depthDraws == 2 && r.depthTested == 2 && r.depthWritten == 2);
++    CHECK(run(queue, buffer));
++    recycle(device, buffer);
++    recycle(device, child);
++    vkDestroyPipeline(device->handle, pipeline, nullptr);
++    destroy(target);
++}
++
+ // The commands for two pictures are those for one that has both, but for the addresses.
+ static void depthAndStencilMayBeTwoPictures(Queue *queue) {
+     constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
+@@ -1899,7 +2167,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
+             CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
+         const EventPoint waits[] = {{event, 0}}, signals[] = {{event, count}};
+         const size_t before = fake::jobs.size();
+-        CHECK(submit(device, queue, buffers, {}, waits, signals) == fake::jobs.back().value);
++        uint64_t last = completed(queue);
++        const uint64_t first = last + 1;
++        const uint64_t value = submit(device, queue, buffers, {}, waits, signals, &last);
++        CHECK(value && value == last && last == fake::jobs.back().value && first == fake::jobs[before].value);
+         size_t streams = 0, begins = 0;
+         for (size_t i = before; i < fake::jobs.size(); i++) {
+             const fake::Job &job = fake::jobs[i];
+@@ -1975,11 +2246,24 @@ static void waitingReadsMemoryFirst(Queue *queue) {
+     other.join();
+     recycle(device, buffer);
+ 
+-    fake::refuseSubmit = true;
++    fake::refuseNthSubmit = 1;
+     buffer = commands();
+     CHECK(!run(queue, buffer));
+-    fake::refuseSubmit = false;
+     recycle(device, buffer);
++
++    // More names than one kernel job holds. The first job is still in flight after the second is refused.
++    Event *event = makeEvent(device, 0);
++    const std::vector<EventPoint> waits(256, EventPoint{event, 0});
++    uint64_t last = completed(queue);
++    const uint64_t first = last + 1;
++    fake::refuseNthSubmit = 2;
++    CHECK(!submit(device, queue, {}, {}, waits, {}, &last));
++    CHECK(last == first && completed(queue) < last);
++    fake::refuseNthSubmit = 1;
++    CHECK(!submit(device, queue, {}, {}, {}, {}, &last) && last == first);
++    fake::finish(1);
++    CHECK(completed(queue) == last);
++    freeEvent(device, event);
+     fake::finishAtOnce(true);
+ }
+ 
+@@ -2097,6 +2381,8 @@ int main(int, char **arguments) {
+     memorylessMemoryGetsItsPagesOnce(queue);
+     aBarrierForVertexFunctionsLeavesTileMemory(queue);
+     onlyTilesOfTheRenderAreaAreDrawn(queue);
++    reportedModeMatchesTheDrawStream(queue);
++    depthTraceWithUnchangedState(queue);
+     depthAndStencilMayBeTwoPictures(queue);
+     aLargerStencilKeepsItsEdges(queue);
+     memorylessStencilTakesNoMemory(queue);
+diff --git a/tests/backend/fake_kernel.cpp b/tests/backend/fake_kernel.cpp
+index f311d27..0d8d9f1 100644
+--- a/tests/backend/fake_kernel.cpp
++++ b/tests/backend/fake_kernel.cpp
+@@ -18,7 +18,7 @@ struct Event { uint32_t slot; unsigned uses; };
+ std::vector<Job> jobs;
+ unsigned calls[GpuMethodCount];
+ uint64_t budget = UINT64_MAX;
+-bool refuseSubmit;
++unsigned refuseNthSubmit;
+ 
+ alignas(GpuPageBytes) GpuPage page;
+ static std::mutex mutex;
+@@ -177,7 +177,8 @@ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out)
+ 
+ static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
+     const GpuSubmit &head = *reinterpret_cast<const GpuSubmit *>(in);
+-    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
++    if (refuseNthSubmit && !--refuseNthSubmit) return kIOReturnBadArgument;
++    if (bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
+         return kIOReturnBadArgument;
+     Job job = {.queue = head.queue};
+     const char *at = in + sizeof(head);
+diff --git a/tests/backend/fake_kernel.h b/tests/backend/fake_kernel.h
+index aee2cad..767e0de 100644
+--- a/tests/backend/fake_kernel.h
++++ b/tests/backend/fake_kernel.h
+@@ -30,7 +30,7 @@ extern GpuPage page;
+ extern std::vector<Job> jobs;
+ extern unsigned calls[GpuMethodCount];
+ extern uint64_t budget;                                // bytes; BoCreate fails beyond it
+-extern bool refuseSubmit;
++extern unsigned refuseNthSubmit;                       // zero disables the one-shot refusal
+ 
+ void finishAtOnce(bool);                               // whether a job is done as it is submitted; true at first
+ void finish(size_t count);                             // the oldest unfinished jobs
+diff --git a/tests/backend/shaders.cpp b/tests/backend/shaders.cpp
+index d9e4520..e074ab1 100644
+--- a/tests/backend/shaders.cpp
++++ b/tests/backend/shaders.cpp
+@@ -27,6 +27,41 @@ static nir_variable *variable(nir_builder *b, nir_variable_mode mode, const char
+     return v;
+ }
+ 
++// Inspect the pass before ldg.k lowering. Turnip has already turned the push constant into load_const_ir3 at this point.
++static bool checkPreamble(ir3_compiler *compiler, const nir_shader_compiler_options *options) {
++    const struct { const char *name; bool pushed; gl_access_qualifier access; bool move; } cases[] = {
++        {"argument record", true, constant, true},
++        {"literal base for ldg.k", false, constant, false},
++        {"ordered read", true, ACCESS_NON_WRITEABLE, false},
++    };
++    for (const auto &[name, pushed, access, move] : cases) {
++        nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "%s", name);
++        nir_def *base = pushed ? nir_pack_64_2x32(&b, nir_load_const_ir3(&b, 2, 32, nir_imm_int(&b, 0), .base = 0))
++                               : nir_imm_int64(&b, 0);
++        nir_def *record = nir_load_global_offset(&b, 4, 32, base, nir_imm_int(&b, 0), .access = access, .align_mul = 16);
++        nir_store_var(&b, variable(&b, nir_var_shader_out, "color", FRAG_RESULT_DATA0), record, 0xf);
++
++        struct ir3_const_state constants = {};
++        ir3_shader_variant variant = {};
++        variant.compiler = compiler;
++        variant.type = MESA_SHADER_FRAGMENT;
++        variant.const_state = &constants;
++        ir3_nir_opt_preamble(b.shader, &variant);
++        unsigned mainLoads = 0, preambleLoads = 0;
++        nir_foreach_function_impl(impl, b.shader) nir_foreach_block(block, impl) nir_foreach_instr(i, block) {
++            if (i->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_load_global_offset) continue;
++            if (impl->function->is_preamble) ++preambleLoads;
++            else ++mainLoads;
++        }
++        ralloc_free(b.shader);
++        if (mainLoads + preambleLoads != 1 || preambleLoads != unsigned(move)) {
++            printf("%s: %u main and %u preamble global loads\n", name, mainLoads, preambleLoads);
++            return false;
++        }
++    }
++    return true;
++}
++
+ static nir_shader *vertex(const nir_shader_compiler_options *options) {
+     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "vertex");
+     nir_def *position = nir_load_global_offset(&b, 4, 32, pointer(&b, 0), nir_imul_imm(&b, nir_load_vertex_id(&b), 16),
+@@ -205,6 +240,8 @@ int main(int, char **arguments) {
+                          vk_default_allocator()) != VK_SUCCESS)
+         return 1;
+     const nir_shader_compiler_options *options = ir3_get_compiler_options(compiler.ir3);
++    if (!checkPreamble(compiler.ir3, options))
++        return 1;
+     tu_pipeline_layout layout = {};
+     layout.push_constant_size = pushConstantBytes;
+ 
+diff --git a/tests/hazards.cpp b/tests/hazards.cpp
+index 702e71f..0f52705 100644
+--- a/tests/hazards.cpp
++++ b/tests/hazards.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Which waits the Metal driver puts between encoders: none missing, and none twice.
++#include "../driver/FrameTrace.h"
+ #include "../driver/Hazards.h"
+ 
+ #include <cstdio>
+@@ -197,9 +198,214 @@ void tablesOfBothKinds() {
+     }
+ }
+ 
++void renderPhases() {
++    RenderPhases p;
++    const uint64_t marks[] = {10, 12, 22, 23, 27, 32, 35};
++    if (!p.decode(7, 40, marks, 7, 2, true) || p.setup != 3 || p.prepare != 6 ||
++        p.body != 15 || p.tileEnd != 4 || p.tail != 5) failures++;
++    if (!p.decode(7, 40, marks, 2, 2, false) || p.setup != 3 || p.prepare || p.body != 2 || p.tileEnd || p.tail != 28) failures++;
++    const uint64_t reversed[] = {10, 12, 11, 14};
++    if (p.decode(7, 40, reversed, 4, 1, true) || p.decode(11, 40, marks, 7, 2, true) ||
++        p.decode(7, 34, marks, 7, 2, true) || p.decode(7, 40, marks, 6, 2, true) ||
++        p.decode(7, 40, marks, 1, 0, true) || p.decode(7, 40, marks, 0, 0, false)) failures++;
++    const uint64_t tied[] = {UINT64_MAX, UINT64_MAX};
++    if (!p.decode(0, UINT64_MAX, tied, 2, 0, false) || p.setup != UINT64_MAX || p.body || p.tail) failures++;
++
++    const uint8_t runs[] = {6, 8, 1};
++    const uint64_t split[] = {10, 12, 14, 16, 17, 22, 23, 27, 27, 29, 30, 32, 35};
++    if (!p.decode(7, 40, split, 13, 2, true, runs) || p.setup != 3 || p.prepare != 6 ||
++        p.lead != 2 || p.run[6] != 4 || p.run[8] != 2 || p.run[1] != 7 || p.entries != 1 ||
++        p.body != 15 || p.tileEnd != 4 || p.tail != 5) failures++;
++    const uint8_t bad[] = {6, 9, 1};
++    if (p.decode(7, 40, split, 13, 2, true, bad) || p.decode(7, 40, split, 12, 2, true, runs) ||
++        p.decode(7, 40, split, 2, 0, false, runs) || p.decode(7, 40, split, 13, UINT32_MAX, true, runs)) failures++;
++    // The largest individual interval belongs to the first run. The last wins across both tiles.
++    const uint8_t repeated[] = {6, 4, 6};
++    const uint64_t uneven[] = {0, 1, 2, 11, 12, 17, 18, 19, 20, 21, 22, 28, 29};
++    if (!p.decode(0, 29, uneven, 13, 2, true, repeated) || p.groups != 2 || p.hot != 2 || p.hotTicks != 11 ||
++        p.peakTile != 1 || p.peakTicks != 6 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
++    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
++    const uint64_t earlier[] = {0, 1, 2, 7, 11, 12, 17, 18, 19, 20, 20, 21, 22, 28, 29};
++    const uint64_t later[] = {0, 1, 2, 11, 12, 16, 17, 18, 19, 20, 21, 22, 24, 28, 29};
++    if (!p.decode(0, 29, earlier, 15, 2, true, repeated, 0) || p.probed != 10 || p.prefix != 5 ||
++        p.hot != 2 || p.hotTicks != 11 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25) failures++;
++    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
++    if (!p.decode(0, 29, later, 15, 2, true, repeated, 2) || p.probed != 11 || p.prefix != 6 ||
++        p.hot != 2 || p.peakTile != 1 || p.peakTicks != 6 || p.groups != 2 || p.hotTicks != 11) failures++;
++    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
++    if (p.decode(0, 29, later, 15, 2, true, repeated, 1) || p.decode(0, 29, later, 15, 2, true, repeated, 3) ||
++        p.decode(0, 29, uneven, 13, 2, true, repeated, 0) || p.decode(0, 29, later, 15, 2, true, repeated)) failures++;
++    DrawItem item = {};
++    item.plane(10, 10, 1);
++    item.plane(7, 20, 2);
++    item.plane(14, 10, 3);
++    if (item.planes != 3 || item.width != 7 || item.height != 20 || item.format != 2) failures++;
++    DrawItem draws[4] = {};
++    for (auto &d : draws) {
++        d.pipeline = 1;
++        d.plane(128, 64, 2);
++    }
++    if (DrawItem::boundary({}) || DrawItem::boundary(draws)) failures++;
++    draws[0].width = 64;
++    if (DrawItem::boundary(draws) != 1 || DrawItem::boundary({draws, 2})) failures++;
++    draws[1].pipeline = 2;
++    if (DrawItem::boundary(draws) != 2) failures++;
++    draws[2].format = 1;
++    if (DrawItem::boundary(draws)) failures++;
++    draws[2].format = 2;
++    draws[3].plane(1, 1, 3);
++    if (DrawItem::boundary(draws)) failures++;
++    const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
++    if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
++        p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;
++    if (p.blends().size() != 2 || p.blends()[0] != 6 || p.blends()[1] != 6) failures++;
++    const uint8_t last[] = {8, 1, 6};
++    const uint64_t zero[7] = {};
++    if (!p.decode(0, 0, zero, 7, 1, true, last) || p.groups != 1 || p.hot != 2 || p.hotTicks || p.peakTicks) failures++;
++    if (p.blends().size() != 1 || p.blends()[0]) failures++;
++    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot ||
++        p.prefix || p.probed || !p.blends().empty()) failures++;
++}
++
++void blendDetails() {
++    RenderPhases p;
++    uint8_t kinds[66];
++    uint64_t ticks[70];
++    for (unsigned i = 0; i < 66; ++i) kinds[i] = i % 2 ? 6 : 8;
++    for (unsigned i = 0; i < 70; ++i) ticks[i] = uint64_t(i) * i;
++    // Run 63 is the 32nd blend. An additional pair suppresses the whole list but keeps the winner.
++    if (!p.decode(0, ticks[67], ticks, 68, 1, true, {kinds, 64}) || p.blends().size() != 32 ||
++        p.blends().front() != 7 || p.blends().back() != 131 || p.hot != 63) failures++;
++    if (!p.decode(0, ticks[69], ticks, 70, 1, true, kinds) || !p.blends().empty() ||
++        p.groups != 33 || p.hot != 65 || p.hotTicks != 135 || p.run[6] != 2343) failures++;
++
++    DrawItem draws[3] = {};
++    for (auto &d : draws) {
++        d.pipeline = 7;
++        d.backing = 42;
++    }
++    const BlendBindings same(draws);
++    draws[1].pipeline = 9;
++    draws[1].backing = 77;
++    const BlendBindings mixed(draws);
++    draws[1].pipeline = 7;
++    draws[1].backing = 0;
++    const BlendBindings unknown(draws);
++    const BlendBindings missing(std::span<const DrawItem>{});
++    if (same.pipeline != 7 || same.backed != 3 || same.maxBacking != 42 ||
++        mixed.pipeline || mixed.backed != 3 || mixed.maxBacking != 77 ||
++        unknown.pipeline != 7 || unknown.backed != 2 || unknown.maxBacking != 42 ||
++        missing.pipeline || missing.backed || missing.maxBacking) failures++;
++}
++
++void frameImports() {
++    FrameImports a;
++    a.add(0, 40, false);
++    a.add(10, 80, true);
++    if (a.count || a.newest || a.bytes || a.serialXor) failures++;
++    a.add(1, 10, false);
++    a.add(9, 90, false);
++    a.add(2, 20, false);
++    if (a.count != 3 || a.newest != 9 || a.bytes != 90 || a.serialXor != 10) failures++;
++    FrameImports b;
++    b.add(4, 40, false);
++    b.add(7, 70, false);
++    b.add(9, 90, false);
++    if (a.count != b.count || a.newest != b.newest || a.bytes != b.bytes || a.serialXor != b.serialXor) failures++;
++}
++
++void sampledScissors() {
++    struct Rect {
++        struct { uint32_t x, y; } offset;
++        struct { uint32_t width, height; } extent;
++    };
++    const Rect corners[] = {{{0, 0}, {1, 1}}, {{15, 15}, {1, 1}}, {{0, 0}, {0, 16}}};
++    ScissorCoverage a, b;
++    a.draw(corners, 3, 16, 16);
++    if (a.cells != (uint64_t(1) << 63 | 1) || a.fullDraws) failures++;
++    const Rect boundary = {{1, 0}, {1, 1}};
++    b.draw(&boundary, 1, 9, 8);
++    if (b.cells != 3) failures++;
++    b.draw(&boundary, 1, 0, 0);
++    if (b.cells != 3) failures++;
++    b = {};
++    const Rect middle = {{2, 2}, {2, 2}};
++    b.draw(&middle, 1, 16, 16);
++    a.merge(b);
++    if (a.cells != (uint64_t(1) << 63 | uint64_t(1) << 9 | 1) || a.fullDraws) failures++;
++    const Rect halves[] = {{{0, 0}, {8, 16}}, {{8, 0}, {8, 16}}};
++    b = {};
++    b.draw(halves, 2, 16, 16);
++    if (b.cells != UINT64_MAX || b.fullDraws) failures++;
++    const Rect full[] = {{{0, 0}, {16, 16}}, {{0, 0}, {16, 16}}};
++    b.draw(full, 2, 16, 16);
++    a.merge(b);
++    if (a.cells != UINT64_MAX || a.fullDraws != 1) failures++;
++}
++
++void sampledStores() {
++    FragmentBindings bindings;
++    bindings.add(0, true, true, false, false, false);
++    bindings.add(2, true, false, true, true, false);
++    bindings.add(4, false, false, false, false, true);
++    if (bindings.prior != 6 || bindings.sources != (4 | 16 | 8 | 64 | 128 | 256)) failures++;
++
++    Memory a, b;
++    FrameStores history;
++    history.record(0, nullptr, &a);                    // resolve from a transient color target
++    if (history.prior(&a) != 1 || history.prior(&b)) failures++;
++    history.record(3, &a, &b);                         // stages 1 and 2 were not render passes
++    history.record(3, &a, nullptr);
++    if (history.prior(&a) != 9 || history.prior(&b) != 8) failures++;
++    history.record(63, &b, nullptr);
++    history.record(64, &b, &a);
++    history.record(65, &a, nullptr);
++    if (history.prior(&b) != (uint64_t(1) << 63 | 8) || history.prior(&a) != 9) failures++;
++    if (FrameStores::stageBit(64) || FrameStores::stageBit(65) || FrameStores().prior(&a)) failures++;
++}
++
++void sampledDrawMix() {
++    struct Rect {
++        struct { uint32_t x, y; } offset;
++        struct { uint32_t width, height; } extent;
++    };
++    const Rect views[] = {{{0, 0}, {8, 8}}, {{0, 0}, {8, 8}}, {{0, 1}, {3, 2}}, {{0, 0}, {0, 8}}};
++    ScissorCoverage a, b;
++    a.draw(views, 4, 8, 8, true, false, true);
++    if (a.pixels != 134 || a.fetchPixels != 134 || a.texturePixels != 134 || a.blendPixels ||
++        a.fullDraws != 1 || a.fullFetch != 1 || a.fullBlend || a.fullTexture != 1) failures++;
++    a.draw(views + 2, 1, 8, 8, false, true, false);     // grid already full
++    b.draw(views, 1, 8, 8, true, true, false);
++    b.draw(views, 1, 8, 8, false, false, true);
++    b.draw(views + 3, 1, 8, 8, true, true, true);
++    a.merge(b);
++    if (a.pixels != 268 || a.fetchPixels != 198 || a.blendPixels != 70 || a.texturePixels != 198 ||
++        a.fullDraws != 3 || a.fullFetch != 2 || a.fullBlend != 1 || a.fullTexture != 2) failures++;
++    const Rect wide = {{0, 0}, {65536, 65536}};
++    b = {};
++    b.draw(&wide, 1, 65536, 65536, false, false, false);
++    if (b.pixels != (uint64_t(1) << 32) || b.fullDraws != 1 || b.fullTexture || b.texturePixels) failures++;
++
++    Memory x, y, z;
++    FrameStores stores;
++    stores.record(0, &x, nullptr);
++    stores.record(1, &z, nullptr);
++    stores.record(2, &y, nullptr);
++    FragmentSources left{stores.prior(&x), stores.prior(&y)};
++    FragmentSources right{stores.prior(&y), stores.prior(&z)};
++    left.merge(right);
++    if (left.textureFrom != 5 || left.declaredFrom != 6) failures++;
++}
++
+ }  // namespace
+ 
+ int main() {
++    renderPhases();
++    blendDetails();
++    frameImports();
++    sampledScissors();
++    sampledStores();
++    sampledDrawMix();
+     readsAfterWrites();
+     eachReaderHasItsOwnTime();
+     aWriteSettlesWhatWasBeforeIt();
