@@ -551,6 +551,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
         : 0;
 
     int status = 0;
+    PrimeReversals reversals{};
     if (schedState.fcSet[d].ready()) {
         FcGuard guard(schedState.fcLock[d]);
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
@@ -576,6 +577,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
                 applied[d] = int(current);
             }
         }
+        if (d == 1) reversals = schedState.prime;
     } else {
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet && (critical || applied[d] < 0 || int(ceiling) != applied[d])) {
@@ -645,6 +647,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
+    if (d == 1 && fastSwitchReady) setArray(this, "cpu1-down-up", reversals.counts, 8);
     snprintf(name, sizeof(name), "cpu%u-csw-updates", d);
     setProperty(name, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);
     uint64_t ms[scmi::kMaxLevels];
@@ -757,8 +760,10 @@ void Sm8750Thermal::poll() {
         delivery[0] = delivery[1] = {};
         policy = next;
         if (!++epoch) ++epoch;
-        __atomic_store_n(&tracker.adaptive, policy && policy != 2 ? epoch : 0u, __ATOMIC_RELEASE);
         budget = {};
+        FcGuard guard(schedState.fcLock[1]);
+        schedState.prime.down = 0;
+        __atomic_store_n(&tracker.adaptive, policy && policy != 2 ? epoch : 0u, __ATOMIC_RELEASE);
     }
     const bool doXo = adcReady && shouldPollXo(tickNum);
     const bool doLog = shouldLog(tickNum);

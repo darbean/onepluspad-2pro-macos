@@ -723,6 +723,34 @@ void testJointBudget()
     CHECK(b.pressure == 2 && b.cpuSteps == 2 && b.gpuSteps == 1);
 }
 
+static void testPrimeIdleProjection()
+{
+    using namespace sm8750thermal;
+    // A sibling can sample the shared domain just before a zero-work dispatch.
+    // Neither the wall nor the frequency-invariant estimate should jump on wake.
+    for (bool invariant : {false, true}) {
+        governor::Tracker tr{};
+        tr.halfLife = 32000;
+        tr.adaptive = 1;
+        auto &c = tr.cores[6];
+        (invariant ? c.rqFiUtil : c.rqUtil) = 3 * governor::kUtilOne / 4;
+        governor::ThreadLoad old{}, light{};
+        light.stamp = 1000;
+        tr.contextSwitch(6, 1000, &old, nullptr);
+        const auto demand = [&] {
+            return tr.domainDemandKhz(3ULL << 6, 33000, kPrimeOpps[15], kPrimeOpps[15], 0, 1);
+        };
+        const auto projected = demand();
+        CHECK(scmi::slowestAtLeast(makeDomain(kPrimeOpps), projected) == 4);
+        tr.contextSwitch(6, 33000, nullptr, &light, kPrimeOpps[15], kPrimeOpps[15], false);
+        CHECK(demand() == projected);
+        CHECK(tr.domainDemandKhz(3ULL << 6, 33000, kPrimeOpps[15], kPrimeOpps[15], kPrimeOpps[1], 1) ==
+              kPrimeOpps[1]);
+        tr.contextSwitch(6, 33001, &light, nullptr);
+        CHECK(tr.domainDemandKhz(3ULL << 6, 33001 + 32 * tr.halfLife, kPrimeOpps[15], kPrimeOpps[15], 0, 1) == 0);
+    }
+}
+
 static void testShortDemand()
 {
     using namespace sm8750thermal;
@@ -743,6 +771,10 @@ static void testShortDemand()
     CHECK(why == governor::Prediction);
     CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 0, 1, &why) == 4000000);
     CHECK(why == governor::Sustained);
+    tr.gate = 1;
+    CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 0, 1, &why) < 4000000);
+    CHECK(why == governor::Load && tr.gate == 1);
+    tr.gate = 0;
     CHECK(tr.domainDemandKhz(1, 17, 2400000, 4000000, 2800000, 1, &why) == 2800000);
     CHECK(why == governor::Ceiling);
     tr.contextSwitch(0, 18, &ui, nullptr);
@@ -794,6 +826,7 @@ int main()
 {
     testSharedGuard();
     testJointBudget();
+    testPrimeIdleProjection();
     testShortDemand();
     using namespace sm8750thermal;
     {
@@ -887,6 +920,7 @@ int main()
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
+    registered_callbacks::testPrimeReversals();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     return 0;
 }

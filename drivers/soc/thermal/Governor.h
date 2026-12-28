@@ -423,10 +423,10 @@ class Tracker {
   }
 
   // Non-destructive per-core frequency request at `now` matching schedutil's max(util_avg, util_est)
-  // with 25% headroom (get_next_freq) and saturation jump.
+  // with 25% headroom (get_next_freq) and saturation jump. Project idle time with the
+  // same decay as contextSwitch(), or a wake can restore demand without any new work.
   uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
-                   unsigned target = kTargetPermille, unsigned jump = kBoostPermille,
-                   bool quickIdle = false) const
+                   unsigned target = kTargetPermille, unsigned jump = kBoostPermille) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
@@ -435,7 +435,7 @@ class Tracker {
 
     const uint64_t wStamp = base + (slot >> 12);
     const uint32_t wUtil0 = uint32_t(slot & 2047);
-    const uint64_t wf = now > wStamp ? remains(now - wStamp, quickIdle && !(slot & 2048) ? halfLife / 2 : halfLife) : kOneFrac;
+    const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
     const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
     if (wall * 1000u >= jump * kSlotOne) return maxKhz;
 
@@ -444,7 +444,7 @@ class Tracker {
 
     const uint64_t fStamp = base + (fiSlot >> 12);
     const uint32_t fUtil0 = uint32_t(fiSlot & 2047);
-    const uint64_t ff = now > fStamp ? remains(now - fStamp, quickIdle && !(fiSlot & 2048) ? halfLife / 2 : halfLife) : kOneFrac;
+    const uint64_t ff = now > fStamp ? remains(now - fStamp, halfLife) : kOneFrac;
     uint32_t fi = 0;
     if (fiSlot >> 11 & 1) {
       const uint32_t scaleSlot =
@@ -493,11 +493,13 @@ class Tracker {
     uint32_t demandLimit = maxKhz, prediction = 0;
     const unsigned trial = halfLife >= 32 ? __atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) : 0;
     bool sustained = false;
-    bool quickIdle = false;
+    bool usePrediction = trial != 0;
     unsigned target = kTargetPermille, jump = kBoostPermille;
     const unsigned epoch = domain == 1 ? trial : 0;
     // A racing scheduler callback uses stock demand, never spins at splsched.
-    if (epoch && !__atomic_exchange_n(&gate, 1u, __ATOMIC_ACQUIRE)) {
+    if (epoch && __atomic_exchange_n(&gate, 1u, __ATOMIC_ACQUIRE)) {
+      usePrediction = false;
+    } else if (epoch) {
       if (generation != epoch) {
         feedback = {};
         generation = epoch;
@@ -505,7 +507,6 @@ class Tracker {
       target = feedback.target(now, halfLife / 32, peakWall(coreMask, now));
       // Require the existing 8 ms estimate to confirm saturation, including
       // requests reaching max via invariant utilization rather than the jump.
-      quickIdle = true;
       if (feedback.fast * 1000 < kSlotOne * kBoostPermille) {
         const uint32_t scaled = uint32_t(uint64_t(maxKhz) * feedback.fast / kSlotOne);
         // This is a ceiling on speculative demand, never a minimum vote.
@@ -516,9 +517,9 @@ class Tracker {
     }
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
-      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump, quickIdle);
+      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump);
       if (req > peak) peak = req;
-      if (!trial || (epoch && !quickIdle)) continue;
+      if (!usePrediction) continue;
       const uint64_t hint = __atomic_load_n(&cores[cpu].shortSlot, __ATOMIC_RELAXED);
       const uint64_t current = now/(halfLife/32), stamp = hint>>24;
       if (!(hint & (1u<<20)) || current+1 < stamp) continue;

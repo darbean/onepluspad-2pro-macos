@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The thread-load snapshots advance only on real context switches.
 governor::Tracker tracker;
+// Prime fast-channel changes under fcLock[1]. A same-level clamp also updates
+// lastUpdate, so retain the timestamp of the actual downward change.
+struct PrimeReversals {
+    uint64_t down = 0;
+    bool fromLoad = false;
+    uint64_t counts[8]{};
+
+    void record(bool falling, unsigned cause, uint64_t stamp, uint64_t ms) {
+        if (falling) {
+            down = stamp;
+            fromLoad = cause == governor::Load;
+            return;
+        }
+        if (down && stamp > down && ms) {
+            // Subdivide contextSwitch's rapid-wake interval for observation only.
+            const uint64_t gap = stamp - down;
+            const unsigned bin = gap <= ms / 4 ? 0 : gap <= ms / 2 ? 1 : gap <= ms ? 2 : 3;
+            ++counts[bin];
+            if (fromLoad && cause == governor::Interactive) ++counts[bin + 4];
+        }
+        down = 0;
+    }
+};
 // Shared by scheduler callbacks and the thermal work loop.
 struct SchedState {
     scmi::Domain domains[2]{};
@@ -13,6 +36,7 @@ struct SchedState {
     IOSimpleLock *fcLock[2]{};
     uint64_t levelChanges[2]{};
     uint64_t transitions[2][2*governor::Causes]{};
+    PrimeReversals prime;
     uint64_t cswUpdates[2]{};
     uint64_t inputBoostDurationAbs = 0;
     uint64_t inputBoosts = 0;
@@ -46,8 +70,13 @@ static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
 // With the domain's lock held once the callbacks are in: the last report is then the last frequency's.
 void setFrequency(unsigned d, uint32_t khz, unsigned cause = governor::Causes) {
     const uint32_t old = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
-    if (cause < governor::Causes && old && old != khz)
+    if (cause < governor::Causes && old && old != khz) {
         __atomic_fetch_add(&schedState.transitions[d][cause + (old > khz ? governor::Causes : 0)], 1ULL, __ATOMIC_RELAXED);
+        if (d == 1) schedState.prime.record(old > khz, cause,
+            __atomic_load_n(&schedState.sched[d].lastUpdate, __ATOMIC_RELAXED), tracker.halfLife / 32);
+    } else if (d == 1 && cause == governor::Causes) {
+        schedState.prime.down = 0;
+    }
     __atomic_store_n(&schedState.curKhz[d], khz, __ATOMIC_RELEASE);
     sm8750_bandwidth(SM8750_BANDWIDTH_CPU0 + d, 0, governor::memoryKbps(d, khz));
 }
