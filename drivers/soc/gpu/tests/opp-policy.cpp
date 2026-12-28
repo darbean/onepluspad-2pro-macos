@@ -413,6 +413,7 @@ static void testDeadlineProbe()
         g.dcvs.noteSubmit();
         g.dcvs.noteSubmit();
         CHECK(gEnv.wakes==wakes+(policy>=3?1u:0u));
+        CHECK(gOps.count("queues")==(policy>=3?2u:0u)); // Low, first High, no second scan while armed.
         CHECK(erhai_gpu_activity()==(policy>=2?2ULL:0ULL));
 
         // A late frame spanning a clock vote needs the clock history.
@@ -480,6 +481,69 @@ static void testDeadlineProbe()
     CHECK(b.boost);
     b.observe(16*Ms,6,6,8*Ms,950,false);
     CHECK(!b.pending && !b.boost);
+}
+
+static void testProbeRearm()
+{
+    constexpr uint64_t Ms=1000000ull;
+    for(unsigned policy:{3u,4u}) {
+        GovernedDesk g;
+        uint32_t misses;
+        uint64_t quiet,times;
+        bool reachable;
+        erhai_gpu_feedback(policy,&misses,&quiet,&reachable,&times);
+        gQueues={UINT32_MAX,0,0,0};
+        g.dcvs.noteSubmit();
+        const auto next=g.dcvs.serviceTick(gEnv.now);
+        CHECK(next==gEnv.now+8*Ms); // Half of the initial 16 ms window.
+        const auto reads=gOps.count("queues"),wakes=gEnv.wakes;
+        ++gQueues.highDone;
+        ++gQueues.highSent;
+        g.dcvs.noteSubmit();
+        CHECK(gOps.count("queues")==reads && gEnv.wakes==wakes);
+
+        bool submitted=false;
+        const auto submitDuringScan=[&](const std::string &op) {
+            if(op!="queues" || submitted)return;
+            submitted=true;
+            ++gQueues.highSent;
+            g.dcvs.noteSubmit();
+        };
+        // An empty snapshot racing a new High submission must not lose the wake.
+        ++gQueues.highDone;
+        gOps.during=submitDuringScan;
+        gEnv.now=next;
+        const auto retry=g.dcvs.serviceTick(gEnv.now);
+        gOps.during=nullptr;
+        CHECK(submitted && gEnv.wakes==wakes+1 && retry<=gEnv.now+Ms);
+        CHECK(gOps.count("queues")==reads+2);
+
+        // After recovery two submitters may see the probe disarmed. Only one wins.
+        gQueues={};
+        g.recovery.report(A830FaultHfi,0);
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.recovery.stats().recoveries==1);
+        const auto after=gEnv.wakes;
+        submitted=false;
+        gOps.during=submitDuringScan;
+        ++gQueues.highSent;
+        g.dcvs.noteSubmit();
+        gOps.during=nullptr;
+        CHECK(submitted && gEnv.wakes==after+1);
+
+        // Idle wakes are independent even if the first submission already armed the probe.
+        gQueues={};
+        gEnv.now+=80*Ms;
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.dcvs.isIdle());
+        const auto idleWakes=gEnv.wakes;
+        ++gQueues.highSent;
+        g.dcvs.noteSubmit();
+        g.dcvs.noteSubmit();
+        CHECK(gEnv.wakes==idleWakes+2);
+        erhai_gpu_feedback(0,&misses,&quiet,&reachable,&times);
+        erhai_gpu_activity();
+    }
 }
 
 static void testQuietRelease()
@@ -640,6 +704,7 @@ static void testQuietRelease()
 int main()
 {
     testDeadlineProbe();
+    testProbeRearm();
     testQuietRelease();
     testOppMaxPublication();
     testFullTableAndAcd();

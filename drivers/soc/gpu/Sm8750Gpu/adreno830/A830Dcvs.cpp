@@ -193,8 +193,10 @@ void A830Dcvs::noteSubmit()
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
+    // An armed probe already covers this submission. The worker disarms before its
+    // queue snapshot, so only unarmed submitters need to take the completion lock.
     const bool probe=config_.governor && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)==2 &&
-        ops_.queues && ops_.queues(ops_.context).desktop() &&
+        ops_.queues && !__atomic_load_n(&probeArmed_,__ATOMIC_SEQ_CST) && ops_.queues(ops_.context).desktop() &&
         !__atomic_exchange_n(&probeArmed_,1u,__ATOMIC_SEQ_CST);
     if(probe || __atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
 }

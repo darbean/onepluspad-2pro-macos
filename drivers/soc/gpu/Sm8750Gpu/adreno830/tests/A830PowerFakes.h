@@ -268,7 +268,12 @@ static IOReturn opVote(void *,uint8_t level,uint32_t bw)
 static void opPoll(void *) {++gOps.polls;}
 static void opSecond(void *) {++gOps.seconds;}
 static A830QueueProgress gQueues;
-static A830QueueProgress opQueues(void *) {return gQueues;}
+static A830QueueProgress opQueues(void *)
+{
+    const auto work=gQueues;
+    gOps.hit("queues");
+    return work;
+}
 static const A830DcvsOps gDcvsOps={nullptr,opVote,opPoll,opQueues,opSecond};
 
 static void resetAll()
