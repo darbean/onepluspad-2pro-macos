@@ -678,10 +678,10 @@ index c830d89..0d055b8 100644
      readArguments();
 diff --git a/driver/FrameTrace.h b/driver/FrameTrace.h
 new file mode 100644
-index 0000000..fb5abb4
+index 0000000..60ac001
 --- /dev/null
 +++ b/driver/FrameTrace.h
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,236 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include "../backend/draw_trace.h"
@@ -769,10 +769,13 @@ index 0000000..fb5abb4
 +
 +// A logical run can span several imports even when every draw uses the same pipeline.
 +struct BlendBindings {
++    enum : uint32_t { Clip = 1, Plane = 2, Import = 4 };
 +    uint32_t pipeline = 0, backed = 0;
 +    uint64_t maxBacking = 0;
++    uint32_t detail = 0, x = 0, y = 0, w = 0, h = 0, width = 0, height = 0;
 +
-+    explicit BlendBindings(std::span<const DrawItem> items) {
++    template <typename Rect>
++    BlendBindings(std::span<const DrawItem> items, const Rect &area) {
 +        if (items.empty()) return;
 +        pipeline = items.front().pipeline;
 +        for (const auto &item : items) {
@@ -780,6 +783,24 @@ index 0000000..fb5abb4
 +            backed += item.backing != 0;
 +            if (item.backing > maxBacking) maxBacking = item.backing;
 +        }
++        if (items.size() != 1) return;
++        const auto &d = items.front();
++        if (d.planes == 1 && d.width && d.height) {
++            width = d.width;
++            height = d.height;
++            detail |= Plane;
++            if (d.backing) detail |= Import;
++        }
++        // Multiple scissors are joined into a bounding box. Only one can give an exact rectangle.
++        if (d.views != 1 || !d.w || !d.h || uint64_t(d.w) * d.h != d.pixels) return;
++        if (area.offset.x < 0 || area.offset.y < 0 || d.x < uint32_t(area.offset.x) || d.y < uint32_t(area.offset.y) ||
++            uint64_t(d.x) + d.w > uint64_t(area.offset.x) + area.extent.width ||
++            uint64_t(d.y) + d.h > uint64_t(area.offset.y) + area.extent.height) return;
++        x = d.x;
++        y = d.y;
++        w = d.w;
++        h = d.h;
++        detail |= Clip;
 +    }
 +};
 +
@@ -1069,10 +1090,10 @@ index 2686f60..b9f4b41 100644
      std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
      std::vector<AdrenoResidencySet *> _residencySets;
 diff --git a/driver/Recording.mm b/driver/Recording.mm
-index e3c245e..bec79f3 100644
+index e3c245e..be7bfc6 100644
 --- a/driver/Recording.mm
 +++ b/driver/Recording.mm
-@@ -4,13 +4,289 @@
+@@ -4,13 +4,291 @@
  #import "MeshDraws.h"
  
  #include <algorithm>
@@ -1296,18 +1317,20 @@ index e3c245e..bec79f3 100644
 +                    full += work.full;
 +                    if (remaining.empty()) continue;
 +                    const auto items = runItems(s, unsigned(i));
-+                    const BlendBindings binding(items);
++                    const BlendBindings binding(items, s.area);
 +                    const auto shader = s.fragments.find(binding.pipeline);
 +                    const bool known = binding.pipeline && shader != s.fragments.end() && shader->second.valid;
 +                    os_log_debug(frameLog(), "ErhaiBlend q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
 +                                 "n=%{public}u run=%{public}u ticks=%{public}llu draws=%{public}u full=%{public}u "
 +                                 "clipPx=%{public}llu prior=%{public}llu sources=%{public}u blends=%{public}u "
 +                                 "items=%{public}u pipe=%{public}u backed=%{public}u maxBacking=%{public}llu "
-+                                 "shader=%{public}u instr=%{public}u",
++                                 "shader=%{public}u instr=%{public}u detail=%{public}u x=%{public}u y=%{public}u "
++                                 "w=%{public}u h=%{public}u width=%{public}u height=%{public}u",
 +                                 identity, _value, _batchIndex, _submitStart, ordinal, unsigned(i), remaining.front(),
 +                                 work.draws, work.full, work.pixels, work.prior, work.sources, work.blends,
 +                                 unsigned(items.size()), binding.pipeline, binding.backed, binding.maxBacking, unsigned(known),
-+                                 known ? shader->second.instructions : 0u);
++                                 known ? shader->second.instructions : 0u, binding.detail, binding.x, binding.y,
++                                 binding.w, binding.h, binding.width, binding.height);
 +                    remaining = remaining.subspan(1);
 +                }
 +                const auto &w = r.work[p.hot];
@@ -1363,7 +1386,7 @@ index e3c245e..bec79f3 100644
  Recording::~Recording() = default;
  
  VkCommandBuffer Recording::commands() {
-@@ -118,14 +394,18 @@
+@@ -118,14 +396,18 @@
  Recording::Times Recording::finish(bool ran) {
      const uint64_t now = mach_absolute_time();
      Times times = {now, now};
@@ -2569,7 +2592,7 @@ index d9e4520..e074ab1 100644
      layout.push_constant_size = pushConstantBytes;
  
 diff --git a/tests/hazards.cpp b/tests/hazards.cpp
-index 702e71f..0f52705 100644
+index 702e71f..83118d2 100644
 --- a/tests/hazards.cpp
 +++ b/tests/hazards.cpp
 @@ -1,5 +1,6 @@
@@ -2579,7 +2602,7 @@ index 702e71f..0f52705 100644
  #include "../driver/Hazards.h"
  
  #include <cstdio>
-@@ -197,9 +198,214 @@ void tablesOfBothKinds() {
+@@ -197,9 +198,258 @@ void tablesOfBothKinds() {
      }
  }
  
@@ -2669,18 +2692,62 @@ index 702e71f..0f52705 100644
 +        d.pipeline = 7;
 +        d.backing = 42;
 +    }
-+    const BlendBindings same(draws);
++    struct Rect {
++        struct { int32_t x, y; } offset;
++        struct { uint32_t width, height; } extent;
++    };
++    const Rect area{{4, 8}, {64, 32}};
++    auto &d = draws[0];
++    d.plane(16, 12, 1);
++    d.views = 1;
++    d.x = 5;
++    d.y = 9;
++    d.w = 63;
++    d.h = 31;
++    d.pixels = 63 * 31;
++    const BlendBindings same(draws, area);
 +    draws[1].pipeline = 9;
 +    draws[1].backing = 77;
-+    const BlendBindings mixed(draws);
++    const BlendBindings mixed(draws, area);
 +    draws[1].pipeline = 7;
 +    draws[1].backing = 0;
-+    const BlendBindings unknown(draws);
-+    const BlendBindings missing(std::span<const DrawItem>{});
++    const BlendBindings unknown(draws, area);
++    const BlendBindings missing({}, area);
 +    if (same.pipeline != 7 || same.backed != 3 || same.maxBacking != 42 ||
 +        mixed.pipeline || mixed.backed != 3 || mixed.maxBacking != 77 ||
 +        unknown.pipeline != 7 || unknown.backed != 2 || unknown.maxBacking != 42 ||
-+        missing.pipeline || missing.backed || missing.maxBacking) failures++;
++        missing.pipeline || missing.backed || missing.maxBacking || same.detail || missing.detail) failures++;
++    using B = BlendBindings;
++    const auto single = [&] { return B({&d, 1}, area); };
++    const auto one = single();
++    if (one.detail != (B::Clip | B::Plane | B::Import) || one.x != 5 || one.y != 9 || one.w != 63 || one.h != 31 ||
++        one.width != 16 || one.height != 12 || one.maxBacking != 42) failures++;
++    d.views = 2;
++    if (single().detail != (B::Plane | B::Import) || single().w) failures++;
++    d.views = 0;
++    if (single().detail & B::Clip) failures++;
++    d.views = 1;
++    d.width = 0;
++    if (single().detail != B::Clip || single().height) failures++;
++    d.width = 16;
++    d.backing = 0;
++    if (single().detail != (B::Clip | B::Plane)) failures++;
++    d.plane(32, 32, 1);
++    if (single().detail != B::Clip || single().width) failures++;
++    d.x = UINT32_MAX;
++    if (single().detail) failures++;
++    d.x = 3;
++    if (single().detail) failures++;
++    d.x = 4;
++    --d.pixels;
++    if (single().detail) failures++;
++    d.h = 0;
++    d.pixels = 0;
++    if (single().detail) failures++;
++    d.w = d.h = 65536;
++    d.pixels = uint64_t(1) << 32;
++    const Rect large{{0, 0}, {65544, 65545}};
++    if (B({&d, 1}, large).detail != B::Clip) failures++;
 +}
 +
 +void frameImports() {
