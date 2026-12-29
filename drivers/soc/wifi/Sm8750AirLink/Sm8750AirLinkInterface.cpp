@@ -203,6 +203,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   }
 
   setProperty("IOBuiltin", true);
+  setProperty("HiddenInterface", true);  // configd makes no network service of it
 
   loop_ = loop;
   loop_->retain();

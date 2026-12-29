@@ -108,15 +108,4 @@ struct FrameClock {
         return lastMs;
     }
 };
-
-// Linux drivers/input/keyboard/oneplus-pogo-keyboard.c (pogo_kb_rx_sync):
-// release stuck contacts on a 1 s heartbeat only after a malformed UART frame (tp_rx_err)
-// once touchpad packets have stopped arriving for at least 250 ms.
-constexpr uint64_t kHeartbeatReleaseIdleMs = 250;
-
-inline bool shouldReleaseOnHeartbeat(const erhaiwire::Contacts &delivered,
-                                     bool tpRxErr, uint64_t lastTouchMs, uint64_t nowMs) {
-    if (!delivered.occupied() || !tpRxErr) return false;
-    return nowMs >= lastTouchMs && nowMs - lastTouchMs >= kHeartbeatReleaseIdleMs;
-}
 }

@@ -180,6 +180,30 @@ void testUncompressedStays()
   }
 }
 
+// Both CTA picture aspects describe one 4K120 raster. A YCbCr 4:2:0-only block does not offer it in RGB.
+void testCta4k120()
+{
+  constexpr Block y420{2, 3, 7, 0, 0xe2, 0x0e, 118};
+  for (const auto &cta : {Block{2, 3, 6, 0, 0x41, 118}, Block{2, 3, 6, 0, 0x41, 120}, Block{2, 3, 7, 0, 0x42, 118, 120}, y420}) {
+    for (bool dsc : {false, true}) {
+      Rig r;
+      r.m.edid = makeEdid(kUhd60, {cta});
+      if (dsc) r.m.dsc = kDsc12;
+      r.port(true, false, 3);   // four lanes carry 4K60 uncompressed
+      CHECK(r.run() == kUp && !r.m.shown.current && r.m.scanned.pixelKhz == 594000 && !r.m.scannedDsc.slices);
+      if (!dsc || cta == y420) {
+        CHECK(r.m.shown.count == 1);
+        continue;
+      }
+      CHECK(r.m.shown.count == 2 && r.m.shown.modes[1].refresh == 120u << 16);
+      r.d.mode = r.m.shown.modes[1].timing;
+      r.run();
+      constexpr Sm8750DpuTiming uhd120{3840, 176, 88, 296, 2160, 8, 10, 72, 1188000, false, false};
+      CHECK(r.m.scanned == uhd120 && r.m.scannedDsc.slices == 4 && r.m.fecReady && r.m.dscOn);
+    }
+  }
+}
+
 void testCompressed()
 {
   Rig r;
@@ -811,6 +835,7 @@ int main()
   testPlug();
   testWide();
   testUncompressedStays();
+  testCta4k120();
   testCompressed();
   testSidesAndLanes();
   testModes();

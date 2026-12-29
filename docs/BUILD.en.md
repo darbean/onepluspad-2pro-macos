@@ -710,6 +710,7 @@ When the installer fails after starting the RAM installer environment (a preview
 | --- | --- | --- |
 | `Backup belongs to a different tablet or disk` | The backup is not this tablet's | Use this tablet's backup |
 | `GPT backup differs from saved record`, `Original Android triplet backup differs` | Backup files were changed or damaged | Use an intact backup |
+| `Android was updated after this backup was made …` | Android took a system update after the backup; the boot partitions in the backup do not fit the updated system, which would not start | Nothing was written and macOS works as before. This backup can no longer be used to restore |
 | `Protected partitions differ from backup` | The stock partitions differ from the time of the backup | Stop and open an issue |
 | `GPT verification failed`, `Written GPT differs from plan` | The restored partition table failed its check | Stop, keep the backup and open an issue |
 

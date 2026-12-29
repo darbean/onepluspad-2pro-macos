@@ -263,12 +263,14 @@ public:
     }
     void stale() {
         updated = 0;
+        reserveState = {};
         property("TelemetryValid", kOSBooleanFalse);
         chargeReason(0);
         adapter({});
         powerTelemetry({});
         updateStatus();
     }
+    void wake() { reserveState = {}; }
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
@@ -276,6 +278,7 @@ namespace erhaipower {
 static AppleSmartBattery *published;
 
 void invalidate() { if (published) published->stale(); }
+void wake() { if (published) published->wake(); }
 
 // Sm8750Thermal needs each gauge reply even when unrelated fields such as USB online fail.
 // Pair its uptime (ms) with the temperature in centi-C or the sign of the measured current.

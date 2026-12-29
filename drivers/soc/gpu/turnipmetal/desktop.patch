@@ -536,7 +536,7 @@ index 5950b68..26922cb 100644
      Recording &_recording;
      RenderPass &_pass;
 diff --git a/driver/Draws.mm b/driver/Draws.mm
-index c830d89..0d055b8 100644
+index 3bf5250..f621078 100644
 --- a/driver/Draws.mm
 +++ b/driver/Draws.mm
 @@ -4,6 +4,7 @@
@@ -547,7 +547,7 @@ index c830d89..0d055b8 100644
  
  namespace {
  
-@@ -246,8 +247,8 @@
+@@ -247,8 +248,8 @@
      adreno::bindVertexBuffers(_commands, first, {buffers + first, count}, strides + first);
  }
  
@@ -558,7 +558,7 @@ index c830d89..0d055b8 100644
      _recording.fail([NSString stringWithFormat:@"a draw of primitive type %lu", type]);
      return false;
  }
-@@ -286,7 +287,7 @@
+@@ -287,7 +288,7 @@
  }
  
  // Everything a draw needs besides itself; false when it cannot be drawn.
@@ -567,7 +567,7 @@ index c830d89..0d055b8 100644
      if (!_pipeline || _pipeline->_tile.pipeline || (_pipeline->_mesh.pipeline && !meshed)) {
          _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
          return false;
-@@ -303,6 +304,41 @@
+@@ -304,6 +305,41 @@
          if (fitting->_fragment.arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
          if (fitting->_fragment.arguments.readsTiles && !(pass.tiles = tiles())) return false;
          writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, &pass);
@@ -609,7 +609,7 @@ index c830d89..0d055b8 100644
      }
      if (!meshed && (_pipelineChanged || _vertex.changed())) {
          if (_vertex->coded(_pipeline->_vertex.arguments)) {
-@@ -338,17 +374,46 @@
+@@ -339,17 +375,46 @@
          vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
          vkCmdSetPrimitiveRestartEnable(_commands, topology.restarts);
      }
@@ -658,7 +658,7 @@ index c830d89..0d055b8 100644
      adreno::bindIndices(_commands, indices, vulkanType(indexType));
      vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance));
  }
-@@ -356,13 +421,13 @@
+@@ -357,13 +422,13 @@
  // Metal and Vulkan lay the arguments of indirect draws out alike.
  void Draws::drawIndirect(MTLPrimitiveType type, uint64_t arguments) {
      static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
@@ -674,7 +674,7 @@ index c830d89..0d055b8 100644
      readArguments();
      adreno::bindIndices(_commands, indices, vulkanType(indexType));
      adreno::drawIndexedIndirect(_commands, arguments);
-@@ -370,7 +435,7 @@
+@@ -371,7 +436,7 @@
  
  // A patch is one vertex, whose index is the patch's; see shader::TessellationFactors.
  void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance) {
@@ -683,7 +683,7 @@ index c830d89..0d055b8 100644
      if (!indices.address) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
      adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
      vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
-@@ -465,7 +530,7 @@
+@@ -470,7 +535,7 @@
          _recording.fail(@"a render pipeline of patches for an indirect command buffer that draws none");
          return false;
      }
@@ -964,10 +964,10 @@ index b0d06fb..ee7e2cb 100644
  }
  
 diff --git a/driver/Pipeline.h b/driver/Pipeline.h
-index 3226f28..dcb2e7e 100644
+index 9d1651a..d84416e 100644
 --- a/driver/Pipeline.h
 +++ b/driver/Pipeline.h
-@@ -49,6 +49,9 @@ struct KernelFunction {
+@@ -52,6 +52,9 @@ struct KernelFunction {
      MTLTessellationFactorStepFunction _factorStep;
      bool _scalesFactors;
      float _mostFactor;
@@ -978,7 +978,7 @@ index 3226f28..dcb2e7e 100644
      uint32_t _imageblockBytes;                         // of a pixel, for an imageblock whose layout its functions give
      bool _takesCommands;                               // from indirect command buffers
 diff --git a/driver/Pipeline.mm b/driver/Pipeline.mm
-index c55cd56..67c9c3d 100644
+index de373a4..2e53a2f 100644
 --- a/driver/Pipeline.mm
 +++ b/driver/Pipeline.mm
 @@ -5,6 +5,7 @@
@@ -1013,15 +1013,15 @@ index c55cd56..67c9c3d 100644
  VkLogicOp logicOp(MTLLogicOperation operation) {
      static constexpr VkLogicOp all[] = {
          VK_LOGIC_OP_CLEAR, VK_LOGIC_OP_SET, VK_LOGIC_OP_COPY, VK_LOGIC_OP_COPY_INVERTED, VK_LOGIC_OP_NO_OP, VK_LOGIC_OP_INVERT,
-@@ -269,6 +287,7 @@ - (instancetype)initWithDevice:(AdrenoDevice *)device
-             problem = [NSString stringWithFormat:@"attribute %u cannot be fetched from vertex format %lu", location,
-                                                  descriptor.vertexDescriptor.attributes[location].format];
-     });
+@@ -314,6 +332,7 @@ - (instancetype)initWithDevice:(AdrenoDevice *)device
+         if (!vertexInput(descriptor.vertexDescriptor, vertex->_compiled, checkInput, checkBuffers))
+             problem = @"vertex attributes need more than 32 buffer offset windows";
+     }
 +    _fetches = fragment && fragment->_compiled.readsAttachments;
      _ordered = fragment && (fragment->_compiled.readsAttachments || fragment->_compiled.ordered);
      _vertexCode = vertex->_compiled;
      if (descriptor.maxVertexAmplificationCount > 2) problem = @"vertices of more than two views are not supported";
-@@ -290,11 +309,14 @@ - (instancetype)initWithDevice:(AdrenoDevice *)device
+@@ -335,11 +354,14 @@ - (instancetype)initWithDevice:(AdrenoDevice *)device
          if (error) *error = problem;
          return nil;
      }
@@ -1634,10 +1634,10 @@ index 9c87185..cd4a23c 100644
              if (segment->commands && !failure) batch.commands.push_back(segment->commands);
              batch.waits.insert(batch.waits.end(), segment->waits.begin(), segment->waits.end());
 diff --git a/driver/Texture.h b/driver/Texture.h
-index 4aac0ef..1a2155f 100644
+index cc7f642..66293da 100644
 --- a/driver/Texture.h
 +++ b/driver/Texture.h
-@@ -42,6 +42,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
+@@ -43,6 +43,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *);  // of the buffer that a
      NSUInteger _bytesPerRow;
      bool _hostTransfer;                                // the CPU can reach the texels of _image
      bool _shadersWrite;                                // through slots of their own; else such writes are lost
@@ -1645,7 +1645,7 @@ index 4aac0ef..1a2155f 100644
      bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:
      AdrenoTexture *_Nullable _second;                  // the second plane, of a video frame or of alpha
      std::shared_ptr<SparseTiles> _sparse;              // of _image, null for one with memory of its own
-@@ -69,6 +70,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
+@@ -70,6 +71,7 @@ NSUInteger textureBufferBytes(MTLTextureDescriptor *);  // of the buffer that a
  // A texture over rows that the GPU cannot reach where they are is a copy, and so is one to draw an extended range to, see
  // adreno::CodedRows. Each encoder that uses it brings it up to date first, and one that writes it writes it back afterwards, in scopes of
  // their own.
@@ -1653,7 +1653,7 @@ index 4aac0ef..1a2155f 100644
  - (void)refreshIn:(Recording &)recording;
  - (void)writeBackIn:(Recording &)recording;
  @end
-@@ -86,6 +88,14 @@ public:
+@@ -87,6 +89,14 @@ public:
          _uses.push_back({texture, written});
          return true;
      }
@@ -1669,12 +1669,12 @@ index 4aac0ef..1a2155f 100644
          for (const Use &one : _uses) [one.texture refreshIn:recording];
      }
 diff --git a/driver/Texture.mm b/driver/Texture.mm
-index 86f9661..0fb6084 100644
+index d331a4a..7a510d9 100644
 --- a/driver/Texture.mm
 +++ b/driver/Texture.mm
-@@ -142,6 +142,19 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
-     };
- }
+@@ -144,6 +144,19 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
+ 
+ NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descriptor.width * format::info(descriptor.pixelFormat).blockBytes; }
  
 +// Serial compute dispatches and reads have their own markers. A concurrent
 +// encoder or blit keeps a single interval, including the copies it needs.
@@ -1692,7 +1692,7 @@ index 86f9661..0fb6084 100644
  @implementation AdrenoTexture {
      bool _ownsImage;
      os_unfair_lock _lock;
-@@ -153,7 +166,6 @@ @implementation AdrenoTexture {
+@@ -155,7 +168,6 @@ @implementation AdrenoTexture {
      AdrenoBuffer *_source;                             // this is a copy of
      NSUInteger _bufferOffset;                          // of the texels in either
      NSUInteger _texelBytes, _plane;
@@ -1700,7 +1700,7 @@ index 86f9661..0fb6084 100644
      AdrenoBuffer *_codedRows;                          // adreno::CodedRows: the copy is of colours, and the surface holds codes
      uint32_t _conversionSlot;
  }
-@@ -493,6 +505,12 @@ - (void)convert:(adreno::Step)step in:(Recording &)recording __attribute__((objc
+@@ -495,6 +507,12 @@ - (void)convert:(adreno::Step)step in:(Recording &)recording __attribute__((objc
      recording.step(step, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height), {decodes ? rows : _memory}, decodes ? _memory : rows);
  }
  
@@ -1750,11 +1750,11 @@ index 4559ac7..fcda6be 100644
          if (one->headSuspends) continue;
          finish();
          if (one->tail.pass) owner = one.get();
-diff --git a/mesa/0057-tu-Trace-sampled-desktop-passes.patch b/mesa/0057-tu-Trace-sampled-desktop-passes.patch
+diff --git a/mesa/0060-tu-Trace-sampled-desktop-passes.patch b/mesa/0060-tu-Trace-sampled-desktop-passes.patch
 new file mode 100644
 index 0000000..8bc14aa
 --- /dev/null
-+++ b/mesa/0057-tu-Trace-sampled-desktop-passes.patch
++++ b/mesa/0060-tu-Trace-sampled-desktop-passes.patch
 @@ -0,0 +1,405 @@
 +Subject: [PATCH] tu: record sampled compositor timings and depth state
 +
@@ -2161,24 +2161,24 @@ index 0000000..8bc14aa
 + 
 +    /* From the spec for vkCmdWriteTimestamp:
 +     *
-diff --git a/mesa/0057-tu-Trace-sampled-desktop-passes.patch.license b/mesa/0057-tu-Trace-sampled-desktop-passes.patch.license
+diff --git a/mesa/0060-tu-Trace-sampled-desktop-passes.patch.license b/mesa/0060-tu-Trace-sampled-desktop-passes.patch.license
 new file mode 100644
 index 0000000..59d7f40
 --- /dev/null
-+++ b/mesa/0057-tu-Trace-sampled-desktop-passes.patch.license
++++ b/mesa/0060-tu-Trace-sampled-desktop-passes.patch.license
 @@ -0,0 +1 @@
 +SPDX-License-Identifier: MIT
 diff --git a/mesa/series b/mesa/series
-index bad55b7..45ef27f 100644
+index 8653b8e..a5d6967 100644
 --- a/mesa/series
 +++ b/mesa/series
-@@ -52,3 +52,4 @@
- 0054-ir3-Keep-the-end-block-of-a-shader-that-never-ends.patch
- 0055-ir3-Allocate-registers-for-loops-of-one-block.patch
- 0056-ir3-Keep-liveness-and-next-uses-only-for-what-is-liv.patch
-+0057-tu-Trace-sampled-desktop-passes.patch
+@@ -55,3 +55,4 @@
+ 0057-tu-Skip-the-copy-for-empty-shader-binaries.patch
+ 0058-nir-copy_prop_vars-Free-the-copies-of-a-branch-with-.patch
+ 0059-nir-copy_prop_vars-Clone-only-what-a-write-can-reach.patch
++0060-tu-Trace-sampled-desktop-passes.patch
 diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
-index cb99a1c..e56b7f8 100644
+index 460074e..9d0dc73 100644
 --- a/tests/backend/backend_test.cpp
 +++ b/tests/backend/backend_test.cpp
 @@ -171,10 +171,12 @@ static shader::SamplerState linear(float lodMax) {
@@ -2194,7 +2194,7 @@ index cb99a1c..e56b7f8 100644
      CHECK(reserveSampler(device, linear(3)) == a);     // with no user left the slot is anyone's
      releaseSlot(device, a);
      releaseSlot(device, c);
-@@ -398,6 +400,10 @@ static void aPoolIsAsLongAsItsSlotsLieApart(Queue *queue) {
+@@ -399,6 +401,10 @@ static void aPoolIsAsLongAsItsSlotsLieApart(Queue *queue) {
  static void theHeapMovesUnderCommandsBeingRecorded(Queue *queue) {
      const Picture target = picture(64, 64);
      VkPipeline pipeline = graphics("fragment0"), kernel = compute("kernel");
@@ -2205,7 +2205,7 @@ index cb99a1c..e56b7f8 100644
      VkCommandBuffer first = commands();
      CHECK(run(queue, first));
      recycle(device, first);
-@@ -1221,6 +1227,296 @@ static std::set<std::string> about(char letter, const std::string &seen) {
+@@ -1222,6 +1228,296 @@ static std::set<std::string> about(char letter, const std::string &seen) {
  
  constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
  
@@ -2502,7 +2502,19 @@ index cb99a1c..e56b7f8 100644
  // The commands for two pictures are those for one that has both, but for the addresses.
  static void depthAndStencilMayBeTwoPictures(Queue *queue) {
      constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
-@@ -1899,7 +2195,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
+@@ -1329,9 +1625,9 @@ static void addressesGetMemoryPageByPage(Queue *queue) {
+         CHECK(bound.at(each.page) == memoryOf(large, each.memory));
+     CHECK(bindPages(device, queue, sparse, nullptr, scattered) && bound.size() == 2);
+ 
+-    fake::refuseSubmit = true;
++    fake::refuseNthSubmit = 1;
+     CHECK(!bindPages(device, queue, sparse, &large, {{0, 0}}));
+-    fake::refuseSubmit = false;
++    CHECK(!fake::refuseNthSubmit);
+     for (const Allocation &each : {sparse, small, large})
+         free(device, each);
+ }
+@@ -1900,7 +2196,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
              CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
          const EventPoint waits[] = {{event, 0}}, signals[] = {{event, count}};
          const size_t before = fake::jobs.size();
@@ -2514,7 +2526,7 @@ index cb99a1c..e56b7f8 100644
          size_t streams = 0, begins = 0;
          for (size_t i = before; i < fake::jobs.size(); i++) {
              const fake::Job &job = fake::jobs[i];
-@@ -1975,11 +2274,24 @@ static void waitingReadsMemoryFirst(Queue *queue) {
+@@ -1976,11 +2275,25 @@ static void waitingReadsMemoryFirst(Queue *queue) {
      other.join();
      recycle(device, buffer);
  
@@ -2523,6 +2535,7 @@ index cb99a1c..e56b7f8 100644
      buffer = commands();
      CHECK(!run(queue, buffer));
 -    fake::refuseSubmit = false;
++    CHECK(!fake::refuseNthSubmit);
      recycle(device, buffer);
 +
 +    // More names than one kernel job holds. The first job is still in flight after the second is refused.
@@ -2532,16 +2545,16 @@ index cb99a1c..e56b7f8 100644
 +    const uint64_t first = last + 1;
 +    fake::refuseNthSubmit = 2;
 +    CHECK(!submit(device, queue, {}, {}, waits, {}, &last));
-+    CHECK(last == first && completed(queue) < last);
++    CHECK(!fake::refuseNthSubmit && last == first && completed(queue) < last);
 +    fake::refuseNthSubmit = 1;
-+    CHECK(!submit(device, queue, {}, {}, {}, {}, &last) && last == first);
++    CHECK(!submit(device, queue, {}, {}, {}, {}, &last) && !fake::refuseNthSubmit && last == first);
 +    fake::finish(1);
 +    CHECK(completed(queue) == last);
 +    freeEvent(device, event);
      fake::finishAtOnce(true);
  }
  
-@@ -2097,6 +2409,8 @@ int main(int, char **arguments) {
+@@ -2098,6 +2411,8 @@ int main(int, char **arguments) {
      memorylessMemoryGetsItsPagesOnce(queue);
      aBarrierForVertexFunctionsLeavesTileMemory(queue);
      onlyTilesOfTheRenderAreaAreDrawn(queue);
@@ -2551,7 +2564,7 @@ index cb99a1c..e56b7f8 100644
      aLargerStencilKeepsItsEdges(queue);
      memorylessStencilTakesNoMemory(queue);
 diff --git a/tests/backend/fake_kernel.cpp b/tests/backend/fake_kernel.cpp
-index f311d27..0d8d9f1 100644
+index 88b014e..3a2b2ca 100644
 --- a/tests/backend/fake_kernel.cpp
 +++ b/tests/backend/fake_kernel.cpp
 @@ -18,7 +18,7 @@ struct Event { uint32_t slot; unsigned uses; };
@@ -2563,18 +2576,35 @@ index f311d27..0d8d9f1 100644
  
  alignas(GpuPageBytes) GpuPage page;
  static std::mutex mutex;
-@@ -177,7 +177,8 @@ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out)
+@@ -158,7 +158,7 @@ static kern_return_t add(Job &job, GpuSubmitted &out) {
+ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out) {
+     const GpuBind &head = *reinterpret_cast<const GpuBind *>(in);
+     const Bo *bo = byHandle(head.bo), *memory = byHandle(head.memory);
+-    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + sizeof(GpuBindRange) * head.ranges || !head.ranges || head.zero)
++    if (bytes > GpuMaxInput || bytes != sizeof(head) + sizeof(GpuBindRange) * head.ranges || !head.ranges || head.zero)
+         return kIOReturnBadArgument;
+     if (head.waits || head.signals || !timelines.count(head.queue))                         // the backend has no use for those points
+         return kIOReturnBadArgument;
+@@ -177,7 +177,7 @@ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out)
  
  static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
      const GpuSubmit &head = *reinterpret_cast<const GpuSubmit *>(in);
 -    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
-+    if (refuseNthSubmit && !--refuseNthSubmit) return kIOReturnBadArgument;
 +    if (bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
          return kIOReturnBadArgument;
      Job job = {.queue = head.queue};
      const char *at = in + sizeof(head);
+@@ -207,6 +207,8 @@ static kern_return_t wait(std::unique_lock<std::mutex> &lock, const GpuWait &in,
+ static kern_return_t call(uint32_t method, const char *in, size_t inBytes, void *out) {
+     std::unique_lock lock(mutex);
+     calls[method]++;
++    if ((method == GpuMethodSubmit || method == GpuMethodBind) && refuseNthSubmit && !--refuseNthSubmit)
++        return kIOReturnBadArgument;
+     const uint64_t handle = inBytes >= 8 ? *reinterpret_cast<const uint64_t *>(in) : 0;
+     switch (method) {
+     case GpuMethodInfo:
 diff --git a/tests/backend/fake_kernel.h b/tests/backend/fake_kernel.h
-index aee2cad..767e0de 100644
+index aee2cad..b7f7071 100644
 --- a/tests/backend/fake_kernel.h
 +++ b/tests/backend/fake_kernel.h
 @@ -30,7 +30,7 @@ extern GpuPage page;
@@ -2582,12 +2612,12 @@ index aee2cad..767e0de 100644
  extern unsigned calls[GpuMethodCount];
  extern uint64_t budget;                                // bytes; BoCreate fails beyond it
 -extern bool refuseSubmit;
-+extern unsigned refuseNthSubmit;                       // zero disables the one-shot refusal
++extern unsigned refuseNthSubmit;                       // counts submissions and sparse binds, zero disables refusal
  
  void finishAtOnce(bool);                               // whether a job is done as it is submitted; true at first
  void finish(size_t count);                             // the oldest unfinished jobs
 diff --git a/tests/backend/shaders.cpp b/tests/backend/shaders.cpp
-index d9e4520..e074ab1 100644
+index 56789c7..0a7595e 100644
 --- a/tests/backend/shaders.cpp
 +++ b/tests/backend/shaders.cpp
 @@ -27,6 +27,41 @@ static nir_variable *variable(nir_builder *b, nir_variable_mode mode, const char

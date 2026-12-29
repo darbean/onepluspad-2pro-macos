@@ -2704,7 +2704,7 @@ void NativeGopDisplay::scalePointer(Pointer &p, const gopcompose::BaseGeometry &
         invalidateRows(rows, 0, rows.width, first.lo, int64_t(last.hi) + 1);
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    gopscale::scaleGlyph(static_cast<uint32_t *>(buffer->getBytesNoCopy()), kPointerMax, part, rows, geometry, scratch);
+    gopscale::scaleGlyph(static_cast<uint32_t *>(buffer->getBytesNoCopy()), kPointerMax, part, p.overlay.glyph, rows, geometry, scratch);
     IOFree(scratch, scratchBytes);
     fPointerNext = (fPointerNext + 1) % kPointerBuffers;
     p.scaled = buffer;

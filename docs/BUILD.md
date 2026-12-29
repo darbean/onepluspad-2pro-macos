@@ -710,6 +710,7 @@ python3 tools/install restore-android --serial SERIAL \
 | --- | --- | --- |
 | `Backup belongs to a different tablet or disk` | 备份不是这台平板的 | 换成这台平板的备份 |
 | `GPT backup differs from saved record`、`Original Android triplet backup differs` | 备份文件被改动或损坏 | 用完好的备份 |
+| `Android was updated after this backup was made …` | 备份之后 Android 做过系统升级，备份里的启动分区和升级后的系统不配套，恢复后 Android 起不来 | 没有写入任何内容，macOS 照常使用。这份备份不能再用来恢复 |
 | `Protected partitions differ from backup` | 原厂分区和备份时不同 | 停止操作，提 Issue |
 | `GPT verification failed`、`Written GPT differs from plan` | 还原的分区表没有通过检查 | 停止操作，保留备份，提 Issue |
 

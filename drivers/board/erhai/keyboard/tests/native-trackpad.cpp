@@ -295,20 +295,21 @@ static void clockAndHeartbeat() {
 
     // Linux oneplus-pogo-keyboard.c heartbeat rule: never release routine pauses without tp_rx_err;
     // after a UART error, release stuck contacts once touchpad packets stop for >= 250 ms.
-    Contacts active{};
+    Trackpad pad{};
+    assert(!pad.shouldReleaseOnHeartbeat(true, 1000, 5000));  // nothing occupied
+    auto &active = pad.delivered;
     active.slots[0] = {500, 500, 3};
     active.slots[1] = {700, 500, 3};
     active.slots[2] = {900, 500, 3};
-    assert(!shouldReleaseOnHeartbeat(Contacts{}, true, 1000, 5000));  // nothing occupied
-    assert(!shouldReleaseOnHeartbeat(active, false, 1000, 5000));     // clean UART: keep long drag alive
-    assert(!shouldReleaseOnHeartbeat(active, true, 1000, 1000));      // 0 ms since last touch
-    assert(!shouldReleaseOnHeartbeat(active, true, 1000, 1249));      // 249 ms since last touch
-    assert(shouldReleaseOnHeartbeat(active, true, 1000, 1250));       // 250 ms + tp_rx_err: release
+    assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 5000));  // clean UART: keep long drag alive
+    assert(!pad.shouldReleaseOnHeartbeat(true, 1000, 1000));   // 0 ms since last touch
+    assert(!pad.shouldReleaseOnHeartbeat(true, 1000, 1249));   // 249 ms since last touch
+    assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));    // 250 ms + tp_rx_err: release
+    assert(!pad.shouldReleaseOnHeartbeat(true, 2000, 1500));   // clock behind lastTouchMs: no release
+    active = {};
     active.buttons = 1;
-    assert(!shouldReleaseOnHeartbeat(active, false, 1000, 5000));     // clean click held: keep alive
-    assert(shouldReleaseOnHeartbeat(active, true, 1000, 1250));       // stuck click after error: release
-    active.buttons = 0;
-    assert(!shouldReleaseOnHeartbeat(active, true, 2000, 1500));      // clock behind lastTouchMs: no release
+    assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 5000));  // clean click held: keep alive
+    assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));    // stuck click after error: release
 }
 
 static void palmRejection() {
@@ -368,18 +369,23 @@ static void palmRejection() {
         pad.publish(fresh, send);
         assert(sent.size() == 3 && pad.delivered.slots[0].down());
     }
-    // 4. release() clears palmBlocked cleanly.
+    // 4. A lost lift after palm cancellation must not block a fresh finger in another slot.
     {
         Trackpad pad{};
         auto send = [](const Contacts &, const Contacts &) { return true; };
-        Contacts c{};
+        auto &c = pad.raw;
         c.slots[0] = {400, 400, 3};
         pad.publish(c, send);
         c.slots[0].flags = 2;
         pad.publish(c, send);
-        assert(pad.palmBlocked);
+        assert(pad.palmBlocked && !pad.delivered.occupied());
+        assert(!pad.shouldReleaseOnHeartbeat(false, 1000, 1500));
+        assert(pad.shouldReleaseOnHeartbeat(true, 1000, 1250));
         pad.release(send);
-        assert(!pad.palmBlocked && !pad.delivered.occupied());
+        assert(!pad.palmBlocked && !pad.delivered.occupied() && !c.occupied());
+        c.slots[1] = {500, 500, 3};
+        pad.publish(c, send);
+        assert(pad.delivered.slots[1].down());
     }
 }
 

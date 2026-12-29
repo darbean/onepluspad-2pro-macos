@@ -70,7 +70,6 @@ struct Session {
     uint64_t touchEpoch, lastTouchRx;
     erhaimt::FrameClock touchClock;
     unsigned featureGets, featureSets, featureFailures;
-    uint8_t lastKeys[9],lastMedia[5];
     Pending pending;
     bool synced,heartbeat,restarted,online,capsSeen,inUse;
     unsigned frames,syncs,heartbeats,keyPackets,touchPackets,reports,echoes,replies,attachments;
@@ -347,6 +346,7 @@ public:
     uint64_t generation = 0;
     IOLock *featureLock = nullptr;
     IOBufferMemoryDescriptor *input = nullptr;
+    erhaiwire::KeyDelivery delivered{};
     erhaimt::Trackpad pad{};
     bool closed = false;
     unsigned modeGeneration = 0, observedGeneration = 0;
@@ -546,14 +546,15 @@ void counts() {
         session.owner->setProperty(key,line);
     }
 }
-void deliverKey(const uint8_t *data,unsigned length) {
-    if(!devices[0]) return;
+bool deliverKey(const uint8_t *data,unsigned length) {
     sm8750_cpu_input_boost();
     sm8750_gpu_input_boost();
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
-    if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
+    bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
+    if(sent) ++session.reports;
     else ++session.failedReports;
     if(r)r->release();
+    return sent;
 }
 
 // The UART worker owns both snapshots and the preallocated input descriptor.
@@ -605,8 +606,7 @@ bool touchEnabled() {
 }
 void sendKeys() {
     uint8_t k[9],m[5];session.keys.reports(k,m);
-    if(memcmp(k,session.lastKeys,sizeof(k))){deliverKey(k,sizeof(k));memcpy(session.lastKeys,k,sizeof(k));}
-    if(memcmp(m,session.lastMedia,sizeof(m))){deliverKey(m,sizeof(m));memcpy(session.lastMedia,m,sizeof(m));}
+    if(auto *h=devices[0]) h->delivered.publish(k,m,deliverKey);
     if(gInjectLock){
         IOLockLock(gInjectLock);
         memcpy(gInjectKeys,k,sizeof(k));
@@ -833,9 +833,8 @@ void frame(const uint8_t *f) {
                     session.changed=r;session.awaitChange=false;
                 }
             }
-            if (devices[1] && erhaimt::shouldReleaseOnHeartbeat(devices[1]->pad.delivered, session.touchRxErr,
-                                                                session.lastTouchRx, session.lastRx))
-                releaseInput();
+            if (devices[1] && devices[1]->pad.shouldReleaseOnHeartbeat(session.touchRxErr, session.lastTouchRx, session.lastRx))
+                releaseTouch();
         }
         return;
     }
@@ -873,7 +872,7 @@ void drain() {
             const unsigned errBefore = session.parser.crcErrors + session.parser.badTail;
             if(session.parser.push(scratch[i]))frame(session.parser.frame);
             else if(session.parser.crcErrors + session.parser.badTail != errBefore &&
-                    devices[1] && devices[1]->pad.delivered.occupied())
+                    devices[1] && devices[1]->pad.occupied())
                 session.touchRxErr = true;
         }
     }

@@ -158,8 +158,8 @@ static void testEdidTimings()
   auto fullBase = baseBlock(k1080p60, 3);
   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
   seal(fullBase.data());
-  Block fullCta{2, 3, 13, 2, 0x48, 16, 93, 94, 95, 97, 98, 105, 107};
-  for (size_t offset = 13; offset <= 103; offset += 18) putDtd(fullCta, offset, k4k30);
+  Block fullCta{2, 3, 15, 2, 0x4a, 16, 93, 94, 95, 97, 98, 105, 107, 118, 120};
+  for (size_t offset = 15; offset <= 105; offset += 18) putDtd(fullCta, offset, k4k30);
   seal(fullCta.data());
   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
   CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);

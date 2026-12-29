@@ -29,6 +29,7 @@ static void message(void *cover, io_service_t service, natural_t type, void *arg
     io_service_t keyboard;
     io_object_t interest;
     bool attached;
+    NSUInteger scanGeneration;
 }
 
 - (instancetype)init {
@@ -63,7 +64,10 @@ static void message(void *cover, io_service_t service, natural_t type, void *arg
 - (void)scan {
     if (central.state != CBManagerStatePoweredOn) return;
     [central scanForPeripheralsWithServices:nil options:nil];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kScanSeconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self->central stopScan]; });
+    const NSUInteger generation = ++scanGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kScanSeconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (generation == self->scanGeneration) [self->central stopScan];
+    });
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)manager {

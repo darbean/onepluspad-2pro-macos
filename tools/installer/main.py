@@ -1395,7 +1395,11 @@ class Installer:
         need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
         saved = parse((backup / 'table.txt').read_text())
         kind = validate(saved)
-        need(saved.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
+        place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:14]]
+        need(place(saved) == place(self.table), 'Protected partitions differ from backup')
+        # Types and flags of the A/B pairs change with the active slot.
+        need(saved.parts[:14] == self.table.parts[:14], 'Android was updated after this backup was made, and the boot images '
+             'in the backup do not fit the updated system; nothing was written')
         need(record.get('android_source'), 'The backup holds no original Android boot')
         for name in TRIPLET:
             path = backup / 'android' / (name + '.img')

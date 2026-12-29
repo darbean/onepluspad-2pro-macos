@@ -1177,6 +1177,22 @@ class TabletFlows(unittest.TestCase):
                 self.run_installer(self.installer(t, 'restore-android'))
                 self.assertEqual(t.table, before)
 
+    def test_restore_android_refuses_a_backup_from_before_an_android_update(self):
+        """The old boot images do not start the updated system, and macOS would be gone (#970)."""
+        def updated(parts):  # the active slot changed: the pair has its type GUIDs the other way round
+            parts[5], parts[6] = replace(parts[5], kind=parts[6].kind), replace(parts[6], kind=parts[5].kind)
+
+        def other(parts):
+            parts[13] = replace(parts[13], guid='00000000-0000-4000-8000-000000000000')
+        for change, reason in ((updated, 'Android was updated after this backup'), (other, 'Protected partitions differ')):
+            with self.subTest(change.__name__):
+                t, _ = self.install('android-macos', self.tablet(name=change.__name__))
+                change(t.table.parts)
+                t.events.clear()
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.run_installer(self.installer(t, 'restore-android'))
+                self.assertEqual(t.events, [])
+
     def test_restore_android_stopped_after_the_triplet_runs_again(self):
         t, _ = self.install('macos')
         app = self.installer(t, 'restore-android')
@@ -1191,6 +1207,17 @@ class TabletFlows(unittest.TestCase):
             app.run()
         self.run_installer(self.installer(t, 'restore-android', run=1))
         self.assertEqual(t.table, host.stock_table())
+
+    def test_bad_stock_boot_footer_stops_before_partitioning(self):
+        boot = bytearray(self.android_boot)
+        boot[HOOK['PAGE']] ^= 1   # the backup will match the source, but the payload no longer matches its footer
+        for layout in LAYOUT_SYSTEMS:
+            with self.subTest(layout=layout):
+                t = self.tablet(boot=bytes(boot), name=layout)
+                app = self.installer(t, 'install', layout)
+                with self.assertRaisesRegex(ValueError, 'AVB payload digest mismatch'), contextlib.redirect_stdout(self.log):
+                    app.run()
+                self.assertEqual(t.events, [])
 
     def test_low_battery_without_charger_stops_before_any_write(self):
         t = self.tablet()
@@ -1214,6 +1241,25 @@ class TabletFlows(unittest.TestCase):
         app = self.installer(t, 'update')
         self.run_installer(app)
         self.assertEqual(app.model['name'], 'opd2413')
+
+    def test_started_from_menu_without_prjname_falls_back_to_gpt(self):
+        t, _ = self.install('macos')
+        (t.root / 'proc/cmdline').write_text(UEFI + '\n')
+        (t.root / 'run/erhai/abl-cmdline').write_text('androidboot.serialno=FIXTURE\n')
+        app = self.installer(t, 'update')
+        self.run_installer(app)
+        self.assertEqual(app.model['name'], 'opd2413')
+
+        # A mismatched oplusboot.prjname on a menu boot is still rejected.
+        (t.root / 'run/erhai/abl-cmdline').write_text('androidboot.serialno=FIXTURE oplusboot.prjname=99999\n')
+        with self.assertRaisesRegex(ValueError, 'Wrong board project ID'):
+            self.installer(t, 'update').connect()
+
+        # fastboot boot (androidboot.* on /proc/cmdline) still requires oplusboot.prjname.
+        (t.root / 'proc/cmdline').write_text(OWN + ' androidboot.serialno=FIXTURE\n')
+        (t.root / 'run/erhai/abl-cmdline').write_text(OWN + ' androidboot.serialno=FIXTURE\n')
+        with self.assertRaisesRegex(ValueError, 'Wrong board project ID'):
+            self.installer(t, 'update').connect()
 
     def test_abl_s_word_on_the_unlock_is_not_asked(self):
         # This environment is not the OEM's, so ABL starts it only on an unlocked bootloader (12-20: the update stopped).
