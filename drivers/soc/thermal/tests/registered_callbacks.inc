@@ -12,6 +12,7 @@ enum {
     PERFCONTROL_CLASS_NONUI = 6,
     PERFCONTROL_CLASS_UI = 7,
     PERFCONTROL_CLASS_ABOVEUI = 8,
+    PERFCONTROL_CLASS_USER_INITIATED = 9,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
 };
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
@@ -502,6 +503,69 @@ void testPrimeReversals()
     const auto &src = schedState.prime.interactive;
     CHECK(src[0] == 3 && src[1] == 1 && src[2] == 1 && !src[3]);
     CHECK(bins[0] == 1 && bins[4] == 1);
+
+    writeLevel(3800, 0, governor::Load);
+    writeLevel(4800, 3, governor::Interactive, 7);  // Only the two source bits participate.
+    writeLevel(4900, 1, governor::Load);
+    writeLevel(5901, 3, governor::Interactive, 1);
+    const auto &matrix = schedState.prime.loadInteractive;
+    CHECK(matrix[2] == 1 && matrix[4] == 1 && matrix[11] == 1 && matrix[13] == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t row = 0, column = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            row += matrix[4 * i + j];
+            column += matrix[4 * j + i];
+        }
+        CHECK(row == bins[4 + i] && row == 1 && column <= src[i]);
+    }
+}
+
+void testPrimeRunnableHandoff()
+{
+    const auto alternate = [](unsigned cpu, unsigned adaptive, int cls, uint64_t wait, bool expectFloor) {
+        TestDomain hw;
+        schedState.coreDomain[6] = 1;
+        tracker.adaptive = adaptive;
+        governor::ThreadLoad a{1000, 0, 0, 0, 0}, b{1000, 0, 0, 0, 0};
+        perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, nullptr};
+        perfcontrol_thread_data first{cls, &a}, second{PERFCONTROL_CLASS_NONUI, &b};
+        const auto dispatch = [&](uint64_t t, perfcontrol_thread_data &off, perfcontrol_thread_data &on) {
+            clockNow = t;
+            installed.csw(CONTEXT_SWITCH, cpu, t, 0, &off, &on, nullptr, nullptr);
+        };
+        dispatch(10000, idle, first);
+        second.scheduling_latency_at_same_basepri = 9300;
+        dispatch(10300, first, second);  // no known previous core for second
+        CHECK((tracker.cores[cpu].burstSlot & 2047) == governor::kHandoffBoost);
+        first.scheduling_latency_at_same_basepri = wait;
+        dispatch(10600, second, first);
+        unsigned sources = 0;
+        CHECK(bool(tracker.coreInteractiveFloorKhz(cpu, clockNow, &sources)) == expectFloor);
+        CHECK(sources == (expectFloor ? 1u : 0u));
+        if (cpu == 6) CHECK(hw.mmio1 == (expectFloor ? 3u : 0u));
+        if (expectFloor) return;
+        // A wake adds credit. A following preemption carries it without replenishing it.
+        second.scheduling_latency_at_same_basepri = 1;
+        dispatch(10900, first, second);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow) == governor::kInteractiveFloorKhz);
+        const auto credit = tracker.cores[cpu].burstSlot & 2047;
+        dispatch(11200, second, first);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow, &sources) && !sources);
+        CHECK((tracker.cores[cpu].burstSlot & 2047) < credit);
+        dispatch(11500, first, idle);
+        CHECK(!tracker.coreInteractiveFloorKhz(cpu, clockNow) && !hw.mmio1);
+        dispatch(11800, idle, first);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow, &sources) && sources == 2);
+    };
+    alternate(6, 1, PERFCONTROL_CLASS_NONUI, 300, false);
+    alternate(6, 1, PERFCONTROL_CLASS_NONUI, 299, true);
+    alternate(6, 1, PERFCONTROL_CLASS_USER_INITIATED, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_KERNEL, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_UI, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_ABOVEUI, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_REALTIME, 300, true);
+    alternate(6, 0, PERFCONTROL_CLASS_NONUI, 300, true);
+    alternate(0, 1, PERFCONTROL_CLASS_NONUI, 300, true);
 }
 
 void testEstimateFallsPerSleepNotPerPreemption()

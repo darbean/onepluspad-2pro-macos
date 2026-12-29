@@ -10,7 +10,10 @@ struct PrimeReversals {
     // Last increment on cores supplying the floor: carry only, handoff, rapid wake, both.
     uint64_t interactive[4]{};
 
-    void record(bool falling, unsigned cause, uint64_t stamp, uint64_t ms) {
+    // Load -> Interactive, indexed by the same interval and source as above.
+    uint64_t loadInteractive[16]{};
+
+    void record(bool falling, unsigned cause, uint64_t stamp, uint64_t ms, unsigned sources) {
         if (falling) {
             down = stamp;
             fromLoad = cause == governor::Load;
@@ -21,7 +24,10 @@ struct PrimeReversals {
             const uint64_t gap = stamp - down;
             const unsigned bin = gap <= ms / 4 ? 0 : gap <= ms / 2 ? 1 : gap <= ms ? 2 : 3;
             ++counts[bin];
-            if (fromLoad && cause == governor::Interactive) ++counts[bin + 4];
+            if (fromLoad && cause == governor::Interactive) {
+                ++counts[bin + 4];
+                ++loadInteractive[4 * bin + (sources & 3)];
+            }
         }
         down = 0;
     }
@@ -76,7 +82,7 @@ void setFrequency(unsigned d, uint32_t khz, unsigned cause = governor::Causes, u
         __atomic_fetch_add(&schedState.transitions[d][cause + (old > khz ? governor::Causes : 0)], 1ULL, __ATOMIC_RELAXED);
         if (d == 1 && old < khz && cause == governor::Interactive) ++schedState.prime.interactive[sources & 3];
         if (d == 1) schedState.prime.record(old > khz, cause,
-            __atomic_load_n(&schedState.sched[d].lastUpdate, __ATOMIC_RELAXED), tracker.halfLife / 32);
+            __atomic_load_n(&schedState.sched[d].lastUpdate, __ATOMIC_RELAXED), tracker.halfLife / 32, sources);
     } else if (d == 1 && cause == governor::Causes) {
         schedState.prime.down = 0;
     }
@@ -94,13 +100,20 @@ bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
            thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait, bool criticalTask = false) {
+                     governor::ThreadLoad *off, struct perfcontrol_thread_data *oncore) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait, criticalTask);
+    if (!quantum) {
+        const bool critical = oncore && (oncore->perfctl_class == PERFCONTROL_CLASS_UI ||
+                                        oncore->perfctl_class == PERFCONTROL_CLASS_ABOVEUI ||
+                                        oncore->perfctl_class == PERFCONTROL_CLASS_REALTIME);
+        const bool primeNonUI = d == 1 && oncore && oncore->perfctl_class == PERFCONTROL_CLASS_NONUI;
+        tracker.contextSwitch(cpu, timestamp, off, threadLoad(oncore), curKhz, maxKhz, interactiveFloorEligible(oncore),
+                              oncore ? oncore->scheduling_latency_at_same_basepri : 0, critical, primeNonUI);
+    }
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
@@ -147,18 +160,14 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
-    updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
-                    interactiveFloorEligible(oncore), oncore ? oncore->scheduling_latency_at_same_basepri : 0,
-                    oncore && (oncore->perfctl_class == PERFCONTROL_CLASS_UI ||
-                               oncore->perfctl_class == PERFCONTROL_CLASS_ABOVEUI ||
-                               oncore->perfctl_class == PERFCONTROL_CLASS_REALTIME));
+    updateFrequency(event, cpu, timestamp, threadLoad(offcore), oncore);
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0);
+        updateFrequency(event, cpu, timestamp, nullptr, nullptr);
 }
 bool governing(const CallbackScope &scope) {
     return scope.admitted && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&

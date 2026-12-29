@@ -669,6 +669,7 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
     if (d == 1 && fastSwitchReady) {
         setArray(this, "cpu1-down-up", reversals.counts, 8);
         setArray(this, "cpu1-interactive-sources", reversals.interactive, 4);
+        setArray(this, "cpu1-down-up-sources", reversals.loadInteractive, 16);
     }
     snprintf(name, sizeof(name), "cpu%u-csw-updates", d);
     setProperty(name, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);

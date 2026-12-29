@@ -773,6 +773,22 @@ static void testInteractiveSources()
     for (unsigned t : {100u, 200u, 300u})
         tr.contextSwitch(0, t, t == 100 ? nullptr : &a, &a);
     CHECK(tr.domainInteractiveFloorKhz(1, 300, &sources) && sources == 1);
+    unsigned cause = governor::Causes;
+    const auto floor = governor::kInteractiveFloorKhz;
+    // Demand tied with the interactive floor must still win. No losing source leaks.
+    tr.cores[0].slot = (300ULL << 12) | 2048 | governor::kSlotOne;
+    CHECK(tr.domainDemandKhz(1, 300, floor, floor, 0, 1, &cause, &sources) == floor);
+    CHECK(cause == governor::Saturated && !sources);
+    tr.cores[0].slot = (300ULL << 12) | 2048;
+    tr.cores[0].fiSlot = tr.cores[0].slot;
+    tr.storageBusy = true;
+    sources = 3;
+    CHECK(tr.domainDemandKhz(1, 300, floor, kPrimeOpps[15], 0, 1, &cause, &sources) ==
+          governor::kInputBoostFloorPrimeKhz);
+    CHECK(cause == governor::Input && !sources);
+    CHECK(tr.domainDemandKhz(1, 300, floor, kPrimeOpps[15], floor, 1, &cause, &sources) == floor);
+    CHECK(cause == governor::Ceiling && !sources);
+    tr.storageBusy = false;
     for (unsigned t : {100u, 300u, 500u, 700u}) {
         tr.contextSwitch(1, t, nullptr, &b);
         if (t < 700) tr.contextSwitch(1, t+100, &b, nullptr);
@@ -1053,6 +1069,7 @@ int main()
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testPrimeReversals();
+    registered_callbacks::testPrimeRunnableHandoff();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     return 0;
 }

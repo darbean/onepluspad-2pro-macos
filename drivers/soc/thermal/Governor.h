@@ -285,7 +285,8 @@ class Tracker {
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
-                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0, bool criticalTask = false)
+                     uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0,
+                     bool criticalTask = false, bool primeNonUI = false)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -305,7 +306,9 @@ class Tracker {
         core.rqFiUtil = fade(core.rqFiUtil, rf);
       }
     }
-    const bool moved = on && on->lastCore && on->lastCore != cpu+1;
+    const bool sameCore = on && on->lastCore == cpu+1;
+    const bool moved = on && on->lastCore && !sameCore;
+    const bool runnable = on && on->stamp && now > on->stamp && now - on->stamp <= onWait;
     if (on) on->lastCore = cpu+1;
     const uint64_t ms = halfLife / 32;
     const unsigned epoch = __atomic_load_n(&adaptive, __ATOMIC_RELAXED);
@@ -395,8 +398,12 @@ class Tracker {
     uint64_t source = 0;
     if (on && floorEligible) {
       if (off) {
-        burst += kHandoffBoost;
-        source = 1;
+        // A runnable NONUI worker resuming on the same Prime core has
+        // contributed queue load. Let prior credit decay across preemption.
+        if (!(epoch && primeNonUI && sameCore && runnable)) {
+          burst += kHandoffBoost;
+          source = 1;
+        }
       } else if (halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
                  (now - core.lastIdleStamp) < (halfLife >> 5)) {
         burst += kRapidWakeBoost;
@@ -420,7 +427,7 @@ class Tracker {
       } else if (now > on->stamp) {
         // The estimate follows a lower load once per sleep, not per preemption (kernel/sched/fair.c dequeue_entity,
         // util_est_update): a thread runnable all the time it was off the core did not sleep.
-        if (now - on->stamp > onWait && on->fiEst > on->fiUtil) {
+        if (!runnable && on->fiEst > on->fiUtil) {
           const uint32_t diff = on->fiEst - on->fiUtil;
           if (diff >= kUtilOne / 100) on->fiEst -= diff >> 2;
         }
@@ -587,8 +594,14 @@ class Tracker {
     if (peak > demandLimit) peak = demandLimit;
     const bool predicted = prediction > peak;
     if (predicted) peak = prediction;
-    const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now, sources);
     const uint32_t boostFloor = boostFloorKhz(domain, now);
+    // Load wins ties with a floor, and input wins ties with the burst.
+    // Only scan the cluster again if an interactive vote can win.
+    uint32_t burstFloor = 0;
+    if (peak < kInteractiveFloorKhz && boostFloor < kInteractiveFloorKhz)
+      burstFloor = domainInteractiveFloorKhz(coreMask, now, sources);
+    else if (sources)
+      *sources = 0;
     const uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     if (cause) *cause = peak > cap || floorKhz > cap ? Ceiling :
