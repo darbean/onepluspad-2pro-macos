@@ -51,6 +51,7 @@ inline const char *adapterDescription(AdapterKind k) {
 
 inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int32_t *v = b.value;
+    if (v[PbmCurrent] == INT32_MIN) return {};
     PowerValues p = {};
     p.percent = (int64_t(v[PbmCapacity]) + 50) / 100;
     p.fullMah = v[PbmFull] / 1000; p.designMah = v[PbmDesign] / 1000;

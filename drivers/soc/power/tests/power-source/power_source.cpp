@@ -40,7 +40,67 @@ static void checkReason(uint64_t expected) {
     assert(nested && nested->bits() == 64 && nested->value() == expected);
 }
 
+static void testPackSamples() {
+    IOService owner;
+    PbmState b = makeBattery(4000000, -1500000, true);
+    uint64_t readAt[PbmFields] = {};
+    constexpr uint64_t t = 3000000021ULL, c = 3000000012ULL;
+    readAt[PbmTemperature] = t;
+    readAt[PbmCurrent] = c;
+    auto check = [&](bool ready, uint64_t temp, uint64_t current) {
+        publishPackSamples(&owner, b, ready, readAt);
+        const auto *heat = dynamic_cast<const OSNumber *>(owner.getProperty("PackThermalSample"));
+        const auto *flow = dynamic_cast<const OSNumber *>(owner.getProperty("PackCurrentSample"));
+        assert(temp ? heat && heat->bits() == 64 && heat->value() == temp : !heat);
+        assert(current ? flow && flow->bits() == 64 && flow->value() == current : !flow);
+    };
+    const uint64_t heat = (t << 16) | 3120, charging = (c << 1) | 1;
+    b.valid &= ~pagani_bm_bit(PbmUsbOnline);
+    assert(!publish(&owner, b, {}, {}, t));
+    check(true, heat, charging);
+    b.valid &= ~pagani_bm_bit(PbmTemperature);
+    check(true, 0, charging);
+    b.valid |= pagani_bm_bit(PbmTemperature);
+    b.valid &= ~pagani_bm_bit(PbmCurrent);
+    check(true, heat, 0);
+    b.valid |= pagani_bm_bit(PbmCurrent) | pagani_bm_bit(PbmUsbOnline);
+    b.value[PbmCurrent] = INT32_MIN;
+    assert(!publish(&owner, b, {}, {}, t));
+    const auto p = mapPower(b, {}, {}, t);
+    assert(!p.valid && !p.charging && !p.amperageMa && !p.batteryPowerMw);
+    check(true, heat, 0);
+    b.value[PbmCurrent] = 0;
+    readAt[PbmCurrent] = t + 1;
+    check(true, heat, (t + 1) << 1);
+    b.value[PbmCurrent] = 1500000;
+    check(true, heat, (t + 1) << 1);
+    b.value[PbmTemperature] = 0;
+    check(true, 0, (t + 1) << 1);
+    b.value[PbmTemperature] = 7001;
+    check(true, 0, (t + 1) << 1);
+    b.value[PbmTemperature] = 7000;
+    readAt[PbmCurrent] = 0;
+    check(true, (t << 16) | 7000, 0);
+    readAt[PbmTemperature] = 0;
+    readAt[PbmCurrent] = c;
+    check(true, 0, c << 1);
+    readAt[PbmTemperature] = t;
+    b.value[PbmPresent] = 2;
+    check(true, 0, 0);
+    b.value[PbmPresent] = 0;
+    check(true, 0, 0);
+    b.value[PbmPresent] = 1;
+    b.valid &= ~pagani_bm_bit(PbmPresent);
+    check(true, 0, 0);
+    b.valid |= pagani_bm_bit(PbmPresent);
+    check(true, (t << 16) | 7000, c << 1);
+    check(false, 0, 0);
+    b = {};
+    check(true, 0, 0);
+}
+
 int main() {
+    testPackSamples();
     IOService owner;
     Sm8750ChargeContract contract = {};
     ChargeView view;
