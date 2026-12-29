@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
 #include "GpuDesk.h"
+#include "A830Governor.h"
 #include "ErhaiGpuInputs.h"
 #include "A830Suspend.h"
 #include "Adreno830OppMax.h"
 #include "../../thermal/ThermalEnvelope.h"
+
+extern "C" uint64_t erhai_gpu_activity();
+extern "C" void erhai_gpu_set_policy(unsigned);
+extern "C" uint32_t erhai_gpu_feedback(uint32_t *,uint64_t *,bool *,uint64_t *);
 
 static const Adreno830Level bins[][16] = {SM8750_GPU_BIN0_LEVELS, SM8750_GPU_BIN1_LEVELS,
     SM8750_GPU_BIN2_LEVELS, SM8750_GPU_BIN3_LEVELS, SM8750_GPU_BIN4_LEVELS, SM8750_GPU_BIN5_LEVELS};
@@ -13,16 +18,17 @@ static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, 
 static uint32_t temperature = 450;
 static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 
-static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
+static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c,
+                     const A830PowerEnv &env=gPowerEnv, A830PowerConfig pc={})
 {
     resetAll();
-    CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
-    CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+    CHECK(power.init(pc,gIo,env,gPowerOps)==kIOReturnSuccess);
+    CHECK(recovery.init(A830RecoveryConfig{},gIo,env,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
     power.start(c.initialLevel,c.initialBus);
     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
     static const Sm8750TsensIo sensors={nullptr,tsens};
     temperature=450;
-    CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+    CHECK(dcvs.init(c,table,gIo,env,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
     CHECK(dcvs.start()==kIOReturnSuccess);
 }
 
@@ -175,7 +181,7 @@ static void testIdleRace()
     gHw.readHook=[&](uint8_t window,uint32_t offset,uint32_t *) {
         if(window==A830PowerWinGmu && offset==M(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_0) && gEnv.wakes==0) {
             const uint64_t now=gEnv.now;
-            gEnv.now-=65000000;g.dcvs.noteSubmit();gEnv.now=now;   // its time is not stored yet
+            gEnv.now-=65000000;g.dcvs.noteSubmit();gEnv.now=now;   // delayed submission already older than idleMs
             gHw.readHook=nullptr;
         }
         return false;
@@ -183,6 +189,22 @@ static void testIdleRace()
     gEnv.now+=20000000;
     CHECK(g.dcvs.serviceTick(gEnv.now)<=gEnv.now+1000000 && g.dcvs.isIdle());
     gEnv.now+=1000000;
+    g.dcvs.serviceTick(gEnv.now);
+    CHECK(!g.dcvs.isIdle());
+}
+
+static void testOutOfOrderSubmit()
+{
+    GovernedDesk g;
+    g.dcvs.noteSubmit();
+    g.dcvs.serviceTick(gEnv.now);
+    gEnv.now+=90000000;
+    g.dcvs.noteSubmit();
+    const auto bursts=g.dcvs.stats().burstStarts;
+    gEnv.now-=80000000;  // an earlier producer finishes after the new one
+    g.dcvs.noteSubmit();
+    CHECK(g.dcvs.stats().burstStarts==bursts);
+    gEnv.now+=100000000;
     g.dcvs.serviceTick(gEnv.now);
     CHECK(!g.dcvs.isIdle());
 }
@@ -396,6 +418,19 @@ static void testInputPrewakeAndBoost()
     CHECK(next>=gEnv.now+500*Ms);
 
     // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
+    uint32_t misses;
+    uint64_t quiet,times;
+    bool reachable;
+    erhai_gpu_set_policy(2);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+    const auto adaptiveWakes=gEnv.wakes;
+    sm8750_gpu_input_boost();
+    CHECK(gEnv.wakes==adaptiveWakes);
+    gEnv.now+=Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(power.phase()==A830PowerSlumber);
+    erhai_gpu_set_policy(0);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
     const uint32_t wakesSlumber=gEnv.wakes;
     sm8750_gpu_input_boost();
     CHECK(gEnv.wakes==wakesSlumber+1);
@@ -409,10 +444,531 @@ static void testInputPrewakeAndBoost()
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.khz(dcvs.level())==525000);
     adreno830_dcvs_set_ceiling(0);
+    erhai_gpu_activity();
+    erhai_gpu_set_policy(2);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+    dcvs.noteSubmit();
+    dcvs.noteSubmit();
+    dcvs.noteFrame(gEnv.now,gEnv.now+Ms,gEnv.now+2*Ms,3*Ms);
+    CHECK(erhai_gpu_activity()==((1ULL<<32)|2ULL));
+    CHECK(!erhai_gpu_activity());
+    erhai_gpu_set_policy(0);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+}
+
+static void testDeadlineProbe()
+{
+    constexpr uint64_t Ms=1000000ull;
+    for(unsigned policy=0;policy<=4;++policy) {
+        GovernedDesk g;
+        uint32_t misses;
+        uint64_t quiet,times;
+        bool reachable;
+        erhai_gpu_set_policy(policy);
+        erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+        erhai_gpu_activity();
+        const auto wakes=gEnv.wakes;
+        gQueues.lowSent=1;
+        g.dcvs.noteSubmit();
+        CHECK(gEnv.wakes==wakes);
+        CHECK(erhai_gpu_activity()==(policy>=2?1ULL:0ULL));
+        gQueues.highSent=1;
+        g.dcvs.noteSubmit();
+        g.dcvs.noteSubmit();
+        CHECK(gEnv.wakes==wakes+(policy>=3?1u:0u));
+        CHECK(gOps.count("queues")==(policy>=3?2u:0u)); // Low, first High, no second scan while armed.
+        CHECK(erhai_gpu_activity()==(policy>=2?2ULL:0ULL));
+
+        // A late frame spanning a clock vote needs the clock history.
+        const auto since=gEnv.now;
+        const auto initial=g.dcvs.level();
+        gEnv.now+=4*Ms;
+        g.dcvs.requestBoost(734000,20);
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.dcvs.level()!=initial);
+        gEnv.now+=6*Ms;
+        g.dcvs.noteFrame(since,gEnv.now,since+8*Ms,8*Ms);
+        erhai_gpu_set_policy(0);
+        erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+        CHECK(misses==(policy>=3?1u:0u));
+        erhai_gpu_activity();
+    }
+
+    A830ClockHistory history;
+    history.record(0,160000);
+    history.record(4*Ms,342000);
+    history.record(8*Ms,734000);
+    CHECK(history.average(2*Ms,6*Ms)==251000);
+    CHECK(history.average(0,10*Ms)==347600);
+    CHECK(history.average(4*Ms,8*Ms)==342000);
+    CHECK(!history.average(8*Ms,8*Ms));
+    for(unsigned i=1;i<=16;++i)history.record((8+i)*Ms,525000);
+    CHECK(!history.average(0,25*Ms));
+    CHECK(history.average(10*Ms,25*Ms)==525000);
+
+    // Switching alone is not work on either ring. Low completions cannot
+    // reset a stalled desktop deadline, even when High wraps through zero.
+    A830QueueProgress queues{12,12,3,5};
+    CHECK(!queues.desktop() && queues.compute());
+    queues.lowDone=5;
+    CHECK(!queues.desktop() && !queues.compute());
+    queues={UINT32_MAX,1,6,9};
+    A830Burst shifted;
+    shifted.observe(Ms,10,12,8*Ms,0,false);
+    CHECK(shifted.nextProbe(0,8*Ms)==5*Ms);
+    shifted.observe(5*Ms,10,12,8*Ms,950,true);
+    CHECK(shifted.boost);
+    CHECK(shifted.nextProbe(5*Ms,8*Ms)==9*Ms);
+    shifted.observe(6*Ms,11,12,8*Ms,950,false);
+    CHECK(!shifted.boost && shifted.nextProbe(5*Ms,8*Ms)==10*Ms);
+
+    A830Burst stalled;
+    CHECK(queues.desktop());
+    stalled.observe(0,queues.highDone,queues.highSent,8*Ms,950,true);
+    ++queues.lowDone;
+    stalled.observe(4*Ms,queues.highDone,queues.highSent,8*Ms,950,true);
+    CHECK(stalled.boost);
+    queues.highDone=1;
+    CHECK(!queues.desktop() && queues.compute());
+
+    A830Burst b;
+    b.observe(0,4,5,8*Ms,1000,true);
+    b.observe(4*Ms,4,5,8*Ms,1000,true);
+    CHECK(!b.boost); // one job, still within the refresh
+    b.observe(5*Ms,4,6,8*Ms,200,true);
+    CHECK(!b.boost); // queued but not busy
+    b.observe(6*Ms,4,6,8*Ms,950,true);
+    CHECK(b.boost);
+    b.observe(7*Ms,5,6,8*Ms,950,false);
+    CHECK(!b.boost);
+    b.observe(15*Ms,5,6,8*Ms,950,true);
+    CHECK(b.boost);
+    b.observe(16*Ms,6,6,8*Ms,950,false);
+    CHECK(!b.pending && !b.boost);
+}
+
+static void testProbeRearm()
+{
+    constexpr uint64_t Ms=1000000ull;
+    for(unsigned policy:{3u,4u}) {
+        GovernedDesk g;
+        uint32_t misses;
+        uint64_t quiet,times;
+        bool reachable;
+        erhai_gpu_set_policy(policy);
+        erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+        gQueues={UINT32_MAX,0,0,0};
+        g.dcvs.noteSubmit();
+        const auto next=g.dcvs.serviceTick(gEnv.now);
+        CHECK(next==gEnv.now+8*Ms); // Half of the initial 16 ms window.
+        const auto reads=gOps.count("queues"),wakes=gEnv.wakes;
+        ++gQueues.highDone;
+        ++gQueues.highSent;
+        g.dcvs.noteSubmit();
+        CHECK(gOps.count("queues")==reads && gEnv.wakes==wakes);
+
+        bool submitted=false;
+        const auto submitDuringScan=[&](const std::string &op) {
+            if(op!="queues" || submitted)return;
+            submitted=true;
+            ++gQueues.highSent;
+            g.dcvs.noteSubmit();
+        };
+        // An empty snapshot racing a new High submission must not lose the wake.
+        ++gQueues.highDone;
+        gOps.during=submitDuringScan;
+        gEnv.now=next;
+        const auto retry=g.dcvs.serviceTick(gEnv.now);
+        gOps.during=nullptr;
+        CHECK(submitted && gEnv.wakes==wakes+1 && retry<=gEnv.now+Ms);
+        CHECK(gOps.count("queues")==reads+2);
+
+        // After recovery two submitters may see the probe disarmed. Only one wins.
+        gQueues={};
+        g.recovery.report(A830FaultHfi,0);
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.recovery.stats().recoveries==1);
+        const auto after=gEnv.wakes;
+        submitted=false;
+        gOps.during=submitDuringScan;
+        ++gQueues.highSent;
+        g.dcvs.noteSubmit();
+        gOps.during=nullptr;
+        CHECK(submitted && gEnv.wakes==after+1);
+
+        // Idle wakes are independent even if the first submission already armed the probe.
+        gQueues={};
+        gEnv.now+=80*Ms;
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.dcvs.isIdle());
+        const auto idleWakes=gEnv.wakes;
+        ++gQueues.highSent;
+        g.dcvs.noteSubmit();
+        g.dcvs.noteSubmit();
+        CHECK(gEnv.wakes==idleWakes+2);
+        erhai_gpu_set_policy(0);
+        erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+        erhai_gpu_activity();
+    }
+}
+
+static void gpuPolicy(unsigned mode)
+{
+    uint32_t misses;
+    uint64_t quiet,times;
+    bool reachable;
+    erhai_gpu_set_policy(mode);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+}
+
+static void testServiceWakes()
+{
+    // Like assert_wait_deadline, the channel accepts a wake only after registration.
+    struct Channel {
+        A830PowerEnv env=gPowerEnv;
+        Adreno830ServiceEvent service;
+        const void *registered=nullptr;
+        std::function<void()> beforeRegister,afterCheck;
+    } channel;
+    auto &env=channel.env;
+    env.context=&channel;
+    env.wake=[](void *p) {
+        auto &c=*static_cast<Channel *>(p);
+        ++gEnv.wakes;
+        c.service.wake(c.env);
+    };
+    env.wakeEvent=[](void *p,const void *event) {
+        auto &c=*static_cast<Channel *>(p);
+        if(c.registered==event)c.registered=nullptr;
+    };
+    env.waitEvent=[](void *p,const void *event,bool (*ready)(void *),void *arg,uint64_t deadline) {
+        auto &c=*static_cast<Channel *>(p);
+        if(c.beforeRegister)c.beforeRegister();
+        c.registered=event;
+        if(!ready(arg)) {
+            if(c.afterCheck)c.afterCheck();
+            if(c.registered)gEnv.now=deadline;
+        }
+        c.registered=nullptr;
+    };
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig config;
+    config.acd=true;
+    initBin2(power,recovery,dcvs,config,env);
+    const uint64_t start=gEnv.now,period=1000000000ull/144;
+    const auto normal=dcvs.serviceTick(start);
+    gpuPolicy(3);
+    channel.service.wait(env,normal);
+    CHECK(gEnv.now==start);
+    dcvs.noteFrame(start,start,start,period);
+    channel.beforeRegister=[&] {++gQueues.highSent;dcvs.noteSubmit();};
+    channel.service.wait(env,dcvs.serviceTick(start));
+    CHECK(gQueues.highSent==1 && gEnv.now==start);
+    channel.beforeRegister=nullptr;
+    const auto probe=dcvs.serviceTick(start);
+    CHECK(probe==start+period/2);
+
+    for(unsigned off:{0u,2u}) {
+        const auto before=gEnv.wakes;
+        gpuPolicy(off);
+        CHECK(gEnv.wakes==before+1);
+        gpuPolicy(3);
+        CHECK(gEnv.wakes==before+2);
+        gpuPolicy(4);
+        dcvs.noteInput();
+        CHECK(gEnv.wakes==before+2);
+        ++gQueues.highSent;
+        dcvs.noteSubmit();
+        CHECK(gEnv.wakes==before+3);
+        channel.service.wait(env,probe);
+        CHECK(gEnv.now==start);
+    }
+
+    // The old queue snapshot can re-arm after both transitions. Its deadline must not delay the fresh scan.
+    gOps.during=[&](const std::string &op) {
+        if(op=="queues") {gQueues={};gpuPolicy(0);gpuPolicy(3);}
+    };
+    const auto stale=dcvs.serviceTick(start);
+    gOps.during=nullptr;
+    channel.service.wait(env,stale);
+    CHECK(gEnv.now==start && dcvs.serviceTick(start)==normal);
+
+    channel.afterCheck=[] {adreno830_dcvs_set_ceiling(342000);};
+    channel.service.wait(env,normal);
+    channel.afterCheck=nullptr;
+    dcvs.serviceTick(start);
+    CHECK(gEnv.now==start && dcvs.khz(dcvs.ceiling())==342000);
+    channel.beforeRegister=[&] {recovery.report(A830FaultHfi,0);};
+    channel.service.wait(env,normal);
+    channel.beforeRegister=nullptr;
+    CHECK(gEnv.now==start && recovery.pending());
+    const auto next=dcvs.serviceTick(start);
+    CHECK(recovery.stats().recoveries==1 && power.phase()==A830PowerActive);
+    channel.service.wait(env,next);
+    CHECK(gEnv.now==next);
+    adreno830_dcvs_set_ceiling(0);
+    gpuPolicy(0);
+    erhai_gpu_activity();
+}
+
+static void testAdaptiveScreenWake()
+{
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830PowerConfig pc;
+    pc.screenSlumber=A830SlumberCxKeep;
+    initBin2(power,recovery,dcvs,{},gPowerEnv,pc);
+    gpuPolicy(3);
+    for(unsigned off:{1u,0u}) {
+        const auto before=gEnv.wakes;
+        pagani_screen_state=off;
+        dcvs.noteInput();
+        dcvs.serviceTick(gEnv.now);
+        CHECK(gEnv.wakes==before+1 && power.screenOff()==bool(off));
+    }
+    gpuPolicy(0);
+}
+
+static void testQuietRelease()
+{
+    A830Governor frames;
+    CHECK(!frames.frame(600000,600000,100,190,150,100));
+    frames.window(200,600000,150,true);
+    for (unsigned start=200;start<=300;start+=100) {
+        frames.frame(600000,600000,start,start+10,start+100,100);
+        frames.window(start+100,600000,150,true);
+    }
+    CHECK(frames.khz()==120000);
+    CHECK(frames.frame(300000,600000,400,480,450,100));
+    CHECK(!frames.frame(300000,600000,500,590,520,100));
+    A830Governor compute;
+    compute.window(0,600000,950,true,true);
+    compute.window(1,600000,150,true,true);
+    compute.window(2,600000,150,true,true);
+    CHECK(compute.khz()==760000);
+    compute.window(3,600000,150,true,true);
+    CHECK(compute.khz()==120000);
+
+    A830Governor stock, trial;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned busy = i ? 150 : 950;
+        stock.window(i, 600000, busy);
+        trial.window(i, 600000, busy, true);
+        if (i < 2) CHECK(trial.khz() == 760000);
+    }
+    CHECK(stock.khz() == 1200000);
+    CHECK(trial.khz() == 120000);
+    trial.window(3, 600000, 950, true);
+    CHECK(trial.khz() == 760000);
+    trial.pause(true);
+    stock.pause();
+    CHECK(trial.khz() == A830Governor::ResumeKhz && stock.khz() == 2400000);
+    trial.window(4, 525000, 900, true);
+    CHECK(trial.khz() == 630000);
+    trial.window(5, 630000, 1000, true);
+    CHECK(trial.khz() == 1120000);
+    unsigned cause=0;
+    trial.khz(&cause);
+    CHECK(cause == A830Governor::Sustained);
+    trial.window(6, 840000, 1000, true);
+    CHECK(trial.khz() >= 1100000);
+    A830Governor easing;
+    easing.window(0,600000,950,true);
+    easing.window(1,600000,600,true);
+    easing.window(2,600000,600,true);
+    CHECK(easing.khz()==760000);
+    uint32_t newestWork,newestFrame;
+    easing.windowVotes(newestWork,newestFrame);
+    CHECK(newestWork==480000 && !newestFrame && easing.khz()>newestWork);
+    easing.window(3,600000,600,true);
+    CHECK(easing.khz()==480000);
+    easing.windowVotes(newestWork,newestFrame);
+    CHECK(easing.khz()==newestWork && !newestFrame);
+    easing.window(4,600000,900,true);
+    CHECK(easing.khz()==720000);
+    // Two on-time display windows can shed a burst. A recoverable miss
+    // followed by an on-time frame in the same window must block release.
+    for(unsigned miss=0;miss<2;++miss) {
+        A830Governor display;
+        display.window(0,900000,950,true);
+        if(miss)display.frame(900000,1100000,10,105,100,100);
+        display.frame(900000,1100000,120,160,210,100);
+        display.window(220,900000,600,true);
+        CHECK(display.windowRecoverable()==bool(miss));
+        CHECK(display.windowVotes(newestWork,newestFrame)==bool(miss));
+        display.frame(900000,1100000,230,270,320,100);
+        display.window(330,900000,600,true);
+        CHECK(display.khz()==(miss?1140000u:720000u));
+    }
+    // A later on-time frame must not erase a recoverable miss even if
+    // the window clock has already risen above the original frame vote.
+    for(unsigned scenario=0;scenario<3;++scenario) {
+        A830Governor g;
+        g.window(0,900000,950,true);
+        const unsigned ran=scenario==2?600000:900000;
+        const unsigned top=scenario==0?900000:1100000;
+        const unsigned due=scenario==1?60:100;
+        CHECK(g.frame(ran,top,10,105,due,100)==(scenario==2));
+        g.frame(900000,top,120,160,210,100);
+        g.window(220,900000,600,true);
+        CHECK(g.windowVotes(newestWork,newestFrame) && newestFrame<900000);
+        CHECK(g.windowRecoverable()==(scenario==2));
+        g.frame(900000,top,230,270,320,100);
+        g.window(330,900000,600,true);
+        CHECK(!g.windowRecoverable());
+        CHECK(g.khz()==(scenario==2?1140000u:720000u));
+    }
+    // A late streak can outlive the only miss a faster clock could fix.
+    A830Governor streak;
+    streak.window(0,900000,950,true);
+    CHECK(streak.frame(600000,1100000,10,105,100,100));
+    streak.window(110,900000,600,true);
+    CHECK(streak.windowRecoverable());
+    CHECK(!streak.frame(900000,900000,120,215,210,100));
+    streak.window(220,900000,600,true);
+    CHECK(!streak.windowRecoverable() && streak.khz()==1140000);
+    streak.frame(900000,900000,230,270,320,100);
+    streak.window(330,900000,600,true);
+    CHECK(streak.khz()==720000);
+    A830Governor staleFrame;
+    staleFrame.frame(900000,1100000,10,105,110,100);
+    staleFrame.window(115,900000,600,true);
+    CHECK(staleFrame.khz()==940500);
+    for(unsigned i=1;i<=2;++i) {
+        staleFrame.frame(900000,1100000,i*100+20,i*100+60,i*100+110,100);
+        staleFrame.window(i*100+115,900000,600,true);
+    }
+    CHECK(staleFrame.khz()==720000);
+    A830Governor sustained;
+    sustained.window(0,900000,1000,true);
+    sustained.window(1,900000,1000,true);
+    for(unsigned i=1;i<=2;++i) {
+        sustained.frame(900000,1100000,i*100,i*100+40,i*100+90,100);
+        sustained.window(i*100+95,900000,600,true);
+    }
+    CHECK(sustained.khz()==1600000);
+    A830Governor burst;
+    burst.window(0,900000,1000,true);
+    burst.window(1,900000,1000,true);
+    burst.window(2,900000,150,true);
+    burst.window(3,900000,150,true);
+    CHECK(burst.khz()==1600000);
+    burst.window(4,900000,150,true);
+    CHECK(burst.khz()==180000);
+    A830Governor grid;
+    grid.frame(525000,1100000,10,20,90,100);
+    grid.window(100,525000,100,true);
+    CHECK(!grid.frame(525000,1100000,200,230,210,100));
+    grid.window(240,525000,100,true);
+    // 10 ns is unreachable. A phase change to 100 ns would ask for
+    // more than the existing 110 ns budget.
+    CHECK(grid.khz() == 157499);
+    A830Governor light;
+    // First deadline impossible, but the next refresh yields a high request.
+    CHECK(!light.frame(300000, 1100000, 100, 300, 120, 100));
+    light.window(310, 300000, 150, true);
+    CHECK(light.khz() == 330000);
+    CHECK(light.frame(300000, 1100000, 320, 400, 360, 100));
+    // The unreachable 825 MHz vote must not inherit the 660 MHz vote's
+    // urgency, even with an on-time third frame resetting the late streak.
+    CHECK(!light.frame(300000, 1100000, 410, 710, 430, 100));
+    CHECK(!light.frame(300000, 1100000, 720, 730, 790, 100));
+    light.window(800, 300000, 150, true);
+    CHECK(light.khz() == 660000);
+}
+
+static void testJointWorkTargets()
+{
+    constexpr uint64_t base=1000000000ULL;
+    for(bool adaptive:{false,true}) {
+        A830Governor g;
+        g.shown(base);
+        g.shown(base-1); // An old completion on a different display.
+        g.window(base+A830Governor::AloneNs,400000,450,adaptive);
+        CHECK(g.khz()==240000);
+        g.window(base+A830Governor::AloneNs+1,400000,450,adaptive);
+        CHECK(g.khz()==400000);
+        for(unsigned busy:{900u,900u,1000u}) {
+            g.window(base+80000000,400000,busy,adaptive);
+            CHECK(g.khz()==800000); // Work already gets the full gain without frames.
+        }
+        g.resetPolicy();
+        g.shown(base+85000000);
+        g.window(base+86000000,400000,900,adaptive);
+        CHECK(g.khz()==(adaptive?480000u:800000u));
+        g.window(base+87000000,400000,900,adaptive);
+        CHECK(g.khz()==(adaptive?576000u:800000u));
+        g.resetPolicy();
+        g.window(base+88000000,400000,150,false);
+        CHECK(g.khz()==80000);
+    }
+    // Mixed-clock frames still build cadence. One UI frame costs two
+    // slow-frame credits. Relax the next sparse deadline exactly once.
+    A830Governor video;
+    video.window(1,300000,400,true);
+    for(unsigned i=1;i<=11;++i)CHECK(!video.frame(0,1100000,i*200,i*200+80,i*200+40,100));
+    CHECK(video.frame(300000,1100000,2300,2380,2340,100));
+    CHECK(!video.frame(300000,1100000,2500,2580,2540,100));
+    video.window(2600,300000,950,true);
+    CHECK(video.frame(300000,1100000,2700,2780,2740,100));
+}
+
+static void testRecoveryClockHistory()
+{
+    constexpr uint64_t Ms=1000000;
+    GovernedDesk g;
+    gpuPolicy(3);
+    g.dcvs.serviceTick(gEnv.now);
+    gEnv.now+=2*Ms;
+    g.power.lock();
+    CHECK(g.power.beginRecovery()==kIOReturnSuccess);
+    // Even recovery at the same clock ends the previous history interval.
+    g.power.endRecovery(true,g.power.votedLevel(),g.power.votedBus());
+    g.power.unlock();
+    const uint64_t start=gEnv.now;
+    CHECK(g.power.activeSince()==start);
+    uint32_t misses;
+    uint64_t quiet,times;
+    bool reachable;
+    gEnv.now+=2*Ms;
+    g.dcvs.noteFrame(start,gEnv.now,start+Ms,Ms);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+    CHECK(!misses); // no reliable frequency until service sees the restart
+    g.dcvs.serviceTick(gEnv.now);
+    gEnv.now+=2*Ms;
+    g.dcvs.noteFrame(start+2*Ms,gEnv.now,start+3*Ms,Ms);
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+    CHECK(misses==1);
+    gpuPolicy(0);
+}
+
+static void testFeedbackDoesNotChangePolicy()
+{
+    GovernedDesk g;
+    gpuPolicy(3);
+    erhai_gpu_activity();
+    const auto before=gEnv.wakes;
+    uint32_t misses;
+    uint64_t quiet,times;
+    bool reachable;
+    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+    g.dcvs.noteFrame(1,2,0,0);
+    g.dcvs.noteInput();
+    CHECK(!erhai_gpu_activity() && gEnv.wakes==before);
+    g.dcvs.noteSubmit();
+    CHECK(erhai_gpu_activity()==1);
+    gpuPolicy(0);
 }
 
 int main()
 {
+    testJointWorkTargets();
+    testFeedbackDoesNotChangePolicy();
+    testRecoveryClockHistory();
+    testDeadlineProbe();
+    testProbeRearm();
+    testServiceWakes();
+    testAdaptiveScreenWake();
+    testQuietRelease();
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();
@@ -423,6 +979,7 @@ int main()
     testDisplayedFrames();
     testIdleAndResume();
     testIdleRace();
+    testOutOfOrderSubmit();
     testInputPrewakeAndBoost();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "

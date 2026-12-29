@@ -155,7 +155,7 @@ struct Adreno830Device {
     A830Dcvs dcvs;
     Sm8750TsensIo tsens_io;
     void *power_mutex;
-    char power_event;
+    Adreno830ServiceEvent power_event;
     bool power_bound;
 };
 
@@ -857,16 +857,11 @@ void envSleepUs(void *,uint32_t us) {os().sleep_us(us);}
 void envDelayUs(void *,uint32_t us) {os().delay_us(us);}
 void envLock(void *) {os().mutex_lock(g830.power_mutex);}
 void envUnlock(void *) {os().mutex_unlock(g830.power_mutex);}
-void envWait(void *,uint64_t deadline_ns)
-{
-    const uint64_t now=nowUs()*1000;
-    const uint64_t us=deadline_ns>now?(deadline_ns-now+999)/1000:1;
-    os().wait(&g830.power_event,uint32_t(us>4000000000ull?4000000000ull:us));
-}
-void envWake(void *) {os().wake(&g830.power_event);}
+void envWait(void *,uint64_t deadline_ns) {g830.power_event.wait(g830.power_env,deadline_ns);}
+void envWake(void *) {g830.power_event.wake(g830.power_env);}
 void envWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_ns)
 {
-    os().wait_until(event,ready,argument,deadline_ns/1000);
+    os().wait_until(event,ready,argument,deadline_ns/1000+(deadline_ns%1000!=0));
 }
 void envWakeEvent(void *,const void *event) {os().wake(event);}
 IOReturn envStartThread(void *,void (*body)(void *),void *argument)
@@ -2260,6 +2255,13 @@ void dcvsPollFaults(void *)
     if(g830.rings.failed())gpuRingFailed(nullptr);
     else if(g830.rings.overdue(GpuNow()))g830.recovery.report(A830FaultWatchdog,g830.rings.current());
 }
+A830QueueProgress dcvsQueues(void *)
+{
+    const auto work=g830.gpu.queueWork();
+    unsigned apps=0;
+    for(unsigned ring=1;ring<A830Rings::Count;++ring)apps+=work.pending[ring];
+    return {work.retired,work.retired+work.pending[A830Rings::Desktop],0,apps};
+}
 void dcvsEverySecond(void *)
 {
     g830.gpu.tick();
@@ -2284,7 +2286,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.idleWindowMs=gIdle.windowMs;
     gSlumbers={};
     hostVotesToNeeds();
-    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsEverySecond};
+    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsQueues,dcvsEverySecond};
     d->tsens_io={nullptr,tsensRead};
     IOReturn r=d->dcvs.init(config,table,d->power_win,d->power_env,ops,&d->power_state,&d->recovery,
                             mapped(A830WinTsensTm)?&d->tsens_io:nullptr);

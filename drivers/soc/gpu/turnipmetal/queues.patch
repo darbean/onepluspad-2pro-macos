@@ -1,0 +1,213 @@
+diff --git a/kernel/GpuDevice.cpp b/kernel/GpuDevice.cpp
+index 6a2f4c9..4bbe574 100644
+--- a/kernel/GpuDevice.cpp
++++ b/kernel/GpuDevice.cpp
+@@ -178,6 +178,7 @@ IOReturn GpuDevice::createQueue(GpuConnection *c,GpuQueueCreated *out)
+         delete t;
+         return status;
+     }
++    t->queueIdentity=out->handle;
+     out->fault_slot=uint32_t(fault);
+     c->slots.store(out->fault_slot,0);
+     GpuHeld completion(scheduler_.completion());
+@@ -356,10 +357,27 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
+     GpuJob *marked=nullptr;
+     jobs.add(released);
+     while(GpuJob *job=jobs.pop()) {
+-        if((job->held_by=missing(job))) {job->held_by->held.add(job);continue;}
++        if((job->held_by=missing(job))) {
++            if(job->owner->render_server && !job->blockedAt)job->blockedAt=GpuNow();
++            job->held_by->held.add(job);
++            continue;
++        }
+         if(!job->skipped) {
++            if(job->surfaces && config_.rings->tracingJobs()) {
++                if(!++traceJob_)++traceJob_;
++                job->traceId=traceJob_;
++            }
+             for(unsigned i=0;i<job->surfaces;++i) {
+                 GpuSurface *s=job->surface()[i];
++                // Snapshot the predecessor here, even if it has already retired. A later writer
++                // may replace it before the desktop job reaches its ring. No surface is retained.
++                if(job->traceId && job->owner->render_server && i>=job->writes) {
++                    if(!s->traceId) {
++                        if(!++traceSurface_)++traceSurface_;
++                        s->traceId=traceSurface_;
++                    }
++                    config_.rings->sourceSurface(job->traceId,s->traceId,s->traceWriter);
++                }
+                 if(s->written.timeline && s->written.timeline->reached()<s->written.value) {
+                     job->wait()[i]=s->written;
+                     s->written.timeline->retain();
+@@ -367,6 +385,7 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
+                 if(s->pages!=GpuSurfacePages::Wired) {++job->cold;askLocked(s,job->owner->render_server);}
+             }
+             for(unsigned i=0;i<job->writes;++i) {
++                job->surface()[i]->traceWriter=job->traceId;
+                 GpuMoment &written=job->surface()[i]->written;
+                 job->queue->retain();
+                 if(written.timeline)written.timeline->release();
+diff --git a/kernel/GpuDevice.h b/kernel/GpuDevice.h
+index 07d1a98..4f9702e 100644
+--- a/kernel/GpuDevice.h
++++ b/kernel/GpuDevice.h
+@@ -63,6 +63,7 @@ struct GpuSurface {
+     uint32_t idle_since=0;                             /* the tick its last job ended in */
+     uint64_t asked=0;                                  /* when its pages were asked for */
+     GpuSurface *next_asked=nullptr;
++    uint32_t traceId=0,traceWriter=0;                   /* accessed only under the line-up lock */
+     GpuMoment written;                                 /* the newest write in the line, by any process */
+     GpuSurface *next=nullptr;
+ };
+@@ -138,6 +139,9 @@ public:
+     void retired();
+     /* About once a second: surfaces nothing used since the last tick give their pages back, a lost interrupt is made good, and a job that
+      * never ends is found. */
++    GpuScheduler::Work queueWork() {
++        return __atomic_load_n(&started_,__ATOMIC_ACQUIRE)?scheduler_.work():GpuScheduler::Work{};
++    }
+     void tick();
+ 
+     /* A recovery, in this order; the GPU stops between halt and rewind. */
+@@ -163,6 +167,7 @@ private:
+     GpuScheduler scheduler_;
+     GpuCall *sweeper_=nullptr,*worker_=nullptr,*binder_=nullptr;
+     GpuConnection *connections_=nullptr;
++    uint32_t traceJob_=0,traceSurface_=0;
+     GpuSurface *surfaces_=nullptr;
+     GpuSurface *asked_=nullptr,**asked_last_=&asked_;  /* in the order they were asked for */
+     GpuTimes submits_,arrivals_;                       /* of a submission's call; from asking for a surface's pages until they are the GPU's */
+diff --git a/kernel/GpuHardware.h b/kernel/GpuHardware.h
+index 2a0f45d..a85da29 100644
+--- a/kernel/GpuHardware.h
++++ b/kernel/GpuHardware.h
+@@ -13,12 +13,17 @@ enum : size_t {GpuMaxIbs=(GpuMaxInput-sizeof(GpuSubmit))/sizeof(GpuIb)};
+ /* The rings the command processor takes jobs from, and which of them it is on. A ring runs its jobs one after another, the caches flushed
+  * between them. Desktop has the render server's: the GPU leaves any other ring for it, in the middle of a job too, and leaves it only
+  * between jobs. The others take turns by the time that the program each of them has got so far. */
++struct GpuJob;
+ class GpuRings {
+ public:
+     enum : unsigned {Desktop,Count=4};
+     /* The next job of the ring, its number in seq. It runs with the state of the context, a program's own, and without IBs it is only the
+      * number. kIOReturnBusy: the ring is full for now. One thread at a time, the GPU held awake. */
+     virtual IOReturn submit(unsigned ring,uint32_t context,const GpuIb *ibs,unsigned count,uint32_t *seq)=0;
++    // Match the GPU's actual ring sequence to its owner without changing the GPU ABI.
++    virtual bool tracingJobs() const {return false;}
++    virtual void sourceSurface(uint32_t, uint32_t, uint32_t) {}
++    virtual void submittedJob(unsigned, const GpuJob &) {}
+     /* Any context: the number of the newest job of the ring that is done, everything it wrote being in memory. Numbers only grow, and wrap. */
+     virtual uint32_t completed(unsigned ring) const=0;
+     /* Any context, after every submission and every interrupt, and by whoever waits, should an interrupt get lost: has the GPU go to another
+diff --git a/kernel/GpuScheduler.cpp b/kernel/GpuScheduler.cpp
+index 370b59d..007c455 100644
+--- a/kernel/GpuScheduler.cpp
++++ b/kernel/GpuScheduler.cpp
+@@ -23,6 +23,7 @@ unsigned GpuScheduler::ringFor(GpuJob *job) const
+     };
+     bool all=met({job->queue,job->value-1});
+     for(unsigned i=0;i<job->waitCount();++i)all&=met(job->wait()[i]);
++    if(!all && job->desktop && !job->blockedAt)job->blockedAt=GpuNow();
+     return all?ring:unsigned(NotYet);
+ }
+ 
+@@ -39,6 +40,8 @@ IOReturn GpuScheduler::emit(GpuJob *job,unsigned on)
+ {
+     const IOReturn status=rings_->submit(on,job->context,job->ib(),job->skipped?0:job->ibs,&job->seq);
+     if(status)return status;
++    rings_->submittedJob(on,*job);
++    job->blockedAt=0;
+     job->queue->promised[on]=job->value;
+     for(unsigned i=0;i<job->signals;++i) {
+         const GpuMoment &moment=job->signal()[i];
+@@ -96,6 +99,7 @@ void GpuScheduler::finish(GpuJob *job,unsigned ring)
+ {
+     if(rings_->used(ring)>used(job))__atomic_store_n(&job->owner->used,rings_->used(ring),__ATOMIC_RELAXED);
+     job->queue->run={job->seq,lanes_[ring].busy_since,GpuNow()};
++    if(ring==GpuRings::Desktop && !job->skipped && job->ibs)++desktopRetired_;
+     __atomic_fetch_sub(&lanes_[ring].jobs,1,__ATOMIC_RELAXED);
+     end(job);
+ }
+@@ -133,6 +137,18 @@ void GpuScheduler::bound(GpuJob *job)
+     end(job);
+ }
+ 
++// Only running jobs have a ring. Empty signals, watchdog NOPs and skipped jobs do not load it.
++GpuScheduler::Work GpuScheduler::work()
++{
++    GpuHeld held(completion_);
++    Work work{};
++    work.retired=desktopRetired_;
++    for(unsigned r=0;r<GpuRings::Count;++r)
++        for(const GpuJob *job=lanes_[r].running.first;job;job=job->next)
++            if(job->ibs && !job->skipped)++work.pending[r];
++    return work;
++}
++
+ bool GpuScheduler::complete()
+ {
+     rings_->look();
+diff --git a/kernel/GpuScheduler.h b/kernel/GpuScheduler.h
+index c1adab2..37aa644 100644
+--- a/kernel/GpuScheduler.h
++++ b/kernel/GpuScheduler.h
+@@ -11,6 +11,8 @@ struct GpuJob {
+     GpuJob *next=nullptr;                              /* on the list it is on */
+     GpuConnection *owner=nullptr;
+     GpuJob *earlier=nullptr,*later=nullptr;            /* its connection's unfinished jobs */
++    uint32_t traceId=0;                                /* device-local, never a handle or an address */
++    uint64_t blockedAt=0;                             /* first unmet timeline dependency of a desktop job */
+     uint64_t serial=0;                                 /* its place among its connection's jobs */
+     GpuTimeline *queue=nullptr;
+     uint64_t value=0;                                  /* the queue's value once it is done */
+@@ -60,6 +62,11 @@ public:
+     void halt(bool halted) {halted_=halted;}
+     /* Any context, the fence interrupt's included: publishes what the rings finished; whether that was anything. */
+     bool complete();
++    struct Work {
++        uint32_t retired=0;                            /* nonempty desktop jobs, modulo 2^32 */
++        uint32_t pending[GpuRings::Count]={};
++    };
++    Work work();
+     bool running() const
+     {
+         for(const Lane &lane:lanes_)if(lane.depth())return true;
+@@ -91,6 +98,7 @@ private:
+         unsigned depth() const {return __atomic_load_n(&jobs,__ATOMIC_RELAXED);}
+     };
+     GpuSpin completion_;
++    uint32_t desktopRetired_=0;                       /* under completion_ */
+     GpuJobList pending_,binds_;                        /* the line; binds_: of it, the jobs with ranges */
+     Lane lanes_[GpuRings::Count];                     /* under completion_, as the next one */
+     GpuJobList done_;
+diff --git a/kernel/GpuTimeline.h b/kernel/GpuTimeline.h
+index febeebe..0cae304 100644
+--- a/kernel/GpuTimeline.h
++++ b/kernel/GpuTimeline.h
+@@ -60,6 +60,7 @@ struct GpuTimeline {
+     GpuView *views=nullptr;                            /* written under the device's and the completion lock */
+     uint32_t waiting=0;                                /* threads of the kernel asleep on it, as GpuSlots::waiting */
+     /* Of a queue. */
++    uint64_t queueIdentity=0;                         /* immutable index and generation, even after the last view closes */
+     uint64_t submitted=0;                              /* the value of its newest job */
+     uint64_t served=0;                                 /* the number, among all, of its last job that went on a ring */
+     GpuView faults{};                                  /* where the newest job skipped shows; under the completion lock */
+diff --git a/tests/kernel/gpu-device.cpp b/tests/kernel/gpu-device.cpp
+index f6635d0..7a20830 100644
+--- a/tests/kernel/gpu-device.cpp
++++ b/tests/kernel/gpu-device.cpp
+@@ -492,10 +492,14 @@ static void desktop()
+         c.submit(c.queue().handle,{{c.ib(100+i)}});
+     }
+     CHECK(rig.onRing()==3 && !rig.step());
++    const auto apps=rig.device.queueWork();
++    CHECK(!apps.pending[0] && apps.pending[1]==1 && apps.pending[2]==1 && apps.pending[3]==1);
+     server.submit(sq.handle,{{server.ib(1)}});
+     server.submit(sq.handle,{{server.ib(2)}});
++    CHECK(rig.device.queueWork().pending[0]==2 && !rig.device.queueWork().retired);
+     CHECK(rig.onRing(GpuRings::Desktop)==2 && rig.step() && rig.step() && (rig.ran==Tags{1,2}));
+     rig.interrupt();
++    CHECK(!rig.device.queueWork().pending[0] && rig.device.queueWork().retired==2);
+     rig.work();
+     for(uint32_t i=0;i<4;++i)CHECK(std::count(rig.ran.begin(),rig.ran.end(),100+i)==1);
+ }

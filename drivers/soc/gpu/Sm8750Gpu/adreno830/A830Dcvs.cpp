@@ -3,6 +3,7 @@
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #if !defined(GPU_HOST_TEST)
+#include "Sm8750BandwidthVotes.h"
 #include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
 extern "C" ErhaiTraceRing erhai_trace_gpu;
 #endif
@@ -12,6 +13,10 @@ extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
+uint32_t adaptiveGpu, peakBusy; // 0 stock, 1 adaptive, 2 adaptive with deadline probes
+// Low half counts raw misses, high half the reachable subset. Exchange
+// both at once so a frame cannot be charged to two different polls.
+uint64_t quietWindows, missedFrames, measuredUs, activity;
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 
 constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
@@ -52,6 +57,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     setAcd(config.acd);
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
+    clocks_={};burst_={};refreshNs_=0;probeArmed_=0;resetPolicy_=false;frameDone_=0;
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
     submits_=seenSubmits_=inputEvents_=inputSeen_=0;
     lastSubmitNs_=touchUntil_=0;
@@ -83,9 +89,10 @@ void A830Dcvs::setAcd(bool running)
             if(!table_.levels[i].acd)withoutAcd=table_.levels[i].khz;
         if(maxKhz>withoutAcd) {maxKhz=withoutAcd;why|=A830DcvsCeilingAcdOff;}
     }
-    knobCeiling_=levelAtMost(maxKhz);
+    const uint8_t knob=levelAtMost(maxKhz);
+    __atomic_store_n(&knobCeiling_,knob,__ATOMIC_RELEASE);
     stats_.ceilingWhy=why;
-    if(floor_>knobCeiling_)floor_=knobCeiling_;
+    if(floor_>knob)floor_=knob;
 }
 
 IOReturn A830Dcvs::start()
@@ -94,6 +101,8 @@ IOReturn A830Dcvs::start()
     if(started_)return kIOReturnBusy;
     const uint64_t now=env_.nowNs(env_.context);
     lastAccount_=residencyStart_=levelSince_=now;
+    clocks_.record(now,khz(level_));
+    historyStart_=power_->activeSince();
     nextStatus_=now+ms(config_.statusMs);
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
@@ -139,8 +148,9 @@ uint8_t A830Dcvs::busOf(uint8_t level) const
 
 uint8_t A830Dcvs::ceiling() const
 {
-    uint8_t ceiling=knobCeiling_;
-    if(externalCeiling_)ceiling=min8(ceiling,externalCeiling_);
+    uint8_t ceiling=knobCeiling();
+    const uint8_t external=__atomic_load_n(&externalCeiling_,__ATOMIC_ACQUIRE);
+    if(external)ceiling=min8(ceiling,external);
     if(const uint32_t cap=boostCap(env_.nowNs(env_.context)))ceiling=min8(ceiling,levelAtMost(cap));
     return ceiling?ceiling:1;
 }
@@ -178,31 +188,57 @@ void A830Dcvs::updateWakeTargets()
 void A830Dcvs::noteSubmit()
 {
     const uint64_t now=env_.nowNs(env_.context);
+    // Publish the timestamp before the worker can consume this submission.
+    // A delayed producer must not overwrite a later submission's timestamp.
+    uint64_t previous=__atomic_load_n(&lastSubmitNs_,__ATOMIC_RELAXED);
+    while(now>previous && !__atomic_compare_exchange_n(&lastSubmitNs_,&previous,now,false,
+                                                       __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
     __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
-    const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
+        __atomic_fetch_add(&activity,1ULL,__ATOMIC_RELAXED);
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.sm8750_gpu_busy). */
-    const bool burst=now-previous>=ms(config_.burstGapMs);
+    const bool burst=now>=previous && now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
-    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
+    // An armed probe already covers this submission. The worker disarms before its
+    // queue snapshot, so only unarmed submitters need to take the completion lock.
+    const bool probe=config_.governor && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)==2 &&
+        ops_.queues && !__atomic_load_n(&probeArmed_,__ATOMIC_SEQ_CST) && ops_.queues(ops_.context).desktop() &&
+        !__atomic_exchange_n(&probeArmed_,1u,__ATOMIC_SEQ_CST);
+    if(probe || __atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
 }
 
 void A830Dcvs::noteInput()
 {
-    __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_ACQUIRE)) {
+        // The optional screen rule relies on service ticks to notice the display callback's word.
+        if(power_->config().screenSlumber==A830SlumberOff)return;
+    } else __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
     env_.wake(env_.context);
 }
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
 {
     governor_.shown(done);
-    if(!due)return;
-    /* The frame before this one was the GPU's work until then. */
+    if(!due)return; // Other display and video encoder can arrive from any thread.
+    const unsigned mode=__atomic_load_n(&adaptiveGpu,__ATOMIC_ACQUIRE);
+    if(mode)__atomic_fetch_add(&activity,1ULL<<32,__ATOMIC_RELAXED);
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
+    if(period)__atomic_store_n(&refreshNs_,period,__ATOMIC_RELEASE);
     const bool two=since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE);
-    const uint32_t ran=two?0:khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
-    governor_.frame(ran,khz(ceiling()),since,done,due,period);
+    uint32_t ran=0;
+    if(mode==2) {
+        // A wake can finish before the next service tick. Until its clock
+        // is in the history only the frame cadence is reliable.
+        const uint64_t activation=power_->activeSince();
+        if(since>=activation && activation==__atomic_load_n(&historyStart_,__ATOMIC_ACQUIRE))
+            ran=clocks_.average(since,done);
+    } else if(!two)ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    const bool reachable=governor_.frame(ran,khz(ceiling()),since,done,due,period);
+    if(mode && ran && done>due && due>since && period) {
+        __atomic_fetch_add(&missedFrames,1ULL+(uint64_t(reachable)<<32),__ATOMIC_RELAXED);
+    }
 #if !defined(GPU_HOST_TEST)
     if(ran && done>since && due>since)
         erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
@@ -245,6 +281,14 @@ void A830Dcvs::noteCeiling() {
     env_.wake(env_.context);
 }
 
+void A830Dcvs::notePolicyChange()
+{
+    __atomic_store_n(&resetPolicy_,true,__ATOMIC_RELEASE);
+    __atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
+    // An in-progress tick can still arm its old snapshot. Always request a fresh scan on re-entry.
+    env_.wake(env_.context);
+}
+
 /* ---- service thread ------------------------------------------------------------------------------------------------ */
 
 uint64_t A830Dcvs::serviceTick(uint64_t now)
@@ -253,6 +297,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
     if(recovery_ && recovery_->pending()) {
         recovery_->runPending();
+        burst_={}; // Replayed jobs can retain the old retirement count.
         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
         now=env_.nowNs(env_.context);
     }
@@ -261,16 +306,25 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(now>=nextStatus_)nextStatus_=now+ms(config_.statusMs);
         return nextStatus_;
     }
+    if(__atomic_exchange_n(&resetPolicy_,false,__ATOMIC_ACQ_REL)) {
+        governor_.resetPolicy();
+        burst_={};
+        touchUntil_=0;
+        updateWakeTargets();
+    }
     /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
-    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
-        knobCeiling_=1;floor_=1;
+    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling()!=1 || floor_!=1)) {
+        __atomic_store_n(&knobCeiling_,uint8_t(1),__ATOMIC_RELEASE);floor_=1;
         updateWakeTargets();
     }
     /* UniXNU-piano: the external ceiling as last set (adreno830_dcvs_set_ceiling); the vote below goes under it at once. */
     {
         const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
         const uint8_t want=khz?levelAtMost(khz):0;
-        if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTargets();}
+        if(want!=__atomic_load_n(&externalCeiling_,__ATOMIC_RELAXED)) {
+            __atomic_store_n(&externalCeiling_,want,__ATOMIC_RELEASE);
+            updateWakeTargets();
+        }
     }
     /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
     if(power_->config().screenSlumber!=A830SlumberOff) {
@@ -283,13 +337,22 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 3. Slumber, pre-wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;
+    const bool probes=config_.governor && __atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED)==2;
+    if(!active || !probes)burst_={};
     if(active) {
         /* After a wake or a recovery the GMU runs what it was started with. */
-        if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+        const uint64_t activation=power_->activeSince();
+        const bool restarted=activation!=__atomic_load_n(&historyStart_,__ATOMIC_RELAXED);
+        if(restarted || power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+            if(now<activation)now=activation;
             account(now);
+            const uint8_t voted=power_->votedLevel();
             bus_=power_->votedBus();
-            __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
-            __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
+            const uint64_t since=restarted?activation:now;
+            clocks_.record(since,khz(voted));
+            __atomic_store_n(&level_,voted,__ATOMIC_RELEASE);
+            __atomic_store_n(&levelSince_,since,__ATOMIC_RELEASE);
+            __atomic_store_n(&historyStart_,activation,__ATOMIC_RELEASE);
         }
         const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_ACQUIRE);
         if(idle_ && submits!=seenSubmits_) {
@@ -297,24 +360,58 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             measure(now,&clock);                       /* the pause is no part of the first window */
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
         }
-        const auto period=[&] {return ms(idle_ && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs);};
-        if(!haveSample_ || now-lastSample_>=period())window(now);
-        const uint8_t level=wanted(now);
-        vote(now,level,busOf(level),lastBusyPermille_);
+        // While a fence is outstanding, check progress twice per refresh.
+        // Idle and light work retain their normal measurement cadence.
+        const uint64_t base=ms(config_.windowMs);
+        const uint64_t refresh=__atomic_load_n(&refreshNs_,__ATOMIC_ACQUIRE);
+        const uint64_t budget=refresh>=ms(2) && refresh<=base?refresh:base;
+        // Disarm before sampling so a concurrent first High submission cannot be lost.
+        __atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
+        const auto queues=probes && ops_.queues?ops_.queues(ops_.context):A830QueueProgress{};
+        const bool pending=queues.desktop();
+        const uint32_t sent=pending?queues.highSent:queues.highDone;
+        if(probes)burst_.observe(now,queues.highDone,sent,budget,0,false);
+        // Repeated progress must not postpone the ordinary busy sample.
+        const auto sampleAt=[&] {
+            if(idle_ && config_.idleWindowMs)return lastSample_+ms(config_.idleWindowMs);
+            const uint64_t normal=lastSample_+base;
+            if(!pending)return normal;
+            const uint64_t probe=burst_.nextProbe(lastSample_,budget);
+            return probe<normal?probe:normal;
+        };
+        const uint64_t before=stats_.windows;
+        if(!haveSample_ || now>=sampleAt())window(now,queues.compute());
+        if(probes && before!=stats_.windows)
+            burst_.observe(now,queues.highDone,sent,budget,lastBusyPermille_,true);
+        if(pending)__atomic_store_n(&probeArmed_,1u,__ATOMIC_SEQ_CST);
+#if !defined(GPU_HOST_TEST)
+        if(before!=stats_.windows && erhaiTraceOn(&erhai_trace_gpu)) {
+            // For the control, observe after the sample without arming probes or changing demand.
+            const auto observed=!probes && ops_.queues?ops_.queues(ops_.context):queues;
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuQueues,
+                       observed.desktop()?observed.highSent-observed.highDone:0u,
+                       observed.compute()?observed.lowSent-observed.lowDone:0u,burst_.boost?1u:0u);
+        }
+#endif
+        unsigned reason=A830Governor::Fixed;
+        const uint8_t level=wanted(now,&reason);
+        vote(now,level,busOf(level),lastBusyPermille_,reason);
         seenSubmits_=submits;
         const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
-        lookAt(lastSample_+period());
+        lookAt(sampleAt());
+        if(pending)lookAt(now+budget/2);
         lookAt(touchUntil_);
         lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
         /* A submission that still saw the GPU busy woke nobody. */
-        if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
+        if((idle_ || (probes && !pending)) && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
     } else {
         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+        __atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
         haveSample_=false;
         account(now);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
-        governor_.pause();
+        governor_.pause(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED));
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
         power_->setTarget(level,busOf(level));
@@ -338,6 +435,8 @@ void A830Dcvs::sampleInput(uint64_t now)
     inputSeen_=inputs;
     /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
     if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
+    // Adaptive wake follows a real submit, not a CPU input event.
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))return;
     touchUntil_=now+ms(config_.touchHoldMs);
     power_->noteTouch();
 }
@@ -382,12 +481,16 @@ bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
     __atomic_store_n(&stats_.busyNs,stats_.busyNs+busyNs,__ATOMIC_RELAXED);
     if(level_<=1)__atomic_store_n(&stats_.lowBusyNs,stats_.lowBusyNs+busyNs,__ATOMIC_RELAXED);
     statusBusyNs_+=busyNs;statusNs_+=span;
+    // One snapshot per thermal interval, including measured idle windows.
+    // High half is elapsed us, low half is busy us (100 ms nominal poll).
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
+        __atomic_fetch_add(&measuredUs,((span/1000)<<32)+busyNs/1000,__ATOMIC_RELAXED);
     lastBusyPermille_=uint32_t(busyNs*1000/span);
     *clock=uint32_t(khzNs/span);
     return true;
 }
 
-void A830Dcvs::window(uint64_t now)
+void A830Dcvs::window(uint64_t now,bool computePending)
 {
     uint32_t clock;
     if(!measure(now,&clock))return;
@@ -396,24 +499,61 @@ void A830Dcvs::window(uint64_t now)
     if(idle_)return;
     const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!power_->inFlight() && now>submitted && now-submitted>=ms(config_.idleMs)) {
-        governor_.pause();
+        governor_.pause(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED));
         updateWakeTargets();
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
         return;
     }
-    governor_.window(now,clock,lastBusyPermille_);
+    const bool adaptive=__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED);
+    if(adaptive) {
+        // Single DCVS writer, thermal poll exchanges the peak every 100 ms.
+        uint32_t peak=__atomic_load_n(&peakBusy,__ATOMIC_RELAXED);
+        if(lastBusyPermille_>peak)__atomic_store_n(&peakBusy,uint32_t(lastBusyPermille_),__ATOMIC_RELAXED);
+        if(lastBusyPermille_<A830Governor::BusyAlone)__atomic_fetch_add(&quietWindows,1ULL,__ATOMIC_RELAXED);
+    }
+    governor_.window(now,clock,lastBusyPermille_,adaptive,computePending);
+#if !defined(GPU_HOST_TEST)
+    if(erhaiTraceOn(&erhai_trace_gpu)) {
+        const auto ddr=Sm8750Bandwidth().report();
+        if(bus_<table_.ddrLevels)
+            erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuBus,bus_,table_.ddrKbps[bus_],stats_.voteFailures);
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuDdr,ddr.sent.average,ddr.sent.peak,ddr.failed);
+        uint32_t work,frame;
+        unsigned reason;
+        const bool missed=governor_.windowVotes(work,frame);
+        const uint32_t peak=governor_.khz(&reason);
+        // MHz fit in 16 bits even for the two-step saturated vote.
+        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuWindow,
+                   (clock/1000)<<16 | lastBusyPermille_,
+                   (work/1000)<<16 | (frame/1000),
+                   (peak/1000)<<16 | (1u<<10) | (uint32_t(governor_.windowTarget()==A830Governor::BusyAlone)<<9) |
+                   (uint32_t(adaptive)<<8) | (uint32_t(missed)<<5) |
+                   (uint32_t(governor_.windowRecoverable())<<6) |
+                   (uint32_t(peak>work && peak>frame)<<4) | reason);
+    }
+#endif
 }
 
-uint8_t A830Dcvs::wanted(uint64_t now) const
+uint8_t A830Dcvs::wanted(uint64_t now,unsigned *reason) const
 {
     if(!config_.governor)return fixedLevel();
-    uint8_t level=idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);
-    if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
-    if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
-    return min8(level,ceiling());
+    unsigned why=A830Governor::Floor;
+    uint8_t level=idle_?floor_:levelAtLeast(governor_.khz(&why));
+    if(level<floor_){level=floor_;why=A830Governor::Floor;}
+    auto lift=[&](uint32_t clock,unsigned cause) {
+        const uint8_t boost=levelAtLeast(clock);
+        if(boost>level){level=boost;why=cause;}
+    };
+    if(burst_.boost && !idle_)lift(A830Governor::ResumeKhz,A830Governor::Backlog);
+    if(now<touchUntil_)lift(config_.touchBoostKhz,A830Governor::Touch);
+    if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))
+        lift(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE),A830Governor::Explicit);
+    const uint8_t top=ceiling();
+    if(reason)*reason=level>top?unsigned(A830Governor::Ceiling):why;
+    return min8(level,top);
 }
 
-void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille)
+void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,unsigned reason)
 {
     if(!level || level>table_.count)return;
     power_->setTarget(level,bus);    /* sent as HFI M9 if the GMU starts before this vote goes out */
@@ -450,11 +590,15 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     }
     refusedLevel_=refusedBus_=0;
     account(now);
+    const bool rising=level>level_;
+    (void)rising;
+    (void)reason;
     bus_=bus;
+    clocks_.record(env_.nowNs(env_.context),khz(level));
     __atomic_store_n(&level_,level,__ATOMIC_RELEASE);
     __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
 #if !defined(GPU_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16|reason<<17|uint32_t(rising)<<21);
 #endif
     ++stats_.votes;
     adreno830_status_add32(&adreno830_status.votes,1);
@@ -467,7 +611,8 @@ void A830Dcvs::sampleThermal()
     Sm8750ThermalUpdate(&thermal_,read,&sample);   /* the zone (Unknown, Critical) and the last usable reading: reported only */
     if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
     stats_.zone=uint8_t(thermal_.zone);
-    stats_.limiting=externalCeiling_ && externalCeiling_<knobCeiling_;
+    const uint8_t external=__atomic_load_n(&externalCeiling_,__ATOMIC_ACQUIRE);
+    stats_.limiting=external && external<knobCeiling();
     publishThermal(true);
 }
 
@@ -580,6 +725,30 @@ extern "C" void adreno830_dcvs_submit(void)
 extern "C" void sm8750_gpu_input_boost(void)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
+}
+
+extern "C" uint64_t erhai_gpu_activity()
+{
+    return __atomic_exchange_n(&activity,0ULL,__ATOMIC_RELAXED);
+}
+
+extern "C" void erhai_gpu_set_policy(unsigned policy)
+{
+    const uint32_t mode=(policy==3 || policy==4)?2u:uint32_t(policy>=2);
+    if(__atomic_exchange_n(&adaptiveGpu,mode,__ATOMIC_ACQ_REL)!=mode) {
+        if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->notePolicyChange();
+    }
+}
+
+// Polling consumes statistics only. It never wakes DCVS or changes its policy.
+extern "C" uint32_t erhai_gpu_feedback(uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)
+{
+    *times=__atomic_exchange_n(&measuredUs,0ULL,__ATOMIC_RELAXED);
+    const uint64_t counts=__atomic_exchange_n(&missedFrames,0ULL,__ATOMIC_RELAXED);
+    *reachable=(counts>>32)!=0;
+    *misses=uint32_t(counts);
+    *quiet=__atomic_load_n(&quietWindows,__ATOMIC_RELAXED);
+    return __atomic_exchange_n(&peakBusy,0u,__ATOMIC_RELAXED);
 }
 
 extern "C" void adreno830_dcvs_park(void)

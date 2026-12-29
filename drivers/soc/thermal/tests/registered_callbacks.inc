@@ -12,6 +12,7 @@ enum {
     PERFCONTROL_CLASS_NONUI = 6,
     PERFCONTROL_CLASS_UI = 7,
     PERFCONTROL_CLASS_ABOVEUI = 8,
+    PERFCONTROL_CLASS_USER_INITIATED = 9,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
 };
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
@@ -95,9 +96,18 @@ void IOSleep(unsigned)
     std::lock_guard<std::mutex> callback(remoteCpu->callback);
 }
 int cpuMode = 2;
+bool lowPower = false;
 uint32_t memoryPeak[2];
 
 #include "../SchedulerCallbacks.inc"
+
+unsigned gpuProfile, policyCalls;
+void erhai_gpu_set_policy(unsigned profile)
+{
+    for (auto *lock : schedState.fcLock) CHECK(!lock || !lock->held);
+    gpuProfile = profile;
+    ++policyCalls;
+}
 
 // sm8750_bandwidth(). Under the domain's lock: no older frequency can be the last one reported.
 void reportMemory(unsigned user, uint32_t average, uint32_t peak)
@@ -120,6 +130,12 @@ void Dispatch::startStop()
 struct IOService { bool start(IOService *) { return true; } };
 struct Sm8750Thermal : IOService {
     bool taskDemand = false, fastSwitchReady = true;
+    joint::Delivery delivery[2]{};
+    joint::Budget budget{};
+    joint::Guard guard{};
+    unsigned policy = 0, epoch = 0, guardRun = 0;
+    uint64_t currentSample = 0, guardPoll = 0;
+    bool selectPolicy(unsigned requested, bool force);
     bool start(IOService *);
     void startPolling() {}
     IOSimpleLock lock, lock1;
@@ -163,6 +179,45 @@ struct TestDomain : Sm8750Thermal {
     }
     ~TestDomain() { unregisterPerfcontrol(); }
 };
+
+void testPolicyTransitions()
+{
+    TestDomain hw;
+    policyCalls = 0;
+    CHECK(hw.selectPolicy(3, true));
+    const unsigned first = tracker.adaptive;
+    CHECK(first && gpuProfile == 3 && policyCalls == 1);
+    hw.guard.steps = 1;
+    hw.guard.source = 1u << joint::Pack;
+    hw.guardRun = 3;
+    hw.currentSample = 201;
+    hw.guardPoll = 100;
+    CHECK(!hw.selectPolicy(3, false) && policyCalls == 1);
+    CHECK(hw.selectPolicy(4, false) && tracker.adaptive && tracker.adaptive != first);
+    CHECK(hw.guard.steps == 1 && hw.guard.source == (1u << joint::Pack));
+    hw.budget.gpuSteps = hw.budget.cpuSteps = hw.budget.perfSteps = 2;
+    hw.budget.deferred[1] = true;
+    hw.delivery[1].streak = 3;
+    schedState.prime.down = 42;
+    lowPower = true;
+    CHECK(hw.selectPolicy(4, false) && !gpuProfile && !tracker.adaptive && !schedState.prime.down);
+    CHECK(!hw.guard.steps && !hw.guard.source && !hw.guardRun && !hw.currentSample && !hw.guardPoll);
+    CHECK(!hw.budget.gpuSteps && !hw.budget.cpuSteps && !hw.budget.perfSteps);
+    CHECK(!hw.budget.deferred[1] && !hw.delivery[1].streak);
+    lowPower = false;
+    CHECK(hw.selectPolicy(4, false) && tracker.adaptive && gpuProfile == 4);
+    CHECK(hw.selectPolicy(2, false) && !tracker.adaptive && gpuProfile == 2);
+    CHECK(hw.selectPolicy(1, false) && tracker.adaptive && gpuProfile == 1);
+    CHECK(hw.selectPolicy(0, false) && !tracker.adaptive && !gpuProfile);
+    cpuMode = 1;
+    CHECK(!hw.selectPolicy(3, false) && !tracker.adaptive && !gpuProfile);
+    cpuMode = 2;
+    CHECK(hw.selectPolicy(3, false) && tracker.adaptive && gpuProfile == 3);
+    hw.taskDemand = false;
+    CHECK(hw.selectPolicy(0, true) && !tracker.adaptive && !gpuProfile);
+    schedState.fcLock[1] = nullptr;
+    CHECK(hw.selectPolicy(3, true) && !tracker.adaptive && !gpuProfile);
+}
 
 void testRegisteredQuantum()
 {
@@ -276,6 +331,7 @@ void testInputBoost()
     CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
     CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
     CHECK(memoryPeak[0] == 3187 * 4000 && memoryPeak[1] == 3686 * 4000);
+    CHECK(schedState.transitions[0][governor::Input] == 1 && schedState.transitions[1][governor::Input] == 1);
     CHECK(tracker.boostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
     CHECK(tracker.boostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
@@ -461,6 +517,163 @@ void testShortBurstIdleDropWithoutStuckClock()
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &idleT, nullptr, nullptr);
     CHECK(schedState.sched[0].nextLevel == 0);
     CHECK(hw.mmio == perf.levels[0].key);
+}
+
+void testPrimeReversals()
+{
+    TestDomain hw;
+    auto &ds = schedState.sched[1];
+    const auto &dom = schedState.domains[1];
+    const auto &bins = schedState.prime.counts;
+    const auto writeLevel = [&](uint64_t t, unsigned level, governor::Cause reason, unsigned sources = 0) {
+        clockNow = t;
+        FcGuard lock(schedState.fcLock[1]);
+        CHECK(ds.commitFast(schedState.fcSet[1], dom, level, mach_absolute_time,
+                            governor::FastRequest::Clamp) == int(level));
+        setFrequency(1, dom.levels[level].khz, reason, sources);
+    };
+    writeLevel(100, 3, governor::Input);
+    writeLevel(200, 0, governor::Load);
+    writeLevel(450, 3, governor::Interactive, 2);
+    CHECK(bins[0] == 1 && bins[4] == 1);
+    writeLevel(500, 2, governor::Load);
+    writeLevel(600, 1, governor::Load);
+    writeLevel(1000, 1, governor::Ceiling);
+    writeLevel(1100, 3, governor::Interactive);
+    CHECK(bins[1] == 1 && bins[5] == 1);
+    writeLevel(1200, 0, governor::Ceiling);
+    writeLevel(2200, 2, governor::Interactive);
+    writeLevel(2300, 3, governor::Interactive);
+    CHECK(bins[2] == 1 && !bins[6] && bins[0] == 1);
+    writeLevel(2400, 0, governor::Load);
+    writeLevel(3401, 3, governor::Input);
+    CHECK(bins[3] == 1 && !bins[7]);
+    writeLevel(3600, 0, governor::Load);
+    {
+        FcGuard lock(schedState.fcLock[1]);
+        setFrequency(1, dom.levels[0].khz);
+    }
+    writeLevel(3700, 3, governor::Interactive, 1);
+    const auto &src = schedState.prime.interactive;
+    CHECK(src[0] == 3 && src[1] == 1 && src[2] == 1 && !src[3]);
+    CHECK(bins[0] == 1 && bins[4] == 1);
+
+    writeLevel(3800, 0, governor::Load);
+    writeLevel(4800, 3, governor::Interactive, 7);  // Only the two source bits participate.
+    writeLevel(4900, 1, governor::Load);
+    writeLevel(5901, 3, governor::Interactive, 1);
+    const auto &matrix = schedState.prime.loadInteractive;
+    CHECK(matrix[2] == 1 && matrix[4] == 1 && matrix[11] == 1 && matrix[13] == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t row = 0, column = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            row += matrix[4 * i + j];
+            column += matrix[4 * j + i];
+        }
+        CHECK(row == bins[4 + i] && row == 1 && column <= src[i]);
+    }
+}
+
+void testPrimeRunnableHandoff()
+{
+    const auto alternate = [](unsigned cpu, unsigned adaptive, int cls, uint64_t wait, bool expectFloor) {
+        TestDomain hw;
+        schedState.coreDomain[6] = 1;
+        tracker.adaptive = adaptive;
+        governor::ThreadLoad a{1000, 0, 0, 0, 0}, b{1000, 0, 0, 0, 0};
+        perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, nullptr};
+        perfcontrol_thread_data first{cls, &a}, second{PERFCONTROL_CLASS_NONUI, &b};
+        const auto dispatch = [&](uint64_t t, perfcontrol_thread_data &off, perfcontrol_thread_data &on) {
+            clockNow = t;
+            installed.csw(CONTEXT_SWITCH, cpu, t, 0, &off, &on, nullptr, nullptr);
+        };
+        dispatch(10000, idle, first);
+        second.scheduling_latency_at_same_basepri = 9300;
+        dispatch(10300, first, second);  // no known previous core for second
+        CHECK((tracker.cores[cpu].burstSlot & 2047) == governor::kHandoffBoost);
+        first.scheduling_latency_at_same_basepri = wait;
+        dispatch(10600, second, first);
+        unsigned sources = 0;
+        CHECK(bool(tracker.coreInteractiveFloorKhz(cpu, clockNow, &sources)) == expectFloor);
+        CHECK(sources == (expectFloor ? 1u : 0u));
+        if (cpu == 6) CHECK(hw.mmio1 == (expectFloor ? 3u : 0u));
+        if (expectFloor) return;
+        // A wake adds credit. A following preemption carries it without replenishing it.
+        second.scheduling_latency_at_same_basepri = 1;
+        dispatch(10900, first, second);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow) == governor::kInteractiveFloorKhz);
+        const auto credit = tracker.cores[cpu].burstSlot & 2047;
+        dispatch(11200, second, first);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow, &sources) && !sources);
+        CHECK((tracker.cores[cpu].burstSlot & 2047) < credit);
+        dispatch(11500, first, idle);
+        CHECK(!tracker.coreInteractiveFloorKhz(cpu, clockNow) && !hw.mmio1);
+        dispatch(11800, idle, first);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow, &sources) && sources == 2);
+    };
+    alternate(6, 1, PERFCONTROL_CLASS_NONUI, 300, false);
+    alternate(6, 1, PERFCONTROL_CLASS_NONUI, 299, true);
+    alternate(6, 1, PERFCONTROL_CLASS_USER_INITIATED, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_KERNEL, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_UI, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_ABOVEUI, 300, true);
+    alternate(6, 1, PERFCONTROL_CLASS_REALTIME, 300, true);
+    alternate(6, 0, PERFCONTROL_CLASS_NONUI, 300, true);
+    alternate(0, 1, PERFCONTROL_CLASS_NONUI, 300, true);
+}
+
+void testPrimeMigrationCarry()
+{
+    // All three threads are light. Two local handoffs establish the destination
+    // floor. Dropping it for the third switch adds two writes 200 us apart.
+    const auto exercise = [](int cls, bool newEpoch, bool capped) {
+        TestDomain hw;
+        schedState.coreDomain[6] = 1;
+        tracker.adaptive = 1;
+        governor::ThreadLoad a{1000, 0, 0, 0, 0}, b = a, migrant = a;
+        migrant.lastCore = 8;
+        perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, nullptr}, first{PERFCONTROL_CLASS_UI, &a},
+            second{PERFCONTROL_CLASS_UI, &b}, incoming{cls, &migrant};
+        const auto dispatch = [&](uint64_t t, perfcontrol_thread_data &off, perfcontrol_thread_data &on) {
+            clockNow = t;
+            installed.csw(CONTEXT_SWITCH, 6, t, 0, &off, &on, nullptr, nullptr);
+        };
+        dispatch(10000, idle, first);
+        dispatch(10200, first, second);
+        dispatch(10400, second, first);
+        CHECK(hw.mmio1 == 3 && schedState.levelChanges[1] == 1);
+        const auto before = tracker.cores[6].burstSlot;
+        if (newEpoch) ++tracker.adaptive;
+        if (capped) schedState.sched[1].maxLevel = 2;
+        dispatch(10600, first, incoming);
+        CHECK(tracker.cores[6].shortSlot & governor::Moved);
+        unsigned sources = 0;
+        const auto floor = tracker.coreInteractiveFloorKhz(6, clockNow, &sources);
+        CHECK(!sources);
+        if (newEpoch || cls == PERFCONTROL_CLASS_BACKGROUND || cls == PERFCONTROL_CLASS_UTILITY) {
+            CHECK(!floor && !hw.mmio1);
+            dispatch(10800, incoming, second);
+            CHECK(hw.mmio1 == 3 && schedState.prime.loadInteractive[1] == 1);
+            return;
+        }
+        CHECK(floor == governor::kInteractiveFloorKhz);
+        CHECK(tracker.cores[6].burstSlot == (before & ~(uint64_t(3) << 12)));
+        if (capped) {
+            CHECK(hw.mmio1 == 2 && schedState.transitions[1][governor::Causes + governor::Ceiling] == 1);
+            return;
+        }
+        CHECK(hw.mmio1 == 3);
+        dispatch(10800, incoming, second);
+        CHECK(hw.mmio1 == 3 && schedState.levelChanges[1] == 1 && !schedState.prime.loadInteractive[1]);
+        dispatch(11000, second, idle);
+        CHECK(!hw.mmio1 && !tracker.coreInteractiveFloorKhz(6, clockNow));
+    };
+    exercise(PERFCONTROL_CLASS_UI, false, false);
+    exercise(PERFCONTROL_CLASS_NONUI, false, false);
+    exercise(PERFCONTROL_CLASS_BACKGROUND, false, false);
+    exercise(PERFCONTROL_CLASS_UTILITY, false, false);
+    exercise(PERFCONTROL_CLASS_UI, true, false);
+    exercise(PERFCONTROL_CLASS_UI, false, true);
 }
 
 void testEstimateFallsPerSleepNotPerPreemption()

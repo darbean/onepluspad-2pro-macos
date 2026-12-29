@@ -57,6 +57,24 @@ struct A830PowerEnv {
     void (*wakeEvent)(void *context,const void *event);
 };
 
+/* All producers share this event. The single waiter returns directly to the next service tick. */
+class Adreno830ServiceEvent {
+    uint32_t pending_=0;
+public:
+    void wait(const A830PowerEnv &env,uint64_t deadlineNs)
+    {
+        const auto ready=[](void *p) {return __atomic_load_n(static_cast<uint32_t *>(p),__ATOMIC_ACQUIRE)!=0;};
+        if(!ready(&pending_))env.waitEvent(env.context,&pending_,ready,&pending_,deadlineNs);
+        // Acquire all wakes up to this tick, including one racing the timeout. Later wakes stay pending.
+        __atomic_exchange_n(&pending_,0u,__ATOMIC_ACQUIRE);
+    }
+    void wake(const A830PowerEnv &env)
+    {
+        __atomic_exchange_n(&pending_,1u,__ATOMIC_RELEASE);
+        env.wakeEvent(env.context,&pending_);
+    }
+};
+
 /* Arguments of A830PowerOps::gmuStart. */
 struct A830GmuStartArgs {
     uint8_t level,bus;      /* GMU level and DDR bus level of the first GX_BW_PERF_VOTE (HFI M9) */
@@ -257,8 +275,9 @@ public:
     bool ifpcRequested() const {return ifpcWanted_;}
     bool rsccSlept() const {return rsccSlept_;}
     void setRsccSlept(bool slept) {rsccSlept_=slept;}
-    uint8_t targetLevel() const {return __atomic_load_n(&targetLevel_,__ATOMIC_RELAXED);}
-    uint8_t targetBus() const {return __atomic_load_n(&targetBus_,__ATOMIC_RELAXED);}
+    uint64_t activeSince() const {return __atomic_load_n(&activeSince_,__ATOMIC_ACQUIRE);}
+    uint8_t targetLevel() const {return uint8_t(__atomic_load_n(&target_,__ATOMIC_RELAXED));}
+    uint8_t targetBus() const {return uint8_t(__atomic_load_n(&target_,__ATOMIC_RELAXED)>>8);}
     uint8_t votedLevel() const {return __atomic_load_n(&votedLevel_,__ATOMIC_RELAXED);}
     uint8_t votedBus() const {return __atomic_load_n(&votedBus_,__ATOMIC_RELAXED);}
     uint32_t submittedSeqno() const {return ops_.lastSubmitted(ops_.context);}
@@ -313,7 +332,10 @@ private:
     uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
     uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
     uint32_t seenSubmitted_=0;
-    uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
+    // Level and bus must come from the same publication, including while the GMU sleeps.
+    uint16_t target_=0x0202;
+    uint32_t wakeTargets_=0; // submit level/bus in low half, touch level/bus in high half
+    uint64_t activeSince_=0; // completion of start, wake or successful recovery
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
     bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false,touchPending_=false;
     bool initialized_=false;

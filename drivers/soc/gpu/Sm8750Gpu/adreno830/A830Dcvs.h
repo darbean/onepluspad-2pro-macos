@@ -51,6 +51,7 @@ struct A830DcvsOps {
     void *context;
     IOReturn (*perfVote)(void *context,uint8_t level,uint32_t bw);   /* A830Hfi::perfVote: GX_BW_PERF_VOTE {1, level, bw} */
     void (*pollFaults)(void *context);                               /* A830Gmu/A830Smmu poll of unwired lines (may be null) */
+    A830QueueProgress (*queues)(void *context);
     void (*everySecond)(void *context);                              /* awake or asleep (may be null) */
 };
 
@@ -99,6 +100,7 @@ public:
     void setAcd(bool running);          /* ACD came up or went away: the knob ceiling and its reason (stats().ceilingWhy) */
     /* UniXNU-piano: the external ceiling (adreno830_dcvs_set_ceiling) changed: apply it at the next tick, which this wakes. */
     void noteCeiling();
+    void notePolicyChange();
 
     /* Pure helpers (tested directly). */
     uint8_t levelAtLeast(uint32_t khz) const;   /* lowest level >= khz, the top when none */
@@ -110,7 +112,7 @@ public:
     uint8_t level() const {return level_;}
     uint8_t bus() const {return bus_;}
     uint8_t ceiling() const;            /* min(knob/ACD ceiling, external ceiling, a boost's cap) */
-    uint8_t knobCeiling() const {return knobCeiling_;}   /* the ACD-off ceiling */
+    uint8_t knobCeiling() const {return __atomic_load_n(&knobCeiling_,__ATOMIC_ACQUIRE);}   /* the ACD-off ceiling */
     const A830DcvsStats &stats() const {return stats_;}
     const Sm8750Thermal &thermal() const {return thermal_;}
     /* adreno830_thermal_state(): lock-free, any thread. */
@@ -119,9 +121,9 @@ public:
 private:
     /* Returns false when there is no earlier sample to measure from. */
     bool measure(uint64_t now,uint32_t *khz);
-    void window(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* the governor's level with the running boosts, under the ceilings */
-    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
+    void window(uint64_t now,bool computePending);
+    uint8_t wanted(uint64_t now,unsigned *reason=nullptr) const;   /* the governor's level with the running boosts, under the ceilings */
+    void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,unsigned reason=A830Governor::Fixed);
     uint8_t fixedLevel() const;
     void updateWakeTargets();
     void sampleThermal();   /* the GPU sensors for the status rows and adreno830_thermal_state() */
@@ -142,11 +144,16 @@ private:
     Sm8750Thermal thermal_{};
     A830DcvsStats stats_{};
     A830Governor governor_;
+    A830ClockHistory clocks_;
+    A830Burst burst_;
+    uint64_t refreshNs_=0;
+    uint32_t probeArmed_=0;
+    bool resetPolicy_=false;
     bool initialized_=false,started_=false;
     /* levels */
     uint8_t level_=0,bus_=0,floor_=1,knobCeiling_=1;
     uint8_t externalCeiling_=0;         /* the level of adreno830_dcvs_set_ceiling's kHz, 0 = none */
-    uint64_t levelSince_=0;
+    uint64_t levelSince_=0,historyStart_=0;
     /* a vote the GMU refused: not sent again before the next window's decision */
     uint8_t refusedLevel_=0,refusedBus_=0;
     uint32_t refusedWindow_=0;

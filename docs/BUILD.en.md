@@ -846,7 +846,9 @@ Products: `volumes/disk.img` (the system disk), `volumes/disk.json` (where the t
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-It takes the [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) that `pins/turnipmetal.lock.toml` pins into `turnipmetal/source` of the output directory, builds `TurnipMetal.bundle` with TurnipMetal's own `tools/build`, then compiles the firmware loader and the probe. How TurnipMetal is built, and what a change makes it repeat, is in its [Building](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.en.md); the container, the SDK, the downloads and the compile cache are this repository's.
+It takes the [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) that `pins/turnipmetal.lock.toml` pins into `turnipmetal/source-<hash>` of the output directory, builds `TurnipMetal.bundle` with TurnipMetal's own `tools/build`, then compiles the firmware loader and the probe. How TurnipMetal is built, and what a change makes it repeat, is in its [Building](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.en.md); the container, the SDK, the downloads and the compile cache are this repository's.
+
+The [experimental build](A830-V110-PROBES.md) applies queues.patch, retirement.patch and desktop.patch in order. All three affect the cache key. Apply them to an explicit checkout before using --turnipmetal.
 
 To change TurnipMetal at the same time, name a local checkout instead of the pinned commit; changes not yet committed count:
 

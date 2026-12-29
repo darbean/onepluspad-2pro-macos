@@ -846,7 +846,9 @@ tools/build volumes --inputs /path/to/inputs --output /path/to/build --layout li
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-它取得 `pins/turnipmetal.lock.toml` 固定的 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal)，放在输出目录的 `turnipmetal/source`，用它自己的 `tools/build` 编出 `TurnipMetal.bundle`，再编译固件加载程序和探针。TurnipMetal 怎么构建、改了哪里要重做什么，见它的[构建文档](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.md)；容器、SDK、下载缓存和编译缓存与本仓共用。
+它取得 `pins/turnipmetal.lock.toml` 固定的 [TurnipMetal](https://github.com/yzddmr6/TurnipMetal)，放在输出目录的 `turnipmetal/source-<hash>`，用它自己的 `tools/build` 编出 `TurnipMetal.bundle`，再编译固件加载程序和探针。TurnipMetal 怎么构建、改了哪里要重做什么，见它的[构建文档](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/BUILDING.md)；容器、SDK、下载缓存和编译缓存与本仓共用。
+
+本[实验分支](A830-V110-PROBES.md)依次应用 queues.patch、retirement.patch 和 desktop.patch。三份补丁均计入缓存键。使用 --turnipmetal 时，请先在指定检出中应用这三份补丁。
 
 同时改 TurnipMetal 时，用本地检出代替固定的提交，没有提交的改动也算在内：
 

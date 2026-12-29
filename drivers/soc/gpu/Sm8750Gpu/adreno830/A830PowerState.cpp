@@ -56,8 +56,9 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
     suspended_=false;
-    targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
-    submitLevel_=submitBus_=touchLevel_=touchBus_=0;
+    votedLevel_=config.defaultLevel;votedBus_=config.defaultBus;
+    target_=uint16_t(votedLevel_|uint16_t(votedBus_)<<8);
+    wakeTargets_=0;activeSince_=0;
     initialized_=true;
     return kIOReturnSuccess;
 }
@@ -67,8 +68,11 @@ void A830PowerState::start(uint8_t level,uint8_t bus)
     if(!initialized_)return;
     /* S5 always starts the GMU with IFPC off (P0, HFI M5 {9,0,0}); config.ifpc switches at the first idle cycle. */
     ifpcActive_=false;
-    targetLevel_=votedLevel_=level;targetBus_=votedBus_=bus;
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+    votedLevel_=level;votedBus_=bus;
+    target_=uint16_t(level|uint16_t(bus)<<8);
+    const uint64_t activation=now();
+    __atomic_store_n(&activeSince_,activation,__ATOMIC_RELEASE);
+    __atomic_store_n(&lastActivity_,activation,__ATOMIC_RELEASE);
     idleSince_=0;
     seenSubmitted_=ops_.lastSubmitted(ops_.context);
     __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
@@ -280,13 +284,13 @@ void A830PowerState::setIfpc(bool enable) {ifpcWanted_=enable;}
 void A830PowerState::setTarget(uint8_t level,uint8_t bus)
 {
     if(!level)return;   /* GMU level 0 is off (KGSL gen8_gmu_dcvs_set refuses it) */
-    __atomic_store_n(&targetLevel_,level,__ATOMIC_RELAXED);
-    __atomic_store_n(&targetBus_,bus,__ATOMIC_RELAXED);
+    __atomic_store_n(&target_,uint16_t(level|uint16_t(bus)<<8),__ATOMIC_RELAXED);
 }
 
 void A830PowerState::setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus)
 {
-    submitLevel_=submitLevel;submitBus_=submitBus;touchLevel_=touchLevel;touchBus_=touchBus;
+    const uint32_t pair=submitLevel|uint32_t(submitBus)<<8|uint32_t(touchLevel)<<16|uint32_t(touchBus)<<24;
+    __atomic_store_n(&wakeTargets_,pair,__ATOMIC_RELEASE);
 }
 
 void A830PowerState::noteVoted(uint8_t level,uint8_t bus)
@@ -506,10 +510,13 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     if(suspended() && reason!=A830WakeSuspend)return kIOReturnNotResponding;   /* UniXNU-piano: the suspend gate */
     setPhase(A830PowerWaking);
     const uint64_t begin=env_.nowNs(env_.context);
-    uint8_t level=targetLevel(),bus=targetBus();
-    if(reason==A830WakeSubmit && submitLevel_>level) {level=submitLevel_;bus=submitBus_;}
-    /* A touch, or the display coming back (its first frames follow), starts the GMU at the touch boost level. */
-    if((reason==A830WakeTouch || reason==A830WakeScreen) && touchLevel_>level) {level=touchLevel_;bus=touchBus_;}
+    const uint16_t target=__atomic_load_n(&target_,__ATOMIC_RELAXED);
+    const uint32_t wake=__atomic_load_n(&wakeTargets_,__ATOMIC_ACQUIRE);
+    uint8_t level=uint8_t(target),bus=uint8_t(target>>8);
+    if(reason==A830WakeSubmit && uint8_t(wake)>level) {level=uint8_t(wake);bus=uint8_t(wake>>8);}
+    if((reason==A830WakeTouch || reason==A830WakeScreen) && uint8_t(wake>>16)>level) {
+        level=uint8_t(wake>>16);bus=uint8_t(wake>>24);
+    }
     uint16_t step=0,sub=0;
     const IOReturn result=bringUp(level,bus,slumberMode_==A830SlumberFull,&step,&sub,nullptr,nullptr);
     if(result!=kIOReturnSuccess) {
@@ -525,6 +532,7 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     stats_.lastWakeUs=uint32_t((end-begin)/NsPerUs);
     if(stats_.lastWakeUs>stats_.maxWakeUs)stats_.maxWakeUs=stats_.lastWakeUs;
     stats_.sleptNs+=begin>sleptAt_?begin-sleptAt_:0;
+    __atomic_store_n(&activeSince_,end,__ATOMIC_RELEASE);
     __atomic_store_n(&lastActivity_,end,__ATOMIC_RELEASE);
     idleSince_=0;
     setPhase(A830PowerActive);
@@ -650,7 +658,9 @@ void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)
     __atomic_store_n(&screenSlept_,false,__ATOMIC_RELEASE);   /* recovered or lost, the GPU no longer sleeps */
     if(!ok) {markLost();return;}
     noteVoted(level,bus);
-    __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+    const uint64_t activation=now();
+    __atomic_store_n(&activeSince_,activation,__ATOMIC_RELEASE);
+    __atomic_store_n(&lastActivity_,activation,__ATOMIC_RELEASE);
     idleSince_=0;
     __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
     setPhase(A830PowerActive);

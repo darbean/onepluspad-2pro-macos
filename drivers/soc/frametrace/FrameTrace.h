@@ -23,7 +23,21 @@ enum {
   kErhaiTraceGpuSubmitState = 6,  // a: fence, b: phase | IFPC << 4 | DCVS idle << 5 | woke << 6 | RPMh state << 8 | GX clk << 16 | level << 24,
                                   // c: acquire us [19:0] | wptr retries << 20
   kErhaiTraceGpuFrame = 7,        // a: MHz, b: us the GPU worked on a frame, c: us it had until the display needed the frame
-  // 8..15: free for GPU kinds
+  // Active DCVS window before floors, boosts and caps. High/low 16-bit halves:
+  // a: measured MHz / busy permille, b: work MHz / frame MHz after policy,
+  // c: peak MHz / reason bits 0..3, older peak bit 4, missed original due bit 5,
+  // recoverable miss bit 6, adaptive bit 8, no recent frame bit 9, classification present bit 10.
+  kErhaiTraceGpuWindow = 8,
+  kErhaiTraceGpuQueues = 9,        // a: desktop backlog, b: regular backlog, c: deadline boost requested
+  kErhaiTraceGpuSwitch = 10,      // destination (0 desktop, 1..3 application), observed wait before request us, request to arrival us
+  kErhaiTraceGpuDdr = 11,         // last sent host average and peak kB/s, cumulative failed sends (not measured traffic)
+  kErhaiTraceGpuBus = 12,         // current GPU bus level, DDR table kB/s per channel, failed GPU votes
+  kErhaiTraceGpuQueue = 13,      // fence, connection-local queue index + 1, handle generation
+  kErhaiTraceGpuValue = 14,      // fence, queue timeline value low and high words
+  // 1 and 2 keep their stock layout. Use the submitted ring, since the full fence increments and can wrap.
+  kErhaiTraceGpuLane = 15,        // fence, owner PID (c = 1..3 app, 0x100 desktop) or dependency us (c = 0)
+  kErhaiTraceGpuJob = 32,        // fence, job token, number of read-only surfaces (UINT32_MAX for no commands)
+  kErhaiTraceGpuSource = 33,     // desktop job token, surface token, predecessor GPU write job token (0 unknown)
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: 0, c: content generation (low 32 bits)

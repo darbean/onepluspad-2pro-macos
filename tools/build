@@ -131,12 +131,12 @@ def turnipmetal_source(output, inputs):
     """The directory with TurnipMetal's sources: the one --turnipmetal names, or a checkout of the pinned commit."""
     module = turnipmetal()
     if module['LOCAL']:
-        return Path(module['LOCAL'])
-    directory = output / 'turnipmetal/source'
+        return module['prepare'](module['LOCAL'], local=True)
+    directory = output / 'turnipmetal' / ('source-' + module['version']())
     directory.parent.mkdir(parents=True, exist_ok=True)
     checkout('TurnipMetal', module['PIN'], inputs, directory, objects_only=True)
     run('git', '-C', directory, 'checkout', '-q', '--detach', module['PIN']['commit'])
-    return directory
+    return module['prepare'](directory)
 
 
 def build_jobs(requested=None):
@@ -1457,7 +1457,7 @@ def main():
     selection.add_argument('--board-dir', type=Path, metavar='DIR',
                            help='build for the board this directory describes (see tools/board.py; default: boards/erhai)')
     selection.add_argument('--turnipmetal', type=Path, metavar='DIR',
-                           help='take the Metal driver from this checkout of its repository (default: the commit in pins/turnipmetal.lock.toml)')
+                           help='take the Metal driver from a checkout with the experimental patches applied (default: the commit in pins/turnipmetal.lock.toml)')
     selected = selection.parse_known_args()[0]
     if selected.turnipmetal:
         if not (selected.turnipmetal / 'gpu_abi.h').is_file():

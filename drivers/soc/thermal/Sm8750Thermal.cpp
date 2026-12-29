@@ -25,11 +25,15 @@
 #include "PmicAdc.h"
 #include "ErhaiThermalConnectors.h"   // generated from board.toml [thermal] (board-header.py)
 #include "Governor.h"
+#include "JointBudget.h"
 #include "ThermalEnvelope.h"
 #include "Sm8750ThermalHid.h"
 using namespace sm8750thermal;
 
 extern "C" {
+uint64_t erhai_gpu_activity();
+void erhai_gpu_set_policy(unsigned policy);
+uint32_t erhai_gpu_feedback(uint32_t *misses, uint64_t *quiet, bool *reachable, uint64_t *times);
 void adreno830_dcvs_park(void);
 void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
 // The fused bin's GPU levels in kHz, lowest first, up to the effective top; returns how many.
@@ -49,8 +53,14 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
 int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+int extraSensors = 0, tuningProfile = 3;
 bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
 int config SYSCTL_HANDLER_ARGS;
+SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_power, CTLFLAG_RW, 0, "Erhai board telemetry");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, profile, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
+                  &tuningProfile, 0, config, "I", "0 stock, 1 Prime, 2 GPU, 3 both, 4 shared budget");
+SYSCTL_OID_MANUAL(_kern_erhai_power, OID_AUTO, extra_sensors, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,
+                  &extraSensors, 0, config, "I", "Extra board ADC telemetry (0/1)");
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_erhai_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
@@ -63,7 +73,8 @@ CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
 struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cpu_mode,
     &sysctl__kern_erhai_cpu_fixed0_khz, &sysctl__kern_erhai_cpu_fixed1_khz,
     &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
-    &sysctl__kern_erhai_cpu_all_clusters};
+    &sysctl__kern_erhai_cpu_all_clusters, &sysctl__kern_erhai_power, &sysctl__kern_erhai_power_extra_sensors,
+    &sysctl__kern_erhai_power_profile};
 uint64_t nowUs(void *) {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -129,7 +140,9 @@ int config SYSCTL_HANDLER_ARGS {
     int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
-    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
+    if (value < 0 || (arg1 == &cpuMode && value > 2)) return EINVAL;
+    if ((arg1 == &allClusters || arg1 == &extraSensors) && value > 1) return EINVAL;
+    if (arg1 == &tuningProfile && value > 4) return EINVAL;
     if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
         return EOPNOTSUPP;
     __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
@@ -179,7 +192,7 @@ extern "C" void sm8750_cpu_storage_boost(bool busy) { boostStorage(busy); }
 class Sm8750Thermal : public IOService {
     OSDeclareDefaultStructors(Sm8750Thermal)
     Region tm[4], shm, mbox, spmi[4];
-    MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2];
+    MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2], fcLimitsMap[2];
     adc::Adc adc;
     bool adcReady = false;
     scmi::Channel channel;
@@ -213,8 +226,30 @@ class Sm8750Thermal : public IOService {
     void initScmi();
     void initAdc();
     void readConnectors();
+    static constexpr unsigned probeCount = sizeof(adc::probes) / sizeof(adc::probes[0]);
+    adc::Err probeErrors[probeCount]{};
+    unsigned probeIndex = 0;
+    bool probing = false;
+    joint::Delivery delivery[2]{};
+    unsigned occupancy[2]{};
+    unsigned policy = 0, epoch = 0;
+    joint::Sensors sensors{};
+    joint::Budget budget{};
+    joint::Guard guard{};
+    uint64_t currentSample = 0, guardPoll = 0;
+    unsigned guardRun = 0;
+    static_assert(probeCount == unsigned(joint::Skin), "joint input layout");
+    struct JointSample { uint64_t activity, cpu, gpu, misses, quiet; };
+    bool selectPolicy(unsigned requested, bool force);
+    JointSample updateBudget(bool due, uint64_t now, unsigned gpuLevels);
+    unsigned confirmedGap(unsigned d) const {
+        const auto target = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE);
+        return delivery[d].confirmed(occupancy[d], target,
+            __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED));
+    }
+    void sampleProbe(bool due);
     void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
-    void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical);
+    unsigned scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical);
     void poll();
     void cleanup();
     static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<Sm8750Thermal *>(owner)->poll(); }
@@ -319,6 +354,36 @@ void Sm8750Thermal::initScmi() {
               fcGet[d].ready() ? 1 : 0, fcGet[d].ready() ? "ready" : "msg");
     }
     fastSwitchReady = anyDomain && allFast;
+    // Optional read-only diagnostics after both mandatory domains are ready.
+    // Never issue blocking limits queries in the thermal poll.
+    for (unsigned d = 0; fastSwitchReady && d < 2; ++d) {
+        if (channel.lastError) break;
+        if (!domains[d].count || !fcGet[d].ready()) continue;
+        scmi::FastChannelDesc desc{};
+        const auto status = scmi::describeFastChannel(channel, d, scmi::kLimitsGet, 8, false, false, desc);
+        const bool aligned = desc.valid && !(desc.chanAddr & 3);
+        const bool mapped = aligned && fcLimitsMap[d].open(desc.chanAddr, desc.chanSize);
+        char key[48];
+        snprintf(key, sizeof(key), "cpu%u-fc-limits", d);
+        setProperty(key, mapped);
+        const char *stage = !desc.attributesRead ? "attributes" : !desc.advertised ? "not-advertised" :
+                            status ? "descriptor" : !aligned ? "alignment" : !mapped ? "mapping" : "ready";
+        snprintf(key, sizeof(key), "cpu%u-limits-stage", d);
+        setProperty(key, stage);
+        snprintf(key, sizeof(key), "cpu%u-limits-probe-status", d);
+        setProperty(key, uint32_t(status), 32);
+        if (!mapped && desc.attributesRead && !channel.lastError) {
+            uint32_t hi, lo;
+            const auto result = scmi::limitsGet(channel, d, hi, lo);
+            snprintf(key, sizeof(key), "cpu%u-limits-boot-status", d);
+            setProperty(key, uint32_t(result), 32);
+            if (!result) {
+                const uint64_t keys[] = {hi, lo};
+                snprintf(key, sizeof(key), "cpu%u-limits-boot-keys", d);
+                setArray(this, key, keys, 2);
+            }
+        }
+    }
     if (fastSwitchReady) {
         __atomic_store_n(&schedState.fastSwitchReady, 1u, __ATOMIC_RELEASE);
         setProperty("cpu-fast-switch", true);
@@ -343,6 +408,49 @@ void Sm8750Thermal::initAdc() {
     if (adc.survey(survey) != Err::none) return;
     adc.enableWrites();
     adcReady = true;
+}
+
+// Optional telemetry runs after the charging checks, one channel per XO poll.
+void Sm8750Thermal::sampleProbe(bool due) {
+    const bool on = adcReady && (policy >= 3 || __atomic_load_n(&extraSensors, __ATOMIC_RELAXED));
+    char key[48];
+    if (!on && probing) {
+        for (const auto &c : adc::probes) {
+            const char *suffixes[] = {"status", "code", "mC", "stamp-ms"};
+            for (const char *suffix : suffixes) {
+                snprintf(key, sizeof(key), "%s-%s", c.name, suffix);
+                removeProperty(key);
+            }
+        }
+        for (unsigned i = 0; i < probeCount; ++i) sensors.value[i] = {};
+        probeIndex = 0;
+        probing = false;
+    }
+    if (!on || !due) return;
+    probing = true;
+    const unsigned i = probeIndex;
+    probeIndex = (i + 1) % probeCount;
+    const auto &c = adc::probes[i];
+    auto &err = probeErrors[i];
+    adc::Reading r;
+    if (err == adc::Err::none) {
+        err = adc.convert(c, r);
+        if (err == adc::Err::none && (r.milliC < adc::kMinMilliC || r.milliC > adc::kMaxMilliC))
+            err = adc::Err::implausible;
+    }
+    sensors.value[i] = {r.milliC, err == adc::Err::none ? nowUs(nullptr)/1000 : 0};
+    snprintf(key, sizeof(key), "%s-status", c.name);
+    setProperty(key, adc::errName(err));
+    snprintf(key, sizeof(key), "%s-mC", c.name);
+    if (err == adc::Err::none) setProperty(key, uint64_t(uint32_t(r.milliC)), 32);
+    else removeProperty(key);
+    snprintf(key, sizeof(key), "%s-code", c.name);
+    if (err == adc::Err::none) setProperty(key, r.code, 32);
+    else removeProperty(key);
+    snprintf(key, sizeof(key), "%s-stamp-ms", c.name);
+    if (err == adc::Err::none) setProperty(key, sensors.value[i].stamp, 64);
+    else removeProperty(key);
+    if (adc.stopped != adc::Err::none) adcReady = false;
 }
 
 // The connector thermistors (board.toml [thermal]), published for the charge pump's guard. A channel that fails stays
@@ -421,9 +529,9 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
     }
 }
 
-void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical) {
+unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical) {
     auto &dom = domains[d];
-    if (!dom.count) return;
+    if (!dom.count) return 0;
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
     const int effectiveMode = (rawMode == 2 && !fastSwitchReady) ? 0 : rawMode;
     const unsigned cap = governor::effectiveCapKhz(__atomic_load_n(d ? &cap1 : &cap0, __ATOMIC_RELAXED),
@@ -446,13 +554,25 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
+    unsigned cause = governor::Ceiling, sources = 0;
     const uint32_t reqKhz = (taskDemand && !critical)
-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
+        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d,
+                                  &cause, d == 1 ? &sources : nullptr)
         : 0;
 
     int status = 0;
+    PrimeReversals reversals{};
     if (schedState.fcSet[d].ready()) {
         FcGuard guard(schedState.fcLock[d]);
+        // A fast write between the poll and this lock cancels a provisional
+        // deferral, even when a second write restored the old target.
+        if (!critical && budget.deferred[d] && confirmedGap(d) < 2) {
+            budget.deferred[d] = false;
+            (d ? budget.cpuSteps : budget.perfSteps) = budget.pressure;
+            const unsigned limit = envelope::cpuCeilingLevel(dom, budget.pressure);
+            if (thermalCeilingLevel > limit) thermalCeilingLevel = limit;
+            if (ceiling > limit) ceiling = limit;
+        }
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet) {
             const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
@@ -467,7 +587,9 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
             }
             const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
             if (committed >= 0) {
-                setFrequency(d, dom.levels[committed].khz);
+                setFrequency(d, dom.levels[committed].khz,
+                    critical || effectiveMode != 2 || current > ceiling || unsigned(committed) < desired
+                        ? unsigned(governor::Ceiling) : cause, sources);
                 if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                 applied[d] = committed;
@@ -475,6 +597,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
                 applied[d] = int(current);
             }
         }
+        if (d == 1) reversals = schedState.prime;
     } else {
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet && (critical || applied[d] < 0 || int(ceiling) != applied[d])) {
@@ -488,12 +611,13 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
         }
     }
 
-    if (critical) return;
+    if (critical) return 0;
 
     // Time at each level: the level read at the previous poll held until this one.
     if (residencyLevel[d] >= 0 && now > residencyStamp[d]) residency[d][residencyLevel[d]] += now - residencyStamp[d];
     residencyStamp[d] = now;
 
+    const auto beforeRead = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
     int current = -1;
     int readStatus = 0;
     if (fcGet[d].ready()) {
@@ -511,6 +635,26 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
+    if (fcLimitsMap[d].addr) {
+        auto *limits = static_cast<const volatile uint32_t *>(fcLimitsMap[d].addr);
+        const uint32_t maximum = limits[0], minimum = limits[1];
+        scmi::ioBarrier();
+        const int hi = scmi::indexOfKey(dom, maximum), lo = scmi::indexOfKey(dom, minimum);
+        const uint64_t values[] = {maximum, minimum, hi < 0 ? 0u : dom.levels[hi].khz,
+                                   lo < 0 ? 0u : dom.levels[lo].khz};
+        snprintf(name, sizeof(name), "cpu%u-scmi-limits", d);
+        setArray(this, name, values, 4);
+    }
+    snprintf(name, sizeof(name), "cpu%u-delivery", d);
+    if (policy) {
+        auto &v = delivery[d];
+        const unsigned target = occupancy[d] >= 950 ? dom.levels[publishedTarget].khz : 0;
+        const auto writes = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
+        const bool valid = residencyLevel[d] >= 0 && beforeRead == writes;
+        v.sample(target, valid ? dom.levels[current].khz : 0, writes);
+        const uint64_t values[] = {v.stable, v.below, v.streak};
+        setArray(this, name, values, 3);
+    } else removeProperty(name);
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
@@ -523,6 +667,11 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
+    if (d == 1 && fastSwitchReady) {
+        setArray(this, "cpu1-down-up", reversals.counts, 8);
+        setArray(this, "cpu1-interactive-sources", reversals.interactive, 4);
+        setArray(this, "cpu1-down-up-sources", reversals.loadInteractive, 16);
+    }
     snprintf(name, sizeof(name), "cpu%u-csw-updates", d);
     setProperty(name, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);
     uint64_t ms[scmi::kMaxLevels];
@@ -533,11 +682,100 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     else removeProperty(name);
     snprintf(name, sizeof(name), "cpu%u-scmi-status", d); setProperty(name, uint32_t(status), 32);
     snprintf(name, sizeof(name), "cpu%u-demand-khz", d); setProperty(name, reqKhz, 32);
+    return thermalCeilingLevel;
+}
+
+// The battery driver packs the field timestamp (dispatch or gauge sweep) with the value.
+// Read on the slow ADC cadence without taking the power driver's lock.
+static joint::Reading packReading(uint64_t &current) {
+    auto *matching = IOService::serviceMatching("ErhaiPower");
+    auto *service = matching ? IOService::copyMatchingService(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+    OSObject *flow = service ? service->copyProperty("PackCurrentSample") : nullptr;
+    auto *sample = OSDynamicCast(OSNumber, flow);
+    current = sample ? sample->unsigned64BitValue() : 0;
+    OSSafeReleaseNULL(flow);
+    OSObject *object = service ? service->copyProperty("PackThermalSample") : nullptr;
+    OSSafeReleaseNULL(service);
+    auto *number = OSDynamicCast(OSNumber, object);
+    const uint64_t packed = number ? number->unsigned64BitValue() : 0;
+    OSSafeReleaseNULL(object);
+    return {int(packed & 0xffff) * 10, packed >> 16};
+}
+
+Sm8750Thermal::JointSample Sm8750Thermal::updateBudget(bool due, uint64_t now, unsigned gpuLevels) {
+    uint32_t misses = 0;
+    uint64_t quiet = 0;
+    bool reachable;
+    uint64_t times;
+    const uint64_t activity = erhai_gpu_activity();
+    const unsigned gpu = erhai_gpu_feedback(&misses, &quiet, &reachable, &times);
+    const unsigned cpu = policy ? tracker.peakWall(schedState.domainMask[1], now) * 1000 / governor::kSlotOne : 0;
+    if (policy >= 3 && due) {
+        sensors.value[joint::Pack] = packReading(currentSample);
+        for (unsigned i = joint::Usb; i <= joint::BatteryPlug; ++i) {
+            auto &r = sensors.value[i];
+            if (sm8750_thermal_connector(i == joint::Usb ? "usb-connector" : "battery-connector",
+                                         &r.mc, &r.stamp)) r = {};
+        }
+    }
+    const uint64_t ms = nowUs(nullptr)/1000;
+    unsigned invalid = policy >= 3 ? sensors.invalid(ms) : 0;
+    if (policy >= 3 && (!adcReady || !gpuLevels)) invalid |= 1u << 10;
+    // Record individual active cores separately from average cluster heat.
+    uint64_t peaks[4]{};
+    const unsigned perf = tracker.occupancy(schedState.domainMask[0], now, policy >= 3 ? peaks : nullptr);
+    const unsigned prime = tracker.occupancy(schedState.domainMask[1], now, policy >= 3 ? peaks+2 : nullptr);
+    if (policy >= 3) setArray(this, "joint-core-peak", peaks, 4);
+    else removeProperty("joint-core-peak");
+    occupancy[0] = perf;
+    occupancy[1] = prime;
+    if (policy == 4 && !invalid) {
+        const uint64_t elapsed = budget.lastMs && ms > budget.lastMs ? ms-budget.lastMs : 0;
+        const unsigned duty = joint::gpuDuty(times, elapsed);
+        const uint64_t window[] = {elapsed, times >> 32, uint32_t(times), reachable ? 1u : 0u};
+        setArray(this, "joint-gpu-window", window, 4);
+        budget.update(sensors, ms, prime, duty, reachable, perf, confirmedGap(0), confirmedGap(1));
+        setProperty("joint-gpu-duty-permille", duty, 32);
+        setProperty("joint-trend-mC", unsigned(budget.trend), 32);
+    }
+    else {
+        budget = {};
+        removeProperty("joint-gpu-duty-permille");
+        removeProperty("joint-trend-mC");
+        removeProperty("joint-gpu-window");
+        removeProperty("joint-activity");
+    }
+    if (policy >= 3) {
+        const uint64_t stamp = currentSample >> 1;
+        const bool fresh = stamp && ms >= stamp && ms-stamp <= 10000;
+        const bool charging = fresh && (currentSample & 1);
+        const uint64_t elapsed = guardPoll && ms > guardPoll ? ms-guardPoll : 0;
+        const bool busy = perf >= 800 || prime >= 800 || joint::gpuDuty(times, elapsed) >= joint::gpuThreshold;
+        guardRun = !busy || !elapsed || elapsed > 350 ? 0 : guardRun < 3 ? guardRun+1 : 3;
+        guardPoll = ms;
+        guard.update(sensors, invalid, ms, charging, guardRun == 3, fresh);
+        const uint64_t state[] = {guard.steps, guard.source, fresh ? uint64_t(charging) : 2u};
+        setArray(this, "joint-guard", state, 3);
+    } else {
+        removeProperty("joint-guard");
+    }
+    setProperty("joint-effective-mode", invalid ? 3u : policy, 32);
+    setProperty("joint-invalid-mask", invalid, 32);
+    if (!policy) {
+        removeProperty("joint-stats");
+        removeProperty("joint-clusters");
+    }
+    return {activity, cpu, gpu, misses, quiet};
 }
 
 void Sm8750Thermal::poll() {
     const uint64_t tickNum = polls++;
-    const bool doXo = adcReady && shouldPollXo(tickNum);
+    const unsigned requested = __atomic_load_n(&tuningProfile, __ATOMIC_RELAXED);
+    const bool changed = selectPolicy(requested, !tickNum);
+    // The battery manager is independent of the ADC and may still report a hot pack.
+    const bool gaugeDue = shouldPollXo(tickNum);
+    const bool doXo = adcReady && gaugeDue;
     const bool doLog = shouldLog(tickNum);
     const uint64_t nowMs = nowUs(nullptr) / 1000;
     applyClassPolicy();
@@ -602,6 +840,8 @@ void Sm8750Thermal::poll() {
     if (doXo) {
         adc::Reading reading;
         auto err = adc.convert(adc::xo, reading);
+        sensors.value[joint::Xo] = {reading.milliC, err == adc::Err::none ? nowUs(nullptr)/1000 : 0};
+        sensors.value[joint::Skin] = {};
         if (err == adc::Err::none) {
             zones.sample(zones.xo, reading.milliC, nowMs);
             setProperty("xo-mC", uint64_t(uint32_t(reading.milliC)), 32);
@@ -615,26 +855,60 @@ void Sm8750Thermal::poll() {
         }
         if (adcReady) {
             err = adc.convert(adc::skin, reading);
+            if (err == adc::Err::none) sensors.value[joint::Skin] = {reading.milliC, nowUs(nullptr)/1000};
             if (err == adc::Err::none) setProperty("skin-mC", uint64_t(uint32_t(reading.milliC)), 32);
             else removeProperty("skin-mC");
             if (adc.stopped != adc::Err::none) adcReady = false;
         }
         readConnectors();
     }
+    sampleProbe(doXo);
+    // The same counters must be observable on the stock control without enabling adaptive demand.
+    if (policy || shouldPollXo(tickNum)) {
+        for (unsigned d = 0; d < 2; ++d) {
+            uint64_t counts[2*governor::Causes];
+            for (unsigned i = 0; i < 2*governor::Causes; ++i)
+                counts[i] = __atomic_load_n(&schedState.transitions[d][i], __ATOMIC_RELAXED);
+            setArray(this, d ? "cpu1-switch-causes" : "cpu0-switch-causes", counts, 2*governor::Causes);
+        }
+    }
     const uint64_t now = mach_absolute_time();
+    JointSample sample{};
+    if (policy || changed) sample = updateBudget(gaugeDue || changed, now, gpuLevelCount);
     uint32_t speedPct = 100u;
     for (unsigned d = 0; d < 2; ++d) {
         if (!domains[d].count) continue;
         const unsigned state = zones.cdev[d].state;
-        const unsigned level = envelope::cpuCeilingLevel(domains[d], state);
-        scaleCpu(d, level, state, now, false);
+        const unsigned allocated = d ? budget.cpuSteps : budget.perfSteps;
+        const unsigned steps = guard.steps > allocated ? guard.steps : allocated;
+        const unsigned limit = envelope::cpuCeilingLevel(domains[d], state > steps ? state : steps);
+        const unsigned level = scaleCpu(d, limit, state, now, false);
         const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[level].khz,
                                                             domains[d].levels[domains[d].count - 1].khz);
         if (pct < speedPct) speedPct = pct;
     }
+    if (policy) {
+        if (budget.lastMs) {
+            const uint64_t events[] = {uint32_t(sample.activity), sample.activity >> 32,
+                                       budget.deferred[0], budget.deferred[1]};
+            setArray(this, "joint-activity", events, 4);
+        }
+        const uint64_t clusters[] = {occupancy[0], occupancy[1], budget.perfSteps, budget.cpuSteps};
+        setArray(this, "joint-clusters", clusters, 4);
+        uint64_t stats[12] = {sample.cpu, sample.gpu, sample.misses, sample.quiet,
+                              budget.pressure, budget.cpuSteps, budget.gpuSteps};
+        for (unsigned i = 0; i < 5; ++i)
+            stats[7+i] = __atomic_load_n(&tracker.reasons[i], __ATOMIC_RELAXED);
+        setArray(this, "joint-stats", stats, 12);
+    }
     const unsigned gpuState = zones.cdev[envelope::kGpu].state;
-    const uint32_t gpuCap = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount, gpuState);
-    gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
+    const unsigned gpuSteps = guard.steps > budget.gpuSteps ? guard.steps : budget.gpuSteps;
+    const uint32_t gpuCap = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount,
+        gpuState > gpuSteps ? gpuState : gpuSteps);
+    // A rejected experimental vote must not park DCVS for the rest of the boot.
+    // Only a ceiling required by the existing cooling zones can require a park.
+    const uint32_t required = envelope::gpuCeilingKhz(gpuLevels, gpuLevelCount, gpuState);
+    gpuVote.update(gpuCap, required, gpuCeiling, adreno830_dcvs_park_if_above);
     setProperty("gpu-cooling-state", gpuState, 32);
     setProperty("gpu-ceiling-khz", gpuCap, 32);
     if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
@@ -674,6 +948,7 @@ void Sm8750Thermal::cleanup() {
         fcSetChanMap[d].close();
         fcSetDbMap[d].close();
         fcGetMap[d].close();
+        fcLimitsMap[d].close();
     }
     for (auto &r : tm) r.close();
     for (auto &r : spmi) r.close();
@@ -729,6 +1004,8 @@ bool Sm8750Thermal::prepareHardware() {
                 schedState.domainMask[d] |= uint64_t(1) << cid;
             }
         }
+        setProperty("cpu0-mask", schedState.domainMask[0], 64);
+        setProperty("cpu1-mask", schedState.domainMask[1], 64);
         tracker = {};  // Packed per-core stamps are relative to this registration.
         nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
         tracker.base = mach_absolute_time();
@@ -773,6 +1050,12 @@ void Sm8750Thermal::stop(IOService *provider) {
         loop->removeEventSource(timer);
     }
     taskDemand = false;
+    selectPolicy(0, true);
+    polls = 0;
+    adcReady = false;
+    sampleProbe(false);
+    sensors = {};
+    for (unsigned i = 0; i < kConnectors; ++i) storeConnector(i, {});
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {
         if (saved[d] < 0 || !domains[d].canSet) continue;
@@ -788,7 +1071,7 @@ void Sm8750Thermal::stop(IOService *provider) {
         }
         setFrequency(d, domains[d].levels[saved[d]].khz);
     }
-    if (gpuVote.acceptedKhz) gpuCeiling(0);
+    gpuVote.update(0, 0, gpuCeiling, adreno830_dcvs_park_if_above);
     __atomic_store_n(&sm8750_thermal_state, -1, __ATOMIC_RELEASE);
     cleanup();
     IOService::stop(provider);

@@ -1,0 +1,257 @@
+diff --git a/backend/adreno.h b/backend/adreno.h
+index acfd4c6..45d0cc9 100644
+--- a/backend/adreno.h
++++ b/backend/adreno.h
+@@ -231,9 +231,10 @@ struct EventPoint { Event *event; uint64_t value; };
+ struct SurfaceUse { VkDeviceMemory surface; bool written; };
+ 
+ // Submits on the calling thread and returns the queue's value once this work is done, or zero when the kernel refused it. Without
+-// command buffers the work is done as soon as its waits are.
++// command buffers the work is done as soon as its waits are. Advance lastAccepted even on partial refusal, so retained resources
++// outlive every accepted job. Leave it alone if the queue accepted none.
+ uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
+-                std::span<const EventPoint> signals);
++                std::span<const EventPoint> signals, uint64_t *lastAccepted = nullptr);
+ 
+ uint64_t completed(const Queue *);                     // read from memory, no system call
+ uint64_t newestFault(const Queue *);                   // the newest value whose work hung or faulted
+diff --git a/backend/queue.cc b/backend/queue.cc
+index 994c79b..4ad5eab 100644
+--- a/backend/queue.cc
++++ b/backend/queue.cc
+@@ -52,7 +52,7 @@ static std::vector<GpuPoint> points(std::span<const EventPoint> events) {
+ }
+ 
+ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
+-                std::span<const EventPoint> waits, std::span<const EventPoint> signals) {
++                std::span<const EventPoint> waits, std::span<const EventPoint> signals, uint64_t *lastAccepted) {
+     std::vector<GpuSurfaceUse> uses;
+     for (const SurfaceUse &use : surfaces)
+         uses.push_back({.bo = tu_darwin_handle(tu_device_memory_from_handle(use.surface)->bo),
+@@ -71,8 +71,10 @@ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> comman
+     queue->signals = signalled;
+     queue->value = 0;
+     const bool accepted = queue->tu.vk.driver_submit(&queue->tu.vk, &job) == VK_SUCCESS;
+-    if (queue->value)                                  // the first jobs of a refused submission may be running
++    if (queue->value) {                                // the first jobs of a refused submission may be running
+         state(d).jobs.add(queue, queue->value);
++        if (lastAccepted) *lastAccepted = queue->value;
++    }
+     return accepted ? queue->value : 0;
+ }
+ 
+diff --git a/driver/Retirement.h b/driver/Retirement.h
+index d12ae26..ec773c7 100644
+--- a/driver/Retirement.h
++++ b/driver/Retirement.h
+@@ -14,12 +14,13 @@ template <typename Timeline, typename Work> class Retirement {
+ public:
+     explicit Retirement(const Timeline &timeline) : _timeline(timeline) {}
+ 
+-    // Work of value zero never reached the GPU: it is done as soon as what came before it.
+-    void push(std::vector<Work> submitted) {
++    // A refused batch may have jobs in flight, including earlier segments without finished work of their own.
++    // Keep its error, but retire every work in the batch at the queue's last accepted value.
++    void push(std::vector<Work> submitted, uint64_t lastAccepted) {
+         {
+             std::lock_guard lock(_lock);
+             for (Work &work : submitted) {
+-                if (!work.value) work.value = _pushed;
++                work.value = lastAccepted;
+                 _pushed = work.value;
+                 _work.push_back(std::move(work));
+             }
+diff --git a/driver/Submissions.mm b/driver/Submissions.mm
+index 9c87185..56cf3eb 100644
+--- a/driver/Submissions.mm
++++ b/driver/Submissions.mm
+@@ -117,5 +117,5 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     adreno::Device *gpu = state.device->_gpu;
+     const uint64_t first = state.submitted + 1;
+-    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
++    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals, &state.submitted);
+     NSError *refusal = nil;
+     if (!value) {
+@@ -126,13 +126,11 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     for (Submitted &one : batch.finished) {
+         if (!one.first) one.first = first;
+-        one.value = value;
+         one.refusal = refusal;
+         [one.work wasSubmittedAs:value since:start error:refusal];
+     }
+-    state.retirement->push(std::move(batch.finished));
++    state.retirement->push(std::move(batch.finished), state.submitted);
+     if (!value)                                        // which no completed value will tell anyone of
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = state.retirement] { retirement->finishDone(); });
+     batch = {};
+-    if (value) state.submitted = value;
+     return refusal;
+ }
+diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
+index cc3fd97..9457c10 100644
+--- a/tests/backend/backend_test.cpp
++++ b/tests/backend/backend_test.cpp
+@@ -1329,9 +1329,9 @@ static void addressesGetMemoryPageByPage(Queue *queue) {
+         CHECK(bound.at(each.page) == memoryOf(large, each.memory));
+     CHECK(bindPages(device, queue, sparse, nullptr, scattered) && bound.size() == 2);
+ 
+-    fake::refuseSubmit = true;
++    fake::refuseNthSubmit = 1;
+     CHECK(!bindPages(device, queue, sparse, &large, {{0, 0}}));
+-    fake::refuseSubmit = false;
++    CHECK(!fake::refuseNthSubmit);
+     for (const Allocation &each : {sparse, small, large})
+         free(device, each);
+ }
+@@ -1896,7 +1896,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
+             CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
+         const EventPoint waits[] = {{event, 0}}, signals[] = {{event, count}};
+         const size_t before = fake::jobs.size();
+-        CHECK(submit(device, queue, buffers, {}, waits, signals) == fake::jobs.back().value);
++        uint64_t last = completed(queue);
++        const uint64_t first = last + 1;
++        const uint64_t value = submit(device, queue, buffers, {}, waits, signals, &last);
++        CHECK(value && value == last && last == fake::jobs.back().value && first == fake::jobs[before].value);
+         size_t streams = 0, begins = 0;
+         for (size_t i = before; i < fake::jobs.size(); i++) {
+             const fake::Job &job = fake::jobs[i];
+@@ -1972,11 +1975,33 @@ static void waitingReadsMemoryFirst(Queue *queue) {
+     other.join();
+     recycle(device, buffer);
+ 
+-    fake::refuseSubmit = true;
++    fake::refuseNthSubmit = 1;
+     buffer = commands();
+     CHECK(!run(queue, buffer));
+-    fake::refuseSubmit = false;
++    CHECK(!fake::refuseNthSubmit);
+     recycle(device, buffer);
++
++    // Enough signals to need their own job after the dispatch. Refuse them with the command buffer still in flight.
++    Event *event = makeEvent(device, 0);
++    const std::vector<EventPoint> signals((GpuMaxInput - sizeof(GpuSubmit)) / sizeof(GpuPoint), EventPoint{event, 1});
++    VkPipeline kernel = compute("kernel");
++    buffer = commands();
++    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_COMPUTE, kernel);
++    dispatch(buffer, {.threadsPerThreadgroup = {32, 1, 1}, .threadgroups = {1, 1, 1}});
++    CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
++    uint64_t last = completed(queue);
++    const uint64_t first = last + 1;
++    fake::refuseNthSubmit = 2;
++    CHECK(!submit(device, queue, {&buffer, 1}, {}, {}, signals, &last));
++    CHECK(!fake::jobs.back().ibs.empty() && fake::jobs.back().signals.empty());
++    CHECK(!fake::refuseNthSubmit && last == first && completed(queue) < last);
++    fake::refuseNthSubmit = 1;
++    CHECK(!submit(device, queue, {}, {}, {}, {}, &last) && !fake::refuseNthSubmit && last == first);
++    fake::finish(1);
++    CHECK(completed(queue) == last && !value(event));
++    recycle(device, buffer);
++    vkDestroyPipeline(device->handle, kernel, nullptr);
++    freeEvent(device, event);
+     fake::finishAtOnce(true);
+ }
+ 
+diff --git a/tests/backend/fake_kernel.cpp b/tests/backend/fake_kernel.cpp
+index 88b014e..3a2b2ca 100644
+--- a/tests/backend/fake_kernel.cpp
++++ b/tests/backend/fake_kernel.cpp
+@@ -18,7 +18,7 @@ struct Event { uint32_t slot; unsigned uses; };
+ std::vector<Job> jobs;
+ unsigned calls[GpuMethodCount];
+ uint64_t budget = UINT64_MAX;
+-bool refuseSubmit;
++unsigned refuseNthSubmit;
+ 
+ alignas(GpuPageBytes) GpuPage page;
+ static std::mutex mutex;
+@@ -158,7 +158,7 @@ static kern_return_t add(Job &job, GpuSubmitted &out) {
+ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out) {
+     const GpuBind &head = *reinterpret_cast<const GpuBind *>(in);
+     const Bo *bo = byHandle(head.bo), *memory = byHandle(head.memory);
+-    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + sizeof(GpuBindRange) * head.ranges || !head.ranges || head.zero)
++    if (bytes > GpuMaxInput || bytes != sizeof(head) + sizeof(GpuBindRange) * head.ranges || !head.ranges || head.zero)
+         return kIOReturnBadArgument;
+     if (head.waits || head.signals || !timelines.count(head.queue))                         // the backend has no use for those points
+         return kIOReturnBadArgument;
+@@ -177,7 +177,7 @@ static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out)
+ 
+ static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
+     const GpuSubmit &head = *reinterpret_cast<const GpuSubmit *>(in);
+-    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
++    if (bytes > GpuMaxInput || bytes != sizeof(head) + 16 * (head.ibs + head.surfaces + head.waits + head.signals) || !timelines.count(head.queue))
+         return kIOReturnBadArgument;
+     Job job = {.queue = head.queue};
+     const char *at = in + sizeof(head);
+@@ -207,6 +207,8 @@ static kern_return_t wait(std::unique_lock<std::mutex> &lock, const GpuWait &in,
+ static kern_return_t call(uint32_t method, const char *in, size_t inBytes, void *out) {
+     std::unique_lock lock(mutex);
+     calls[method]++;
++    if ((method == GpuMethodSubmit || method == GpuMethodBind) && refuseNthSubmit && !--refuseNthSubmit)
++        return kIOReturnBadArgument;
+     const uint64_t handle = inBytes >= 8 ? *reinterpret_cast<const uint64_t *>(in) : 0;
+     switch (method) {
+     case GpuMethodInfo:
+diff --git a/tests/backend/fake_kernel.h b/tests/backend/fake_kernel.h
+index aee2cad..b7f7071 100644
+--- a/tests/backend/fake_kernel.h
++++ b/tests/backend/fake_kernel.h
+@@ -30,7 +30,7 @@ extern GpuPage page;
+ extern std::vector<Job> jobs;
+ extern unsigned calls[GpuMethodCount];
+ extern uint64_t budget;                                // bytes; BoCreate fails beyond it
+-extern bool refuseSubmit;
++extern unsigned refuseNthSubmit;                       // counts submissions and sparse binds, zero disables refusal
+ 
+ void finishAtOnce(bool);                               // whether a job is done as it is submitted; true at first
+ void finish(size_t count);                             // the oldest unfinished jobs
+diff --git a/tests/retirement.cpp b/tests/retirement.cpp
+index 9593d9c..ada8b14 100644
+--- a/tests/retirement.cpp
++++ b/tests/retirement.cpp
+@@ -72,9 +72,9 @@ struct Queue {
+     bool leftWhileRung = false;
+ 
+     void submit(int name, std::function<void()> handler = [] {}) {
+-        retirement.push({{++gpu.submitted, [this, name, handler] { finished.push_back(name); handler(); }}});
++        retirement.push({{0, [this, name, handler] { finished.push_back(name); handler(); }}}, ++gpu.submitted);
+     }
+-    void refuse(int name) { retirement.push({{0, [this, name] { finished.push_back(name); }}}); }
++    void refuse(int name) { retirement.push({{0, [this, name] { finished.push_back(name); }}}, gpu.submitted); }
+     void start() {
+         own = std::thread([this] {
+             retirement.run();
+@@ -142,6 +142,26 @@ void workTheGpuNeverSaw() {
+     expect("which comes with the work before it", queue.finished == std::vector{1, 2});
+ }
+ 
++void refusedAfterAJobWasAccepted() {
++    Queue queue;
++    queue.refuse(1);
++    queue.retirement.finishDone();
++    expect("no job before the first refusal", queue.finished == std::vector{1});
++    queue.retirement.push({}, ++queue.gpu.submitted);  // earlier segment, no work ends there
++    queue.refuse(2);
++    ++queue.gpu.submitted;                             // the first job in another batch was taken
++    queue.refuse(3);
++    queue.retirement.finishDone();
++    expect("no early completion", queue.finished == std::vector{1});
++    expect("unfinished work still holds its resources", queue.retirement.newest([](const Work &) { return true; }) == 2);
++    queue.gpu.reach(1);
++    queue.retirement.finishDone();
++    expect("the first segment is done", queue.finished == std::vector{1, 2});
++    queue.gpu.reach(2);
++    queue.retirement.finishDone();
++    expect("a partial batch retires once", queue.finished == std::vector{1, 2, 3});
++}
++
+ void nobodyWaits() {
+     Queue queue;
+     std::atomic<int> done = 0;
+@@ -224,6 +244,7 @@ int main() {
+     aHandlerWaitsForLaterWork();
+     aWaiterIsNotHeldUpByALaterHandler();
+     workTheGpuNeverSaw();
++    refusedAfterAJobWasAccepted();
+     nobodyWaits();
+     theGpuIsLost();
+     stoppingAnIdleQueue();
