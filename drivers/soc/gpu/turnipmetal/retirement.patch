@@ -40,11 +40,33 @@ index 994c79b..4ad5eab 100644
      return accepted ? queue->value : 0;
  }
  
+diff --git a/driver/CommandBuffer.mm b/driver/CommandBuffer.mm
+index b6c7594..ed2165d 100644
+--- a/driver/CommandBuffer.mm
++++ b/driver/CommandBuffer.mm
+@@ -10,7 +10,7 @@
+ 
+ @implementation AdrenoCommandBuffer {
+     AdrenoDevice *__unsafe_unretained _device;
+-    uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
++    uint64_t _value;                                   // the queue value for retirement, possibly zero on refusal
+ }
+ 
+ - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained {
+@@ -47,7 +47,7 @@ - (void)finishWithError:(NSError *)error {
+ 
+ - (void)waitUntilCompleted {
+     [self waitUntilScheduled];
+-    if (_value) [(AdrenoQueue *)self.commandQueue waitForValue:_value];
++    [(AdrenoQueue *)self.commandQueue waitForValue:_value];  // consecutive refusals can share zero
+     [super waitUntilCompleted];
+ }
+ 
 diff --git a/driver/Retirement.h b/driver/Retirement.h
-index d12ae26..ec773c7 100644
+index d12ae26..a3e74dd 100644
 --- a/driver/Retirement.h
 +++ b/driver/Retirement.h
-@@ -14,12 +14,13 @@ template <typename Timeline, typename Work> class Retirement {
+@@ -14,15 +14,24 @@ template <typename Timeline, typename Work> class Retirement {
  public:
      explicit Retirement(const Timeline &timeline) : _timeline(timeline) {}
  
@@ -52,41 +74,72 @@ index d12ae26..ec773c7 100644
 -    void push(std::vector<Work> submitted) {
 +    // A refused batch may have jobs in flight, including earlier segments without finished work of their own.
 +    // Keep its error, but retire every work in the batch at the queue's last accepted value.
-+    void push(std::vector<Work> submitted, uint64_t lastAccepted) {
++    void push(std::vector<Work> submitted, uint64_t lastAccepted, auto scheduled) {
++        if (submitted.empty()) return;
++        // A single submitter advances _pushed. On outright refusal a waiter can already see this value, even zero.
++        if (lastAccepted == _pushed) {
++            std::lock_guard lock(_lock);
++            _repeating = true;
++        }
++        for (Work &work : submitted) {
++            work.value = lastAccepted;
++            scheduled(work);                           // outside the lock, before any completion
++        }
          {
              std::lock_guard lock(_lock);
-             for (Work &work : submitted) {
+-            for (Work &work : submitted) {
 -                if (!work.value) work.value = _pushed;
-+                work.value = lastAccepted;
-                 _pushed = work.value;
-                 _work.push_back(std::move(work));
-             }
+-                _pushed = work.value;
+-                _work.push_back(std::move(work));
+-            }
++            for (Work &work : submitted) _work.push_back(std::move(work));
++            _pushed = lastAccepted;
++            _repeating = false;
+         }
+         _changed.notify_all();
+     }
+@@ -33,7 +42,7 @@ public:
+         while (!done(value)) _timeline.wait(value);
+         {
+             std::unique_lock lock(_lock);
+-            _changed.wait(lock, [&] { return _pushed >= value; });
++            _changed.wait(lock, [&] { return _pushed > value || (_pushed == value && !_repeating); });
+         }
+         if (std::unique_lock order(_finishing, std::try_to_lock); order) finish(value);
+     }
+@@ -97,5 +106,6 @@ private:
+     std::condition_variable _changed;
+     std::deque<Work> _work;
+     uint64_t _pushed = 0;                              // the newest value of any work, finished or not
++    bool _repeating = false;                          // another batch with this value has been announced but not yet queued
+     bool _stopping = false;
+ };
 diff --git a/driver/Submissions.mm b/driver/Submissions.mm
-index 9c87185..56cf3eb 100644
+index 9c87185..8e4ed77 100644
 --- a/driver/Submissions.mm
 +++ b/driver/Submissions.mm
-@@ -117,5 +117,5 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
-     adreno::Device *gpu = state.device->_gpu;
+@@ -118,3 +118,3 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
      const uint64_t first = state.submitted + 1;
 -    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
 +    const uint64_t value = adreno::submit(gpu, state.queue, batch.commands, batch.surfaces, batch.waits, batch.signals, &state.submitted);
      NSError *refusal = nil;
-     if (!value) {
-@@ -126,13 +126,11 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
-     for (Submitted &one : batch.finished) {
+@@ -125,9 +125,7 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     }
+-    for (Submitted &one : batch.finished) {
++    state.retirement->push(std::move(batch.finished), state.submitted, [&](Submitted &one) {
          if (!one.first) one.first = first;
 -        one.value = value;
          one.refusal = refusal;
-         [one.work wasSubmittedAs:value since:start error:refusal];
-     }
+-        [one.work wasSubmittedAs:value since:start error:refusal];
+-    }
 -    state.retirement->push(std::move(batch.finished));
-+    state.retirement->push(std::move(batch.finished), state.submitted);
++        [one.work wasSubmittedAs:one.value since:start error:refusal];
++    });
      if (!value)                                        // which no completed value will tell anyone of
-         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = state.retirement] { retirement->finishDone(); });
+@@ -135,3 +133,2 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
      batch = {};
 -    if (value) state.submitted = value;
      return refusal;
- }
 diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
 index cc3fd97..9457c10 100644
 --- a/tests/backend/backend_test.cpp
@@ -205,31 +258,36 @@ index aee2cad..b7f7071 100644
  void finishAtOnce(bool);                               // whether a job is done as it is submitted; true at first
  void finish(size_t count);                             // the oldest unfinished jobs
 diff --git a/tests/retirement.cpp b/tests/retirement.cpp
-index 9593d9c..ada8b14 100644
+index 9593d9c..6701a28 100644
 --- a/tests/retirement.cpp
 +++ b/tests/retirement.cpp
-@@ -72,9 +72,9 @@ struct Queue {
+@@ -72,9 +72,14 @@ struct Queue {
      bool leftWhileRung = false;
  
      void submit(int name, std::function<void()> handler = [] {}) {
 -        retirement.push({{++gpu.submitted, [this, name, handler] { finished.push_back(name); handler(); }}});
-+        retirement.push({{0, [this, name, handler] { finished.push_back(name); handler(); }}}, ++gpu.submitted);
++        retirement.push({{0, [this, name, handler] { finished.push_back(name); handler(); }}}, ++gpu.submitted, [](Work &) {});
++    }
++    uint64_t refuse(int name) {
++        uint64_t value = UINT64_MAX;
++        retirement.push({{0, [this, name] { finished.push_back(name); }}}, gpu.submitted,
++                        [&](const Work &work) { value = work.value; });
++        return value;
      }
 -    void refuse(int name) { retirement.push({{0, [this, name] { finished.push_back(name); }}}); }
-+    void refuse(int name) { retirement.push({{0, [this, name] { finished.push_back(name); }}}, gpu.submitted); }
      void start() {
          own = std::thread([this] {
              retirement.run();
-@@ -142,6 +142,26 @@ void workTheGpuNeverSaw() {
+@@ -142,6 +147,44 @@ void workTheGpuNeverSaw() {
      expect("which comes with the work before it", queue.finished == std::vector{1, 2});
  }
  
 +void refusedAfterAJobWasAccepted() {
 +    Queue queue;
-+    queue.refuse(1);
-+    queue.retirement.finishDone();
++    expect("the first refusal can publish zero", queue.refuse(1) == 0);
++    queue.retirement.wait(0);
 +    expect("no job before the first refusal", queue.finished == std::vector{1});
-+    queue.retirement.push({}, ++queue.gpu.submitted);  // earlier segment, no work ends there
++    queue.retirement.push({}, ++queue.gpu.submitted, [](Work &) {});  // earlier segment, no work ends there
 +    queue.refuse(2);
 +    ++queue.gpu.submitted;                             // the first job in another batch was taken
 +    queue.refuse(3);
@@ -244,14 +302,33 @@ index 9593d9c..ada8b14 100644
 +    expect("a partial batch retires once", queue.finished == std::vector{1, 2, 3});
 +}
 +
++void aHandlerWaitsForRefusedWork() {
++    for (bool partial : {false, true}) {
++        Queue queue;
++        uint64_t published = 0;
++        bool finishedInsideHandler = false;
++        queue.submit(1, [&] {
++            queue.retirement.wait(published);
++            finishedInsideHandler = queue.finished == std::vector{1, 2};
++        });
++        if (partial) ++queue.gpu.submitted;
++        published = queue.refuse(2);
++        expect("a refusal publishes its retirement fence", published == (partial ? 2u : 1u));
++        queue.gpu.reach(queue.gpu.submitted);
++        queue.retirement.wait(1);
++        expect("a handler finishes the refused work before returning", finishedInsideHandler);
++    }
++}
++
  void nobodyWaits() {
      Queue queue;
      std::atomic<int> done = 0;
-@@ -224,6 +244,7 @@ int main() {
+@@ -224,6 +267,8 @@ int main() {
      aHandlerWaitsForLaterWork();
      aWaiterIsNotHeldUpByALaterHandler();
      workTheGpuNeverSaw();
 +    refusedAfterAJobWasAccepted();
++    aHandlerWaitsForRefusedWork();
      nobodyWaits();
      theGpuIsLost();
      stoppingAnIdleQueue();

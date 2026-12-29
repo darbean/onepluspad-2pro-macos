@@ -226,15 +226,15 @@ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t peri
     if(since<frameDone_)since=frameDone_;
     if(done>frameDone_)frameDone_=done;
     if(period)__atomic_store_n(&refreshNs_,period,__ATOMIC_RELEASE);
-    const bool two=since<__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE);
+    // A wake can finish before the next service tick. In every policy
+    // only cadence is reliable until the new clock is published.
     uint32_t ran=0;
-    if(mode==2) {
-        // A wake can finish before the next service tick. Until its clock
-        // is in the history only the frame cadence is reliable.
-        const uint64_t activation=power_->activeSince();
-        if(since>=activation && activation==__atomic_load_n(&historyStart_,__ATOMIC_ACQUIRE))
-            ran=clocks_.average(since,done);
-    } else if(!two)ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    const uint64_t activation=power_->activeSince();
+    if(since>=activation && activation==__atomic_load_n(&historyStart_,__ATOMIC_ACQUIRE)) {
+        if(mode==2)ran=clocks_.average(since,done);
+        else if(since>=__atomic_load_n(&levelSince_,__ATOMIC_ACQUIRE))
+            ran=khz(__atomic_load_n(&level_,__ATOMIC_ACQUIRE));
+    }
     const bool reachable=governor_.frame(ran,khz(ceiling()),since,done,due,period);
     if(mode && ran && done>due && due>since && period) {
         __atomic_fetch_add(&missedFrames,1ULL+(uint64_t(reachable)<<32),__ATOMIC_RELAXED);
@@ -343,6 +343,13 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         /* After a wake or a recovery the GMU runs what it was started with. */
         const uint64_t activation=power_->activeSince();
         const bool restarted=activation!=__atomic_load_n(&historyStart_,__ATOMIC_RELAXED);
+        // A sleep and wake can both fit between two ticks. The new
+        // counter may be smaller even when the clock did not change.
+        if(restarted) {
+            haveSample_=false;
+            lastBusyPermille_=0;
+            burst_={};
+        }
         if(restarted || power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
             if(now<activation)now=activation;
             account(now);
@@ -471,6 +478,12 @@ bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
     khzNs_=0;
     haveSample_=power_->accessBegin(false);
     if(!haveSample_)return false;
+    // A concurrent wake between tick() and accessBegin() also breaks the interval.
+    if(power_->activeSince()!=__atomic_load_n(&historyStart_,__ATOMIC_RELAXED)) {
+        power_->accessEnd(false);
+        haveSample_=false;
+        return false;
+    }
     lastTicks_=readBusy();
     power_->accessEnd(false);
     lastSample_=now;

@@ -527,7 +527,7 @@ index 900ad7f..811435a 100644
      Recording &_recording;
      RenderPass &_pass;
 diff --git a/driver/Draws.mm b/driver/Draws.mm
-index 2b9dea1..1e5e232 100644
+index 2b9dea1..16be00a 100644
 --- a/driver/Draws.mm
 +++ b/driver/Draws.mm
 @@ -4,6 +4,7 @@
@@ -676,7 +676,7 @@ index 2b9dea1..1e5e232 100644
      readArguments();
      adreno::bindIndices(_commands, indices, vulkanType(indexType));
      adreno::drawIndexedIndirect(_commands, arguments);
-@@ -386,7 +453,7 @@
+@@ -386,14 +453,14 @@
  
  // A patch is one vertex, whose index is the patch's; see shader::TessellationFactors.
  void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance) {
@@ -685,6 +685,14 @@ index 2b9dea1..1e5e232 100644
      if (!indices.address) return vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
      adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
      vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
+ }
+ void Draws::drawPatchesIndirect(const adreno::Memory &indices, uint64_t arguments) {
+     static_assert(sizeof(MTLDrawPatchIndirectArguments) == sizeof(VkDrawIndirectCommand));
+-    if (!prepare(patches)) return;
++    if (!prepare(patches, false, 0, 0, indices.address ? 3u : 2u)) return;
+     readArguments();
+     if (!indices.address) return adreno::drawIndirect(_commands, arguments);
+     // With indices Vulkan's arguments have a base vertex, which is zero, before the base instance.
 @@ -489,7 +556,8 @@
          _recording.fail(@"a render pipeline of patches for an indirect command buffer that draws none");
          return false;
@@ -1094,7 +1102,7 @@ index 3df19d3..6a1c2f3 100644
  
  - (void)dealloc {
 diff --git a/driver/Recording.h b/driver/Recording.h
-index 2686f60..465edbb 100644
+index 2686f60..36b7471 100644
 --- a/driver/Recording.h
 +++ b/driver/Recording.h
 @@ -4,6 +4,7 @@
@@ -1105,7 +1113,7 @@ index 2686f60..465edbb 100644
  #include <initializer_list>
  #include <memory>
  #include <os/lock.h>
-@@ -17,6 +18,22 @@ class MeshMemory;
+@@ -17,6 +18,23 @@ class MeshMemory;
  // even if CALL gives the queue it gets here, which is not the one of the commands, jobs for them.
  using QueueCall = void (^)(adreno::Queue *_Nonnull queue);
  
@@ -1114,6 +1122,7 @@ index 2686f60..465edbb 100644
 +    adreno::RenderDecision choice = {};
 +    VkRect2D scissor = {}, area = {};
 +    uint32_t draws = 0, fetches = 0, blends = 0, samples = 0, layers = 0;
++    uint32_t knownDraws = 0, variants = 0;
 +    uint32_t depthFormat = 0, rateMap = 0, tenBitAttachments = 0, vkColors[8] = {};
 +    uint32_t loads = 0, stores = 0, resolves = 0, temporary = 0;
 +    uint64_t copies = 0, bytes = 0;
@@ -1128,7 +1137,7 @@ index 2686f60..465edbb 100644
  // The commands between two events: a submission waits before it starts and signals once it is done.
  struct Segment {
      QueueCall _Nullable call;                          // before all of it
-@@ -55,6 +72,19 @@ public:
+@@ -55,6 +73,19 @@ public:
      const std::vector<Segment> &segments() const { return _segments; }
      const std::vector<AdrenoResidencySet *> &residencySets() const { return _residencySets; }
  
@@ -1148,7 +1157,7 @@ index 2686f60..465edbb 100644
      struct Times { uint64_t start, end; };             // as mach_absolute_time
      Times finish(bool ran);                            // once the GPU is done with it, and it with what it used
  
-@@ -65,6 +95,17 @@ public:
+@@ -65,6 +96,17 @@ public:
      uint32_t steps = 0;                                // each of which left another compute pipeline and other push constants behind
  
  private:
@@ -1167,10 +1176,10 @@ index 2686f60..465edbb 100644
      std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
      std::vector<AdrenoResidencySet *> _residencySets;
 diff --git a/driver/Recording.mm b/driver/Recording.mm
-index e3c245e..f0a59a0 100644
+index e3c245e..ede66cb 100644
 --- a/driver/Recording.mm
 +++ b/driver/Recording.mm
-@@ -4,13 +4,320 @@
+@@ -4,13 +4,319 @@
  #import "MeshDraws.h"
  
  #include <algorithm>
@@ -1445,7 +1454,6 @@ index e3c245e..f0a59a0 100644
 +            }
 +        }
 +        const auto &colors = s.vkColors;
-+        const auto knownDraws = std::ranges::count_if(s.items, [](const DrawItem &d) { return d.pipeline != 0; });
 +        os_log_debug(frameLog(), "ErhaiStage q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
 +                     "n=%{public}u kind=%{public}s begin=%{public}llu end=%{public}llu mode=%{public}s "
 +                     "scissor=%{public}d,%{public}d,%{public}u,%{public}u area=%{public}d,%{public}d,%{public}u,%{public}u "
@@ -1463,7 +1471,7 @@ index e3c245e..f0a59a0 100644
 +                     s.coverage.cells, s.coverage.fullDraws, s.loadFrom, s.fragmentFrom, unsigned(s.historyShort),
 +                     s.coverage.pixels, s.coverage.fetchPixels, s.coverage.blendPixels, s.coverage.texturePixels,
 +                     s.coverage.fullFetch, s.coverage.fullBlend, s.coverage.fullTexture, s.sources.textureFrom, s.sources.declaredFrom,
-+                     s.rateMap, s.tenBitAttachments, unsigned(knownDraws), unsigned(s.fragments.size()),
++                     s.rateMap, s.tenBitAttachments, s.knownDraws, s.variants,
 +                     colors[0], colors[1], colors[2], colors[3], colors[4], colors[5], colors[6], colors[7], s.choice.reason ?: "unlabelled");
 +        ++ordinal;
 +    }
@@ -1492,7 +1500,7 @@ index e3c245e..f0a59a0 100644
  Recording::~Recording() = default;
  
  VkCommandBuffer Recording::commands() {
-@@ -118,14 +425,18 @@
+@@ -118,14 +424,18 @@
  Recording::Times Recording::finish(bool ran) {
      const uint64_t now = mach_absolute_time();
      Times times = {now, now};
@@ -1543,7 +1551,7 @@ index 84b71bc..da78f39 100644
      bool draws, readsArguments;                        // from memory, or whole commands
      VkRect2D drawn;                                    // the scissors of every draw together
 diff --git a/driver/RenderPass.mm b/driver/RenderPass.mm
-index 28a2ac5..22246c3 100644
+index 28a2ac5..c641038 100644
 --- a/driver/RenderPass.mm
 +++ b/driver/RenderPass.mm
 @@ -335,6 +335,12 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
@@ -1580,7 +1588,7 @@ index 28a2ac5..22246c3 100644
  
      hazards.beginScope();
      for (PassPart *part : parts) {
-@@ -409,13 +419,82 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
+@@ -409,13 +419,89 @@ VkRect2D join(const VkRect2D &a, const VkRect2D &b) {
              .pStencilAttachment = _stencil.texture ? &stencil : nullptr,
          };
          if (!tiles.empty()) adreno::expectTileFunctions(commands, tiles, _tile);
@@ -1618,11 +1626,18 @@ index 28a2ac5..22246c3 100644
 +            stage.tenBitAttachments = tenBitColors();
 +            for (uint32_t i = 0; i < _colors; ++i) stage.vkColors[i] = uint32_t(formatOf(_color[i]));
 +            stage.choice = recording.finishRendering(commands, items);
-+            if (!stage.choice.work.empty() && !items.empty()) {
-+                stage.items = std::move(items);
++            // SYSMEM and a full timestamp pool can leave no runs. The recorded bindings are still known.
++            if (!items.empty()) {
++                decltype(stage.fragments) fragments;
 +                for (PassPart *part : parts)
 +                    if (part->commandsMatter())
-+                        stage.fragments.insert(part->fragments.begin(), part->fragments.end());
++                        fragments.insert(part->fragments.begin(), part->fragments.end());
++                stage.knownDraws = uint32_t(std::ranges::count_if(items, [](const DrawItem &d) { return d.pipeline != 0; }));
++                stage.variants = uint32_t(fragments.size());
++                if (!stage.choice.work.empty()) {
++                    stage.items = std::move(items);
++                    stage.fragments = std::move(fragments);
++                }
 +            }
 +            forEachAttachment([&](const Attachment &one) {
 +                if (!one.texture) return;
@@ -1665,30 +1680,23 @@ index 28a2ac5..22246c3 100644
  
      bool counted = false;
 diff --git a/driver/Submissions.mm b/driver/Submissions.mm
-index 56cf3eb..72c906e 100644
+index 8e4ed77..1936194 100644
 --- a/driver/Submissions.mm
 +++ b/driver/Submissions.mm
-@@ -70,4 +70,5 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
-     std::vector<adreno::SurfaceUse> surfaces;
+@@ -71,2 +71,3 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
      std::vector<adreno::EventPoint> waits, signals;
 +    std::vector<Recording *> traces;                   // in job order, once per recording in this batch
      std::vector<Submitted> finished;                   // work whose last commands these are
- };
-@@ -114,4 +115,5 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
- 
+@@ -115,2 +116,3 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
  NSError *Submissions::submit(Batch &batch, uint64_t start) {
 +    const uint64_t before = batch.traces.empty() ? 0 : mach_absolute_time();
      State &state = *_state;
-     adreno::Device *gpu = state.device->_gpu;
-@@ -124,4 +126,6 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
-         for (const adreno::EventPoint &point : batch.signals) adreno::signal(gpu, point.event, point.value);
-     }
+@@ -120,2 +122,4 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
+     NSError *refusal = nil;
 +    for (size_t i = 0; i < batch.traces.size(); ++i)
 +        batch.traces[i]->submitted(adreno::queueIdentity(state.queue), first, value, before, uint32_t(i), uint32_t(batch.traces.size()));
-     for (Submitted &one : batch.finished) {
-         if (!one.first) one.first = first;
-@@ -189,5 +193,8 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
-             }
+     if (!value) {
+@@ -189,3 +193,6 @@ explicit Calls(adreno::Device *gpu) : gpu(gpu), queue(adreno::makeQueue(gpu)), d
              if (segment->call && !failure) batch.waits.push_back(makeCall(segment->call, work));
 -            if (named != recording) nameSurfaces(*recording, batch.surfaces);
 +            if (named != recording) {
@@ -1696,7 +1704,6 @@ index 56cf3eb..72c906e 100644
 +                if (recording->traceFrame) batch.traces.push_back(recording);
 +            }
              named = recording;
-             if (segment->commands && !failure) batch.commands.push_back(segment->commands);
 diff --git a/driver/Texture.h b/driver/Texture.h
 index 57ce205..a038656 100644
 --- a/driver/Texture.h

@@ -915,30 +915,40 @@ static void testJointWorkTargets()
 static void testRecoveryClockHistory()
 {
     constexpr uint64_t Ms=1000000;
-    GovernedDesk g;
-    gpuPolicy(3);
-    g.dcvs.serviceTick(gEnv.now);
-    gEnv.now+=2*Ms;
-    g.power.lock();
-    CHECK(g.power.beginRecovery()==kIOReturnSuccess);
-    // Even recovery at the same clock ends the previous history interval.
-    g.power.endRecovery(true,g.power.votedLevel(),g.power.votedBus());
-    g.power.unlock();
-    const uint64_t start=gEnv.now;
-    CHECK(g.power.activeSince()==start);
-    uint32_t misses;
-    uint64_t quiet,times;
-    bool reachable;
-    gEnv.now+=2*Ms;
-    g.dcvs.noteFrame(start,gEnv.now,start+Ms,Ms);
-    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
-    CHECK(!misses); // no reliable frequency until service sees the restart
-    g.dcvs.serviceTick(gEnv.now);
-    gEnv.now+=2*Ms;
-    g.dcvs.noteFrame(start+2*Ms,gEnv.now,start+3*Ms,Ms);
-    erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
-    CHECK(misses==1);
-    gpuPolicy(0);
+    for(unsigned profile:{0u,2u,3u}) {
+        GovernedDesk g;
+        gpuPolicy(profile);
+        gHw.busyTicks=uint64_t(A830_XO_HZ)/100;
+        g.dcvs.serviceTick(gEnv.now);
+        gEnv.now+=20*Ms;
+        g.power.lock();
+        CHECK(g.power.beginRecovery()==kIOReturnSuccess);
+        // Even recovery at the same clock ends the previous history interval.
+        gHw.busyTicks=0;
+        g.power.endRecovery(true,g.power.votedLevel(),g.power.votedBus());
+        g.power.unlock();
+        const uint64_t start=gEnv.now;
+        CHECK(g.power.activeSince()==start);
+        uint32_t misses;
+        uint64_t quiet,times;
+        bool reachable;
+        gEnv.now+=2*Ms;
+        g.dcvs.noteFrame(start,gEnv.now,start+Ms,Ms);
+        erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+        CHECK(!misses); // no reliable frequency until service sees the restart
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(!g.dcvs.stats().windows && !g.dcvs.stats().busyNs);
+        gEnv.now+=2*Ms;
+        g.dcvs.noteFrame(start+2*Ms,gEnv.now,start+3*Ms,Ms);
+        erhai_gpu_feedback(&misses,&quiet,&reachable,&times);
+        CHECK(misses==unsigned(profile!=0) && !times);
+        // A 1 ms busy interval in the next 16 ms window counts exactly once.
+        gHw.busyTicks=uint64_t(A830_XO_HZ)/1000;
+        gEnv.now+=14*Ms;
+        g.dcvs.serviceTick(gEnv.now);
+        CHECK(g.dcvs.stats().windows==1 && g.dcvs.stats().busyNs==Ms);
+        gpuPolicy(0);
+    }
 }
 
 static void testFeedbackDoesNotChangePolicy()
