@@ -801,6 +801,49 @@ static void testInteractiveSources()
     CHECK(tr.domainInteractiveFloorKhz(2, 1900, &sources) && !sources);
 }
 
+static void testMigrationFloorBoundaries()
+{
+    using namespace sm8750thermal::governor;
+    const auto migrate = [](bool prime, unsigned adaptive, bool active, bool fromIdle, uint32_t khz, unsigned score) {
+        Tracker tr{};
+        tr.halfLife = 32000;
+        tr.adaptive = adaptive;
+        ThreadLoad prev{}, next{};
+        tr.contextSwitch(0, 1000, nullptr, &prev);
+        tr.cores[0].burstSlot = (1000ULL << 14) | (active ? 2048u : 0u) | score;
+        next.lastCore = 2;
+        tr.contextSwitch(0, 1200, fromIdle ? nullptr : &prev, &next, khz, kPrimeOpps[15],
+                         true, 0, true, false, prime);
+        unsigned sources = 0;
+        const auto floor = tr.coreInteractiveFloorKhz(0, 1200, &sources);
+        CHECK(sources == (adaptive ? 0u : 1u));
+        return floor;
+    };
+    CHECK(migrate(true, 0, true, false, kPrimeOpps[3], 768) == kInteractiveFloorKhz);
+    CHECK(!migrate(false, 1, true, false, kPrimeOpps[3], 768));
+    CHECK(!migrate(true, 1, false, false, kPrimeOpps[3], 768));
+    CHECK(!migrate(true, 1, true, true, kPrimeOpps[3], 768));
+    CHECK(!migrate(true, 1, true, false, kPrimeOpps[2], 768));
+    CHECK(!migrate(true, 1, true, false, kPrimeOpps[4], 768));
+    CHECK(!migrate(true, 1, true, false, kPrimeOpps[3], kInteractiveThreshold));
+
+    // At the threshold one 10 us decay rounds back to 512. The second
+    // switch sees the full 20 us, and the third cannot revive the floor.
+    Tracker tr{};
+    tr.halfLife = 32000;
+    tr.adaptive = 1;
+    ThreadLoad threads[4]{};
+    tr.contextSwitch(0, 1000, nullptr, &threads[0]);
+    tr.cores[0].burstSlot = (1000ULL << 14) | 2048u | kInteractiveThreshold;
+    for (unsigned i = 1; i <= 3; ++i) {
+        const unsigned now = 1000 + i * 10;
+        threads[i].lastCore = 2;
+        tr.contextSwitch(0, now, &threads[i - 1], &threads[i], kPrimeOpps[3], kPrimeOpps[15],
+                         true, 0, true, false, true);
+        CHECK(bool(tr.coreInteractiveFloorKhz(0, now)) == (i == 1));
+    }
+}
+
 static void testPrimeIdleProjection()
 {
     using namespace sm8750thermal;
@@ -1070,6 +1113,8 @@ int main()
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testPrimeReversals();
     registered_callbacks::testPrimeRunnableHandoff();
+    registered_callbacks::testPrimeMigrationCarry();
+    testMigrationFloorBoundaries();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     return 0;
 }

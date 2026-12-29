@@ -568,6 +568,60 @@ void testPrimeRunnableHandoff()
     alternate(0, 1, PERFCONTROL_CLASS_NONUI, 300, true);
 }
 
+void testPrimeMigrationCarry()
+{
+    // All three threads are light. Two local handoffs establish the destination
+    // floor. Dropping it for the third switch adds two writes 200 us apart.
+    const auto exercise = [](int cls, bool newEpoch, bool capped) {
+        TestDomain hw;
+        schedState.coreDomain[6] = 1;
+        tracker.adaptive = 1;
+        governor::ThreadLoad a{1000, 0, 0, 0, 0}, b = a, migrant = a;
+        migrant.lastCore = 8;
+        perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, nullptr}, first{PERFCONTROL_CLASS_UI, &a},
+            second{PERFCONTROL_CLASS_UI, &b}, incoming{cls, &migrant};
+        const auto dispatch = [&](uint64_t t, perfcontrol_thread_data &off, perfcontrol_thread_data &on) {
+            clockNow = t;
+            installed.csw(CONTEXT_SWITCH, 6, t, 0, &off, &on, nullptr, nullptr);
+        };
+        dispatch(10000, idle, first);
+        dispatch(10200, first, second);
+        dispatch(10400, second, first);
+        CHECK(hw.mmio1 == 3 && schedState.levelChanges[1] == 1);
+        const auto before = tracker.cores[6].burstSlot;
+        if (newEpoch) ++tracker.adaptive;
+        if (capped) schedState.sched[1].maxLevel = 2;
+        dispatch(10600, first, incoming);
+        CHECK(tracker.cores[6].shortSlot & governor::Moved);
+        unsigned sources = 0;
+        const auto floor = tracker.coreInteractiveFloorKhz(6, clockNow, &sources);
+        CHECK(!sources);
+        if (newEpoch || cls == PERFCONTROL_CLASS_BACKGROUND || cls == PERFCONTROL_CLASS_UTILITY) {
+            CHECK(!floor && !hw.mmio1);
+            dispatch(10800, incoming, second);
+            CHECK(hw.mmio1 == 3 && schedState.prime.loadInteractive[1] == 1);
+            return;
+        }
+        CHECK(floor == governor::kInteractiveFloorKhz);
+        CHECK(tracker.cores[6].burstSlot == (before & ~(uint64_t(3) << 12)));
+        if (capped) {
+            CHECK(hw.mmio1 == 2 && schedState.transitions[1][governor::Causes + governor::Ceiling] == 1);
+            return;
+        }
+        CHECK(hw.mmio1 == 3);
+        dispatch(10800, incoming, second);
+        CHECK(hw.mmio1 == 3 && schedState.levelChanges[1] == 1 && !schedState.prime.loadInteractive[1]);
+        dispatch(11000, second, idle);
+        CHECK(!hw.mmio1 && !tracker.coreInteractiveFloorKhz(6, clockNow));
+    };
+    exercise(PERFCONTROL_CLASS_UI, false, false);
+    exercise(PERFCONTROL_CLASS_NONUI, false, false);
+    exercise(PERFCONTROL_CLASS_BACKGROUND, false, false);
+    exercise(PERFCONTROL_CLASS_UTILITY, false, false);
+    exercise(PERFCONTROL_CLASS_UI, true, false);
+    exercise(PERFCONTROL_CLASS_UI, false, true);
+}
+
 void testEstimateFallsPerSleepNotPerPreemption()
 {
     TestDomain hw;

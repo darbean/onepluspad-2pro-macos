@@ -286,7 +286,7 @@ class Tracker {
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
   void contextSwitch(unsigned cpu, uint64_t now, ThreadLoad *off, ThreadLoad *on,
                      uint32_t curKhz = 0, uint32_t maxKhz = 0, bool floorEligible = true, uint64_t onWait = 0,
-                     bool criticalTask = false, bool primeNonUI = false)
+                     bool criticalTask = false, bool nonUI = false, bool prime = false)
   {
     if (cpu >= kCores) return;
     CoreLoad &core = cores[cpu];
@@ -312,6 +312,7 @@ class Tracker {
     if (on) on->lastCore = cpu+1;
     const uint64_t ms = halfLife / 32;
     const unsigned epoch = __atomic_load_n(&adaptive, __ATOMIC_RELAXED);
+    bool carryMigration = false;
     if (ms && epoch) {
       // The core owns the integrator. Readers only see a single packed
       // snapshot. Split long runs at the last two 8 ms boundaries in O(1).
@@ -321,7 +322,8 @@ class Tracker {
       unsigned history = old & (Running-1u);
       uint64_t completed = uint8_t(old >> 16), open = uint8_t(old >> 24);
       const bool changed = __atomic_load_n(&core.windowEpoch, __ATOMIC_RELAXED) != epoch;
-      if (!core.windowStart || now < core.rqStamp || changed) {
+      const bool reset = !core.windowStart || now < core.rqStamp || changed;
+      if (reset) {
         completed = 0;
         open = windowCode(curKhz);
         core.windowStart = now;
@@ -355,7 +357,12 @@ class Tracker {
       const uint64_t snapshot = (startMs<<32) | (open<<24) | (completed<<16) | flags | history;
       __atomic_store_n(&core.shortSlot, snapshot, __ATOMIC_RELAXED);
       if (changed) __atomic_store_n(&core.windowEpoch, epoch, __ATOMIC_RELEASE);
-      if (moved) floorEligible = false;
+      if (moved) {
+        // Migration contributes no burst credit. A continuous Prime handoff can
+        // still use the destination's own decaying floor at the current request.
+        carryMigration = prime && off && floorEligible && !reset && curKhz == kInteractiveFloorKhz;
+        floorEligible = false;
+      }
     } else if (core.windowStart) {
       core.windowStart = 0;
       __atomic_store_n(&core.shortSlot, 0ULL, __ATOMIC_RELAXED);
@@ -400,7 +407,7 @@ class Tracker {
       if (off) {
         // A runnable NONUI worker resuming on the same Prime core has
         // contributed queue load. Let prior credit decay across preemption.
-        if (!(epoch && primeNonUI && sameCore && runnable)) {
+        if (!(epoch && prime && nonUI && sameCore && runnable)) {
           burst += kHandoffBoost;
           source = 1;
         }
@@ -412,7 +419,13 @@ class Tracker {
     }
     if (burst > kInteractiveMax) burst = kInteractiveMax;
     const uint64_t burstActive = (on && floorEligible) ? (1u << 11) : 0u;
-    __atomic_store_n(&core.burstSlot, (since << 14) | (source << 12) | burstActive | burst, __ATOMIC_RELAXED);
+    uint64_t nextBurstSlot = (since << 14) | (source << 12) | burstActive | burst;
+    if (carryMigration && (prevBurstSlot & (1u << 11)) && burst >= kInteractiveThreshold) {
+      // Clear the increment tag but keep the decay origin. Repeated short
+      // migrations must not round the same few microseconds away each time.
+      nextBurstSlot = prevBurstSlot & ~(uint64_t(3) << 12);
+    }
+    __atomic_store_n(&core.burstSlot, nextBurstSlot, __ATOMIC_RELAXED);
 
     const uint32_t idleWall = rqWallSlot > leftWall ? rqWallSlot : leftWall;
     const uint32_t idleFi = rqFiSlot > leftFi ? rqFiSlot : leftFi;

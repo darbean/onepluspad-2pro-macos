@@ -110,9 +110,9 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         const bool critical = oncore && (oncore->perfctl_class == PERFCONTROL_CLASS_UI ||
                                         oncore->perfctl_class == PERFCONTROL_CLASS_ABOVEUI ||
                                         oncore->perfctl_class == PERFCONTROL_CLASS_REALTIME);
-        const bool primeNonUI = d == 1 && oncore && oncore->perfctl_class == PERFCONTROL_CLASS_NONUI;
+        const bool nonUI = oncore && oncore->perfctl_class == PERFCONTROL_CLASS_NONUI;
         tracker.contextSwitch(cpu, timestamp, off, threadLoad(oncore), curKhz, maxKhz, interactiveFloorEligible(oncore),
-                              oncore ? oncore->scheduling_latency_at_same_basepri : 0, critical, primeNonUI);
+                              oncore ? oncore->scheduling_latency_at_same_basepri : 0, critical, nonUI, d == 1);
     }
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
