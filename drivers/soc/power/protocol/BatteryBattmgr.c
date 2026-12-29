@@ -281,8 +281,10 @@ int pagani_bm_receive(PbmState *b, const uint8_t *data, uint32_t length)
     const uint32_t property = pbat_le32(data + 12), value = pbat_le32(data + 16), result = pbat_le32(data + 20);
     if (opcode != kFields[b->cursor].opcode || property != pagani_bm_property(b, b->cursor)) {b->ignored++; return PbmIgnored;}
     b->responses++;
-    if (result) {
-        b->errors++;
+    /* qcom_battmgr_buck_read: a successful reply can carry the invalid current sentinel.
+     * Keep counting replies and firmware errors separately from valid measurements. */
+    if (result || (b->cursor == PbmCurrent && value == (uint32_t)INT32_MIN)) {
+        if (result) b->errors++;
         b->valid &= ~pagani_bm_bit(b->cursor);
     } else {
         b->value[b->cursor] = (int32_t)value;

@@ -131,6 +131,16 @@ public:
         number->release();
         return ok;
     }
+    const OSObject *getProperty(const char *key) const {
+        auto found = properties_.find(key);
+        return found == properties_.end() ? nullptr : found->second;
+    }
+    void removeProperty(const char *key) {
+        auto found = properties_.find(key);
+        if (found == properties_.end()) return;
+        found->second->release();
+        properties_.erase(found);
+    }
     ~IOService() override {
         for (auto &property : properties_) property.second->release();
     }

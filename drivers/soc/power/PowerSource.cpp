@@ -280,6 +280,19 @@ static AppleSmartBattery *published;
 void invalidate() { if (published) published->stale(); }
 void wake() { if (published) published->wake(); }
 
+// Sm8750Thermal needs each gauge reply even when unrelated fields such as USB online fail.
+// Pair its uptime (ms) with the temperature in centi-C or the sign of the measured current.
+void publishPackSamples(IOService *owner, const PbmState &b, bool ready, const uint64_t readAt[PbmFields]) {
+    const bool present = ready && pagani_bm_has(&b, PbmPresent) && b.value[PbmPresent] == 1;
+    const int32_t temp = b.value[PbmTemperature], current = b.value[PbmCurrent];
+    if (present && pagani_bm_has(&b, PbmTemperature) && readAt[PbmTemperature] && temp > 0 && temp <= 7000)
+        owner->setProperty("PackThermalSample", (readAt[PbmTemperature] << 16) | uint16_t(temp), 64);
+    else owner->removeProperty("PackThermalSample");
+    if (present && pagani_bm_has(&b, PbmCurrent) && readAt[PbmCurrent] && current != INT32_MIN)
+        owner->setProperty("PackCurrentSample", (readAt[PbmCurrent] << 1) | uint64_t(current < 0), 64);
+    else owner->removeProperty("PackCurrentSample");
+}
+
 bool publish(IOService *owner, const PbmState &b, const Sm8750ChargeContract &c, const ChargeView &view, uint64_t now) {
     const int fields[] = {PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature,
                           PbmChargeCounter, PbmDesign, PbmFull, PbmUsbOnline};

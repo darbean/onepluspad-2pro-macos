@@ -170,6 +170,19 @@ static void test_oplus(void)
     pagani_bm_refresh(&b, 1);
     CHECK(run_cycle(&b, &f) == 31);   /* and health, cycles, design, full, rating, authentication */
     CHECK(f.asked_battery[11] && f.asked_battery[30] && f.asked_battery[40] && !f.asked_battery[25] && !f.asked_battery[26]);
+    /* Only current expires on an invalid reading. The same cycle still reports temperature and VBUS. */
+    f.battery[9] = INT32_MIN;
+    f.battery[12] = 3010;
+    f.usb[1] = 5000000;
+    pagani_bm_refresh(&b, 0);
+    run_cycle(&b, &f);
+    CHECK(!pagani_bm_has(&b, PbmCurrent) && !b.errors);
+    CHECK(pagani_bm_has(&b, PbmTemperature) && b.value[PbmTemperature] == 3010);
+    CHECK(pagani_bm_has(&b, PbmUsbVoltage) && b.value[PbmUsbVoltage] == 5000000);
+    f.battery[9] = -812000;
+    pagani_bm_refresh(&b, 0);
+    run_cycle(&b, &f);
+    CHECK(pagani_bm_has(&b, PbmCurrent) && b.value[PbmCurrent] == -812000);
 }
 
 static void test_qti(void)

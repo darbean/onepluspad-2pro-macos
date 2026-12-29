@@ -338,6 +338,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("TelemetryValid", false);
     flag("ConnectorStatusKnown", false); flag("AdapterContractKnown", false);
     number("ChannelGeneration", epoch); number("ChargerGeneration", pd);
+    publishPackSamples(runtime.service, session.battery, session.ready, session.readAt);
     number("BatteryFieldsValid", 0, 64);
     clearMeasurements(); connector(uptimeMs());
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
@@ -455,7 +456,8 @@ static void sample(uint64_t now) {
     view.enabled = enable.known ? enable.value == 1 : !pagani_bm_has(&b, PbmChargeEnable) || b.value[PbmChargeEnable];
     view.raised = m.raised(facts(now));
     view.mv = m.supply.raisedMv(m.fixedMv); view.ma = m.supply.lockedUA / 1000;
-    bool valid = publish(runtime.service, b, session.contract, view, now);
+    publishPackSamples(runtime.service, b, session.ready, session.readAt);
+    const bool valid = publish(runtime.service, b, session.contract, view, now);
     flag("TelemetryValid", valid);
     number("LastRefreshUptimeMS", now, 64);
     if (valid) {
@@ -531,7 +533,7 @@ static Facts facts(uint64_t now) {
         s.cyclesKnown && s.authKnown &&
         v[PbmVoltage] > 0 && v[PbmCapacity] >= 0 && v[PbmCapacity] <= 10000 && v[PbmCurrent] != INT32_MIN;
     f.battery.mv = v[PbmVoltage] / 1000;
-    f.battery.ma = -v[PbmCurrent] / 1000;            // the firmware reports discharge positive
+    if (f.battery.known) f.battery.ma = int(-int64_t(v[PbmCurrent]) / 1000);  // discharge positive
     f.battery.temp = v[PbmTemperature] / 10;         // 0.01 C
     f.battery.capacity = uint32_t(v[PbmCapacity]);
     f.battery.cycles = s.cycles;
