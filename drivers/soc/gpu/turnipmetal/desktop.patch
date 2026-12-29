@@ -694,10 +694,10 @@ index 3bf5250..f621078 100644
      readArguments();
 diff --git a/driver/FrameTrace.h b/driver/FrameTrace.h
 new file mode 100644
-index 0000000..27feeb1
+index 0000000..834cdb9
 --- /dev/null
 +++ b/driver/FrameTrace.h
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,248 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include "../backend/draw_trace.h"
@@ -728,8 +728,11 @@ index 0000000..27feeb1
 +        return {blendTicks, groups <= blendLimit ? groups : 0u};
 +    }
 +
++    static constexpr auto ignoreTile = [](uint32_t, uint64_t, uint64_t, uint64_t) {};
++
++    template <typename Visit = decltype(ignoreTile)>
 +    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
-+                std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX, bool paired = false) {
++                std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX, bool paired = false, Visit visit = ignoreTile) {
 +        if (paired && split == UINT32_MAX) return false;
 +        const uint32_t extra = split == UINT32_MAX ? 0 : paired ? 2 : 1;
 +        if (extra && (split >= kinds.size() || kinds[split] != texturedBlend)) return false;
@@ -759,8 +762,13 @@ index 0000000..27feeb1
 +                    const auto j = 2 + i + t * step + (i > split ? extra : 0);
 +                    const uint64_t ticks = marks[j + 1 + (i == split ? extra : 0)] - marks[j];
 +                    if (i == split) {
-+                        prefix += marks[j + 1] - marks[j];
-+                        if (paired) middle += marks[j + 2] - marks[j + 1];
++                        const uint64_t before = marks[j + 1] - marks[j];
++                        prefix += before;
++                        if (paired) {
++                            const uint64_t inside = marks[j + 2] - marks[j + 1];
++                            middle += inside;
++                            visit(t, before, inside, ticks - before - inside);
++                        }
 +                    }
 +                    sum += ticks;
 +                    if (ticks > peak) {
@@ -1110,10 +1118,10 @@ index 2686f60..b9f4b41 100644
      std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
      std::vector<AdrenoResidencySet *> _residencySets;
 diff --git a/driver/Recording.mm b/driver/Recording.mm
-index e3c245e..4de236d 100644
+index e3c245e..f258a05 100644
 --- a/driver/Recording.mm
 +++ b/driver/Recording.mm
-@@ -4,13 +4,293 @@
+@@ -4,13 +4,300 @@
  #import "MeshDraws.h"
  
  #include <algorithm>
@@ -1268,11 +1276,19 @@ index e3c245e..4de236d 100644
 +            RenderPhases p;
 +            marks.resize(r.count);
 +            const bool detailed = _phases.split && r.mode && !strcmp(r.mode, "gmem");
++            const auto probeItems = r.probeAfter ? runItems(s, r.probeRun) : std::span<const DrawItem>{};
++            // Tile numbers are execution ordinals. All marks have been checked before the first callback.
++            auto logTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix) {
++                if (probeItems.empty()) return;
++                os_log_debug(frameLog(), "ErhaiTile q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
++                             "n=%{public}u probe=%{public}u tile=%{public}u prefix=%{public}llu middle=%{public}llu suffix=%{public}llu",
++                             identity, _value, _batchIndex, _submitStart, ordinal, r.probeRun, tile, prefix, middle, suffix);
++            };
 +            const bool valid = r.mode && r.count && !r.overflow &&
 +                vkGetQueryPoolResults(device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
 +                                      marks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
 +                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed, r.kinds,
-+                         r.probeAfter ? r.probeRun : UINT32_MAX, r.probeEnd != 0);
++                         r.probeAfter ? r.probeRun : UINT32_MAX, r.probeEnd != 0, logTile);
 +            os_log_debug(frameLog(), "ErhaiPhase q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
 +                         "n=%{public}u arm=%{public}u tiles=%{public}u count=%{public}u overflow=%{public}u valid=%{public}u "
 +                         "setup=%{public}llu prepare=%{public}llu body=%{public}llu tileEnd=%{public}llu tail=%{public}llu",
@@ -1290,9 +1306,8 @@ index e3c245e..4de236d 100644
 +                             r.probeRun, r.probeAfter, r.probeAfter ? r.work[r.probeRun].draws : 0u, p.prefix, p.probed,
 +                             r.probeEnd, p.middle);
 +            if (valid && r.probeAfter) {
-+                const auto items = runItems(s, r.probeRun);
-+                for (unsigned i = 0; i < items.size(); ++i) {
-+                    const auto &d = items[i];
++                for (unsigned i = 0; i < probeItems.size(); ++i) {
++                    const auto &d = probeItems[i];
 +                    os_log_debug(frameLog(), "ErhaiItem q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
 +                                 "n=%{public}u item=%{public}u pipe=%{public}u planes=%{public}u width=%{public}u "
 +                                 "height=%{public}u format=%{public}u filters=%{public}u sources=%{public}u blends=%{public}u "
@@ -1408,7 +1423,7 @@ index e3c245e..4de236d 100644
  Recording::~Recording() = default;
  
  VkCommandBuffer Recording::commands() {
-@@ -118,14 +398,18 @@
+@@ -118,14 +405,18 @@
  Recording::Times Recording::finish(bool ran) {
      const uint64_t now = mach_absolute_time();
      Times times = {now, now};
@@ -2672,7 +2687,7 @@ index 56789c7..0a7595e 100644
      layout.push_constant_size = pushConstantBytes;
  
 diff --git a/tests/hazards.cpp b/tests/hazards.cpp
-index 702e71f..cf303c7 100644
+index 702e71f..f8c3b19 100644
 --- a/tests/hazards.cpp
 +++ b/tests/hazards.cpp
 @@ -1,5 +1,6 @@
@@ -2682,7 +2697,7 @@ index 702e71f..cf303c7 100644
  #include "../driver/Hazards.h"
  
  #include <cstdio>
-@@ -197,9 +198,283 @@ void tablesOfBothKinds() {
+@@ -197,9 +198,296 @@ void tablesOfBothKinds() {
      }
  }
  
@@ -2735,6 +2750,19 @@ index 702e71f..cf303c7 100644
 +        p.decode(0, 29, uneven, 13, 2, true, repeated, UINT32_MAX, true) ||
 +        p.decode(0, 29, earlier, 15, 2, true, repeated, 0, true) ||
 +        p.decode(0, 29, inner, 17, 2, true, repeated, 0)) failures++;
++    // Probe the last run. Distinct durations expose swapped tiles and swapped boundaries.
++    uint64_t paired[] = {0, 1, 2, 11, 12, 13, 15, 18, 19, 20, 21, 22, 23, 27, 32, 38, 39};
++    unsigned emitted = 0;
++    auto checkTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix) {
++        if (tile != emitted || prefix != 3 * tile + 1 || middle != 3 * tile + 2 || suffix != 3 * tile + 3) failures++;
++        ++emitted;
++    };
++    if (!p.decode(0, 39, paired, 17, 2, true, repeated, 2, true, checkTile) ||
++        emitted != 2 || p.prefix != 5 || p.middle != 7 || p.probed != 21) failures++;
++    paired[16] = 37;  // A reversed last mark must invalidate even the first tile.
++    if (p.decode(0, 39, paired, 17, 2, true, repeated, 2, true, checkTile) ||
++        !p.decode(0, 29, later, 15, 2, true, repeated, 2, false, checkTile) ||
++        !p.decode(7, 40, marks, 2, 2, false, {}, UINT32_MAX, false, checkTile) || emitted != 2) failures++;
 +    DrawItem item = {};
 +    item.plane(10, 10, 1);
 +    item.plane(7, 20, 2);
