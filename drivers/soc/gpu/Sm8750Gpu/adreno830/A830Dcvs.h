@@ -100,6 +100,7 @@ public:
     void setAcd(bool running);          /* ACD came up or went away: the knob ceiling and its reason (stats().ceilingWhy) */
     /* UniXNU-piano: the external ceiling (adreno830_dcvs_set_ceiling) changed: apply it at the next tick, which this wakes. */
     void noteCeiling();
+    void notePolicyChange();
 
     /* Pure helpers (tested directly). */
     uint8_t levelAtLeast(uint32_t khz) const;   /* lowest level >= khz, the top when none */

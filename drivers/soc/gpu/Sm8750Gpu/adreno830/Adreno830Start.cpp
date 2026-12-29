@@ -155,7 +155,7 @@ struct Adreno830Device {
     A830Dcvs dcvs;
     Sm8750TsensIo tsens_io;
     void *power_mutex;
-    char power_event;
+    Adreno830ServiceEvent power_event;
     bool power_bound;
 };
 
@@ -855,16 +855,11 @@ void envSleepUs(void *,uint32_t us) {os().sleep_us(us);}
 void envDelayUs(void *,uint32_t us) {os().delay_us(us);}
 void envLock(void *) {os().mutex_lock(g830.power_mutex);}
 void envUnlock(void *) {os().mutex_unlock(g830.power_mutex);}
-void envWait(void *,uint64_t deadline_ns)
-{
-    const uint64_t now=nowUs()*1000;
-    const uint64_t us=deadline_ns>now?(deadline_ns-now+999)/1000:1;
-    os().wait(&g830.power_event,uint32_t(us>4000000000ull?4000000000ull:us));
-}
-void envWake(void *) {os().wake(&g830.power_event);}
+void envWait(void *,uint64_t deadline_ns) {g830.power_event.wait(g830.power_env,deadline_ns);}
+void envWake(void *) {g830.power_event.wake(g830.power_env);}
 void envWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_ns)
 {
-    os().wait_until(event,ready,argument,deadline_ns/1000);
+    os().wait_until(event,ready,argument,deadline_ns/1000+(deadline_ns%1000!=0));
 }
 void envWakeEvent(void *,const void *event) {os().wake(event);}
 IOReturn envStartThread(void *,void (*body)(void *),void *argument)

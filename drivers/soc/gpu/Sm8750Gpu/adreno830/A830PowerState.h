@@ -57,6 +57,24 @@ struct A830PowerEnv {
     void (*wakeEvent)(void *context,const void *event);
 };
 
+/* All producers share this event. The single waiter returns directly to the next service tick. */
+class Adreno830ServiceEvent {
+    uint32_t pending_=0;
+public:
+    void wait(const A830PowerEnv &env,uint64_t deadlineNs)
+    {
+        const auto ready=[](void *p) {return __atomic_load_n(static_cast<uint32_t *>(p),__ATOMIC_ACQUIRE)!=0;};
+        if(!ready(&pending_))env.waitEvent(env.context,&pending_,ready,&pending_,deadlineNs);
+        // Acquire all wakes up to this tick, including one racing the timeout. Later wakes stay pending.
+        __atomic_exchange_n(&pending_,0u,__ATOMIC_ACQUIRE);
+    }
+    void wake(const A830PowerEnv &env)
+    {
+        __atomic_exchange_n(&pending_,1u,__ATOMIC_RELEASE);
+        env.wakeEvent(env.context,&pending_);
+    }
+};
+
 /* Arguments of A830PowerOps::gmuStart. */
 struct A830GmuStartArgs {
     uint8_t level,bus;      /* GMU level and DDR bus level of the first GX_BW_PERF_VOTE (HFI M9) */

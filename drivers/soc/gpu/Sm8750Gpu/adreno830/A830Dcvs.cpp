@@ -185,12 +185,16 @@ void A830Dcvs::updateWakeTargets()
 void A830Dcvs::noteSubmit()
 {
     const uint64_t now=env_.nowNs(env_.context);
+    // Publish the timestamp before the worker can consume this submission.
+    // A delayed producer must not overwrite a later submission's timestamp.
+    uint64_t previous=__atomic_load_n(&lastSubmitNs_,__ATOMIC_RELAXED);
+    while(now>previous && !__atomic_compare_exchange_n(&lastSubmitNs_,&previous,now,false,
+                                                       __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
     __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
     if(__atomic_load_n(&adaptiveGpu,__ATOMIC_RELAXED))
         __atomic_fetch_add(&activity,1ULL,__ATOMIC_RELAXED);
-    const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.sm8750_gpu_busy). */
-    const bool burst=now-previous>=ms(config_.burstGapMs);
+    const bool burst=now>=previous && now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
     // An armed probe already covers this submission. The worker disarms before its
@@ -203,7 +207,10 @@ void A830Dcvs::noteSubmit()
 
 void A830Dcvs::noteInput()
 {
-    __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
+    if(__atomic_load_n(&adaptiveGpu,__ATOMIC_ACQUIRE)) {
+        // The optional screen rule relies on service ticks to notice the display callback's word.
+        if(power_->config().screenSlumber==A830SlumberOff)return;
+    } else __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
     env_.wake(env_.context);
 }
 
@@ -271,6 +278,13 @@ void A830Dcvs::noteCeiling() {
     env_.wake(env_.context);
 }
 
+void A830Dcvs::notePolicyChange()
+{
+    __atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
+    // An in-progress tick can still arm its old snapshot. Always request a fresh scan on re-entry.
+    env_.wake(env_.context);
+}
+
 /* ---- service thread ------------------------------------------------------------------------------------------------ */
 
 uint64_t A830Dcvs::serviceTick(uint64_t now)
@@ -332,7 +346,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const uint64_t refresh=__atomic_load_n(&refreshNs_,__ATOMIC_ACQUIRE);
         const uint64_t budget=refresh>=ms(2) && refresh<=base?refresh:base;
         // Disarm before sampling so a concurrent first High submission cannot be lost.
-        if(probes)__atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
+        __atomic_store_n(&probeArmed_,0u,__ATOMIC_SEQ_CST);
         const auto queues=probes && ops_.queues?ops_.queues(ops_.context):A830QueueProgress{};
         const bool pending=queues.desktop();
         const uint32_t sent=pending?queues.highSent:queues.highDone;
@@ -698,7 +712,10 @@ extern "C" uint64_t erhai_gpu_activity()
 
 extern "C" uint32_t erhai_gpu_feedback(unsigned policy,uint32_t *misses,uint64_t *quiet,bool *reachable,uint64_t *times)
 {
-    __atomic_store_n(&adaptiveGpu,(policy==3 || policy==4)?2u:uint32_t(policy>=2),__ATOMIC_RELAXED);
+    const uint32_t mode=(policy==3 || policy==4)?2u:uint32_t(policy>=2);
+    if(__atomic_exchange_n(&adaptiveGpu,mode,__ATOMIC_ACQ_REL)!=mode) {
+        if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->notePolicyChange();
+    }
     *times=__atomic_exchange_n(&measuredUs,0ULL,__ATOMIC_RELAXED);
     const uint64_t counts=__atomic_exchange_n(&missedFrames,0ULL,__ATOMIC_RELAXED);
     *reachable=(counts>>32)!=0;

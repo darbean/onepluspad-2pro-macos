@@ -17,16 +17,17 @@ static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, 
 static uint32_t temperature = 450;
 static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 
-static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
+static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c,
+                     const A830PowerEnv &env=gPowerEnv, A830PowerConfig pc={})
 {
     resetAll();
-    CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
-    CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+    CHECK(power.init(pc,gIo,env,gPowerOps)==kIOReturnSuccess);
+    CHECK(recovery.init(A830RecoveryConfig{},gIo,env,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
     power.start(c.initialLevel,c.initialBus);
     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
     static const Sm8750TsensIo sensors={nullptr,tsens};
     temperature=450;
-    CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+    CHECK(dcvs.init(c,table,gIo,env,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
     CHECK(dcvs.start()==kIOReturnSuccess);
 }
 
@@ -141,7 +142,7 @@ static void testIdleRace()
     gHw.readHook=[&](uint8_t window,uint32_t offset,uint32_t *) {
         if(window==A830PowerWinGmu && offset==M(A8XX_GMUCX_POWER_COUNTER_XOCLK_H_0) && gEnv.wakes==0) {
             const uint64_t now=gEnv.now;
-            gEnv.now-=65000000;g.dcvs.noteSubmit();gEnv.now=now;   // its time is not stored yet
+            gEnv.now-=65000000;g.dcvs.noteSubmit();gEnv.now=now;   // delayed submission already older than idleMs
             gHw.readHook=nullptr;
         }
         return false;
@@ -149,6 +150,22 @@ static void testIdleRace()
     gEnv.now+=20000000;
     CHECK(g.dcvs.serviceTick(gEnv.now)<=gEnv.now+1000000 && g.dcvs.isIdle());
     gEnv.now+=1000000;
+    g.dcvs.serviceTick(gEnv.now);
+    CHECK(!g.dcvs.isIdle());
+}
+
+static void testOutOfOrderSubmit()
+{
+    GovernedDesk g;
+    g.dcvs.noteSubmit();
+    g.dcvs.serviceTick(gEnv.now);
+    gEnv.now+=90000000;
+    g.dcvs.noteSubmit();
+    const auto bursts=g.dcvs.stats().burstStarts;
+    gEnv.now-=80000000;  // an earlier producer finishes after the new one
+    g.dcvs.noteSubmit();
+    CHECK(g.dcvs.stats().burstStarts==bursts);
+    gEnv.now+=100000000;
     g.dcvs.serviceTick(gEnv.now);
     CHECK(!g.dcvs.isIdle());
 }
@@ -366,7 +383,9 @@ static void testInputPrewakeAndBoost()
     uint64_t quiet,times;
     bool reachable;
     erhai_gpu_feedback(2,&misses,&quiet,&reachable,&times);
+    const auto adaptiveWakes=gEnv.wakes;
     sm8750_gpu_input_boost();
+    CHECK(gEnv.wakes==adaptiveWakes);
     gEnv.now+=Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerSlumber);
@@ -546,6 +565,121 @@ static void testProbeRearm()
     }
 }
 
+static void gpuPolicy(unsigned mode)
+{
+    uint32_t misses;
+    uint64_t quiet,times;
+    bool reachable;
+    erhai_gpu_feedback(mode,&misses,&quiet,&reachable,&times);
+}
+
+static void testServiceWakes()
+{
+    // Like assert_wait_deadline, the channel accepts a wake only after registration.
+    struct Channel {
+        A830PowerEnv env=gPowerEnv;
+        Adreno830ServiceEvent service;
+        const void *registered=nullptr;
+        std::function<void()> beforeRegister,afterCheck;
+    } channel;
+    auto &env=channel.env;
+    env.context=&channel;
+    env.wake=[](void *p) {
+        auto &c=*static_cast<Channel *>(p);
+        ++gEnv.wakes;
+        c.service.wake(c.env);
+    };
+    env.wakeEvent=[](void *p,const void *event) {
+        auto &c=*static_cast<Channel *>(p);
+        if(c.registered==event)c.registered=nullptr;
+    };
+    env.waitEvent=[](void *p,const void *event,bool (*ready)(void *),void *arg,uint64_t deadline) {
+        auto &c=*static_cast<Channel *>(p);
+        if(c.beforeRegister)c.beforeRegister();
+        c.registered=event;
+        if(!ready(arg)) {
+            if(c.afterCheck)c.afterCheck();
+            if(c.registered)gEnv.now=deadline;
+        }
+        c.registered=nullptr;
+    };
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig config;
+    config.acd=true;
+    initBin2(power,recovery,dcvs,config,env);
+    const uint64_t start=gEnv.now,period=1000000000ull/144;
+    const auto normal=dcvs.serviceTick(start);
+    gpuPolicy(3);
+    channel.service.wait(env,normal);
+    CHECK(gEnv.now==start);
+    dcvs.noteFrame(start,start,start,period);
+    channel.beforeRegister=[&] {++gQueues.highSent;dcvs.noteSubmit();};
+    channel.service.wait(env,dcvs.serviceTick(start));
+    CHECK(gQueues.highSent==1 && gEnv.now==start);
+    channel.beforeRegister=nullptr;
+    const auto probe=dcvs.serviceTick(start);
+    CHECK(probe==start+period/2);
+
+    for(unsigned off:{0u,2u}) {
+        const auto before=gEnv.wakes;
+        gpuPolicy(off);
+        CHECK(gEnv.wakes==before+1);
+        gpuPolicy(3);
+        CHECK(gEnv.wakes==before+2);
+        gpuPolicy(4);
+        dcvs.noteInput();
+        CHECK(gEnv.wakes==before+2);
+        ++gQueues.highSent;
+        dcvs.noteSubmit();
+        CHECK(gEnv.wakes==before+3);
+        channel.service.wait(env,probe);
+        CHECK(gEnv.now==start);
+    }
+
+    // The old queue snapshot can re-arm after both transitions. Its deadline must not delay the fresh scan.
+    gOps.during=[&](const std::string &op) {
+        if(op=="queues") {gQueues={};gpuPolicy(0);gpuPolicy(3);}
+    };
+    const auto stale=dcvs.serviceTick(start);
+    gOps.during=nullptr;
+    channel.service.wait(env,stale);
+    CHECK(gEnv.now==start && dcvs.serviceTick(start)==normal);
+
+    channel.afterCheck=[] {adreno830_dcvs_set_ceiling(342000);};
+    channel.service.wait(env,normal);
+    channel.afterCheck=nullptr;
+    dcvs.serviceTick(start);
+    CHECK(gEnv.now==start && dcvs.khz(dcvs.ceiling())==342000);
+    channel.beforeRegister=[&] {recovery.report(A830FaultHfi,0);};
+    channel.service.wait(env,normal);
+    channel.beforeRegister=nullptr;
+    CHECK(gEnv.now==start && recovery.pending());
+    const auto next=dcvs.serviceTick(start);
+    CHECK(recovery.stats().recoveries==1 && power.phase()==A830PowerActive);
+    channel.service.wait(env,next);
+    CHECK(gEnv.now==next);
+    adreno830_dcvs_set_ceiling(0);
+    gpuPolicy(0);
+    erhai_gpu_activity();
+}
+
+static void testAdaptiveScreenWake()
+{
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830PowerConfig pc;
+    pc.screenSlumber=A830SlumberCxKeep;
+    initBin2(power,recovery,dcvs,{},gPowerEnv,pc);
+    gpuPolicy(3);
+    for(unsigned off:{1u,0u}) {
+        const auto before=gEnv.wakes;
+        pagani_screen_state=off;
+        dcvs.noteInput();
+        dcvs.serviceTick(gEnv.now);
+        CHECK(gEnv.wakes==before+1 && power.screenOff()==bool(off));
+    }
+    gpuPolicy(0);
+}
+
 static void testQuietRelease()
 {
     A830Governor frames;
@@ -705,6 +839,8 @@ int main()
 {
     testDeadlineProbe();
     testProbeRearm();
+    testServiceWakes();
+    testAdaptiveScreenWake();
     testQuietRelease();
     testOppMaxPublication();
     testFullTableAndAcd();
@@ -715,6 +851,7 @@ int main()
     testDisplayedFrames();
     testIdleAndResume();
     testIdleRace();
+    testOutOfOrderSubmit();
     testInputPrewakeAndBoost();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
