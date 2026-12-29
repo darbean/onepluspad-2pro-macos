@@ -1,5 +1,5 @@
 diff --git a/backend/adreno.h b/backend/adreno.h
-index acfd4c6..00ffca9 100644
+index acfd4c6..657b778 100644
 --- a/backend/adreno.h
 +++ b/backend/adreno.h
 @@ -8,6 +8,7 @@
@@ -42,7 +42,7 @@ index acfd4c6..00ffca9 100644
  // ---- recording
  
  // A command buffer with the heap bound, ready for vkCmd calls. When the GPU has no memory for it, what is recorded goes nowhere and
-@@ -89,6 +101,35 @@ ShaderLink link(ShaderCode *);
+@@ -89,6 +101,42 @@ ShaderLink link(ShaderCode *);
  VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
  void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
  
@@ -66,9 +66,16 @@ index acfd4c6..00ffca9 100644
 +    uint32_t first, count, tiles;
 +    bool overflow;
 +    uint32_t probeRun, probeAfter;                    // zero draws before the cut means no probe
-+    bool targeted;                                   // cut before a repeated final shape
++    uint32_t probeEnd;                               // exclusive draw index, zero for a single cut
++    bool targeted;                                   // selected a repeated shape
 +    std::vector<uint8_t> kinds;
 +    std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
++
++    bool validProbe(uint32_t draws) const {
++        if (!probeAfter) return !probeEnd && !targeted;
++        if (probeAfter >= draws || (probeEnd && (!targeted || probeEnd >= draws))) return false;
++        return !targeted || (probeEnd ? probeEnd : draws) > probeAfter + 1;
++    }
 +};
 +void traceDraw(VkCommandBuffer, uint32_t slots, uint32_t sources, uint32_t blends, uint64_t prior, uint64_t pixels, bool full,
 +               bool detail = false);
@@ -78,7 +85,7 @@ index acfd4c6..00ffca9 100644
  struct Dispatch {
      uint32_t threadsPerThreadgroup[3];
      uint32_t threadgroups[3];                          // or, when indirect is set, read from there
-@@ -231,10 +272,12 @@ struct EventPoint { Event *event; uint64_t value; };
+@@ -231,10 +279,12 @@ struct EventPoint { Event *event; uint64_t value; };
  struct SurfaceUse { VkDeviceMemory surface; bool written; };
  
  // Submits on the calling thread and returns the queue's value once this work is done, or zero when the kernel refused it. Without
@@ -107,10 +114,10 @@ index 8742ae8..d03aac7 100644
      std::vector<const char *> extensions = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
 diff --git a/backend/draw_trace.h b/backend/draw_trace.h
 new file mode 100644
-index 0000000..ecf31be
+index 0000000..7e1615b
 --- /dev/null
 +++ b/backend/draw_trace.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,44 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include <stddef.h>
@@ -132,20 +139,27 @@ index 0000000..ecf31be
 +        format = pixelFormat;
 +    }
 +
-+    // Prefer a single interior cut before the trailing repeated texture shape.
-+    // This says nothing about whether the images have the same contents.
-+    static uint32_t boundary(std::span<const DrawItem> items) {
-+        if (items.size() < 3) return 0;
-+        const auto &last = items.back();
-+        if (last.planes != 1 || !last.pipeline || !last.width || !last.height) return 0;
-+        size_t start = items.size() - 1;
-+        while (start) {
-+            const auto &d = items[start - 1];
-+            if (d.planes != 1 || d.pipeline != last.pipeline || d.format != last.format ||
-+                d.width != last.width || d.height != last.height) break;
-+            --start;
++    // Bound the longest repeated texture shape with a preceding draw. A trailing
++    // group already ends at the run timestamp. Shape implies no content equality.
++    static uint32_t boundary(std::span<const DrawItem> items, uint32_t &endExclusive) {
++        size_t after = 0, longest = 1;
++        for (size_t i = 0; i < items.size();) {
++            const size_t first = i++;
++            const auto &d = items[first];
++            if (d.planes != 1 || !d.pipeline || !d.width || !d.height) continue;
++            while (i < items.size()) {
++                const auto &next = items[i];
++                if (next.planes != 1 || next.pipeline != d.pipeline || next.format != d.format ||
++                    next.width != d.width || next.height != d.height) break;
++                ++i;
++            }
++            if (first && i - first > longest) {
++                after = first;
++                longest = i - first;
++            }
 +        }
-+        return start + 1 < items.size() ? uint32_t(start) : 0;
++        endExclusive = after && after + longest < items.size() ? uint32_t(after + longest) : 0;
++        return uint32_t(after);
 +    }
 +};
 diff --git a/backend/heap.cc b/backend/heap.cc
@@ -201,7 +215,7 @@ index 994c79b..d803c42 100644
  uint64_t newestFault(const Queue *queue) { return kernel::slot(queue->kernel.fault_slot); }
  
 diff --git a/backend/record.cc b/backend/record.cc
-index e014413..4d264c7 100644
+index e014413..c43ca97 100644
 --- a/backend/record.cc
 +++ b/backend/record.cc
 @@ -2,6 +2,7 @@
@@ -212,7 +226,7 @@ index e014413..4d264c7 100644
  
  namespace adreno {
  
-@@ -36,6 +37,118 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
+@@ -36,6 +37,120 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
      return commands;
  }
  
@@ -225,7 +239,8 @@ index e014413..4d264c7 100644
 +    cmd->draw_work = {pixels, prior, 1, full, sources, blends};
 +}
 +
-+static uint32_t shapeCut(std::span<const DrawItem> items, const tu_draw_trace &t, size_t offset, uint32_t first, uint32_t end) {
++static uint32_t shapeCut(std::span<const DrawItem> items, const tu_draw_trace &t, size_t offset,
++                         uint32_t first, uint32_t end, uint32_t &endExclusive) {
 +    if (items.empty() || items.size() != t.draws) return 0;
 +    if (offset > items.size() || end - first > items.size() - offset) return 0;
 +    auto run = items.subspan(offset, end - first);
@@ -235,7 +250,7 @@ index e014413..4d264c7 100644
 +        if (w.draws != 1 || w.pixels != d.pixels || w.prior != d.prior ||
 +            w.full != d.full || w.sources != d.sources || w.blends != d.blends) return 0;
 +    }
-+    return DrawItem::boundary(run);
++    return DrawItem::boundary(run, endExclusive);
 +}
 +
 +RenderDecision finishRendering(VkCommandBuffer commands, RenderQueries queries, std::span<const DrawItem> items) {
@@ -250,10 +265,10 @@ index e014413..4d264c7 100644
 +        result.lrzWriteBlocked = t->lrz_write_blocked;
 +        result.kinds.reserve(t->count);
 +        result.work.reserve(t->count);
-+        // Restore the original grouping before Turnip checks the query budget. Keep at most
-+        // one interior timestamp per tile. A new secondary always starts a fresh run.
++        // Restore the original grouping before Turnip checks the query budget.
++        // A new secondary always starts a fresh run.
 +        if (queries.sampleBlend) {
-+            // Reservoir sampling over splittable textured blends. Keep one cut regardless of pass length.
++            // Reservoir sampling over splittable textured blends. Probe only one run per pass.
 +            uint32_t eligible = 0, run = 0;
 +            for (uint32_t i = 0; i < t->count; ++run) {
 +                const uint32_t first = i++;
@@ -268,14 +283,15 @@ index e014413..4d264c7 100644
 +            const uint32_t first = i++;
 +            while (i < t->count && t->cuts[i].continuation) ++i;
 +            auto w = t->cuts[first].work;
-+            uint32_t cut = 0;
++            uint32_t cut = 0, stop = 0;
 +            // One debug row per draw. Limit bursts to 32 rows per pass.
 +            if (result.kinds.size() == queries.probeRun && i - first > 1 && i - first <= 32) {
 +                result.probeRun = queries.probeRun;
-+                result.probeAfter = shapeCut(items, *t, drawsBefore, first, i);
++                result.probeAfter = shapeCut(items, *t, drawsBefore, first, i, result.probeEnd);
 +                result.targeted = result.probeAfter != 0;
 +                if (!result.targeted) result.probeAfter = 1 + arc4random_uniform(i - first - 1);
 +                cut = first + result.probeAfter;
++                if (result.probeEnd) stop = first + result.probeEnd;
 +            }
 +            result.kinds.push_back(t->cuts[first].kind);
 +            t->cuts[kept++] = t->cuts[first];
@@ -287,7 +303,7 @@ index e014413..4d264c7 100644
 +                w.full += extra.full;
 +                w.sources |= extra.sources;
 +                w.blends |= extra.blends;
-+                if (j == cut) t->cuts[kept++] = t->cuts[j];
++                if (j == cut || j == stop) t->cuts[kept++] = t->cuts[j];
 +            }
 +            drawsBefore += w.draws;
 +            result.work.push_back({w.pixels, w.prior, w.draws, w.full, w.sources, w.blends});
@@ -322,7 +338,7 @@ index e014413..4d264c7 100644
 +        result.kinds.clear();
 +        result.work.clear();
 +        result.probeRun = 0;
-+        result.probeAfter = 0;
++        result.probeAfter = result.probeEnd = 0;
 +        result.targeted = false;
 +    }
 +    return result;
@@ -678,10 +694,10 @@ index c830d89..0d055b8 100644
      readArguments();
 diff --git a/driver/FrameTrace.h b/driver/FrameTrace.h
 new file mode 100644
-index 0000000..60ac001
+index 0000000..27feeb1
 --- /dev/null
 +++ b/driver/FrameTrace.h
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,240 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include "../backend/draw_trace.h"
@@ -703,7 +719,7 @@ index 0000000..60ac001
 +    static constexpr uint8_t texturedBlend = 6;
 +    uint32_t groups = 0, hot = 0, peakTile = 0;
 +    uint64_t hotTicks = 0, peakTicks = 0;
-+    uint64_t prefix = 0, probed = 0;                  // sum over tiles, independent of the winner
++    uint64_t prefix = 0, middle = 0, probed = 0;                  // sum over tiles, independent of the winner
 +    // Same row budget as the per-draw trace in backend/record.cc. Flushes consume no slots here.
 +    static constexpr uint32_t blendLimit = 32;
 +    uint64_t blendTicks[blendLimit] = {};
@@ -713,8 +729,9 @@ index 0000000..60ac001
 +    }
 +
 +    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
-+                std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX) {
-+        const bool extra = split != UINT32_MAX;
++                std::span<const uint8_t> kinds = {}, uint32_t split = UINT32_MAX, bool paired = false) {
++        if (paired && split == UINT32_MAX) return false;
++        const uint32_t extra = split == UINT32_MAX ? 0 : paired ? 2 : 1;
 +        if (extra && (split >= kinds.size() || kinds[split] != texturedBlend)) return false;
 +        const uint64_t step = 3 + kinds.size() + extra;
 +        if (detailed ? (!tiles || count != 1 + step * tiles) : (count != 2 || !kinds.empty())) return false;
@@ -739,9 +756,12 @@ index 0000000..60ac001
 +                uint64_t sum = 0, peak = 0;
 +                uint32_t tile = 0;
 +                for (uint32_t t = 0; t < tiles; ++t) {
-+                    const auto j = 2 + i + t * step + (i > split);
-+                    const uint64_t ticks = marks[j + 1 + (i == split)] - marks[j];
-+                    if (i == split) prefix += marks[j + 1] - marks[j];
++                    const auto j = 2 + i + t * step + (i > split ? extra : 0);
++                    const uint64_t ticks = marks[j + 1 + (i == split ? extra : 0)] - marks[j];
++                    if (i == split) {
++                        prefix += marks[j + 1] - marks[j];
++                        if (paired) middle += marks[j + 2] - marks[j + 1];
++                    }
 +                    sum += ticks;
 +                    if (ticks > peak) {
 +                        peak = ticks;
@@ -1090,10 +1110,10 @@ index 2686f60..b9f4b41 100644
      std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
      std::vector<AdrenoResidencySet *> _residencySets;
 diff --git a/driver/Recording.mm b/driver/Recording.mm
-index e3c245e..be7bfc6 100644
+index e3c245e..4de236d 100644
 --- a/driver/Recording.mm
 +++ b/driver/Recording.mm
-@@ -4,13 +4,291 @@
+@@ -4,13 +4,293 @@
  #import "MeshDraws.h"
  
  #include <algorithm>
@@ -1126,7 +1146,7 @@ index e3c245e..be7bfc6 100644
 +        total += r.work[i].draws;
 +    }
 +    const auto &work = r.work[run];
-+    if (total != s.draws || work.draws > 32 || (r.probeAfter && run == r.probeRun && r.probeAfter >= work.draws)) return {};
++    if (total != s.draws || work.draws > 32 || (run == r.probeRun && !r.validProbe(work.draws))) return {};
 +    const auto items = std::span(s.items).subspan(first, work.draws);
 +    uint64_t pixels = 0, prior = 0;
 +    uint32_t full = 0, sources = 0, blends = 0;
@@ -1252,7 +1272,7 @@ index e3c245e..be7bfc6 100644
 +                vkGetQueryPoolResults(device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
 +                                      marks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
 +                p.decode(ticks[0], ticks[1], marks.data(), r.count, r.tiles, detailed, r.kinds,
-+                         r.probeAfter ? r.probeRun : UINT32_MAX);
++                         r.probeAfter ? r.probeRun : UINT32_MAX, r.probeEnd != 0);
 +            os_log_debug(frameLog(), "ErhaiPhase q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
 +                         "n=%{public}u arm=%{public}u tiles=%{public}u count=%{public}u overflow=%{public}u valid=%{public}u "
 +                         "setup=%{public}llu prepare=%{public}llu body=%{public}llu tileEnd=%{public}llu tail=%{public}llu",
@@ -1263,10 +1283,12 @@ index e3c245e..be7bfc6 100644
 +                             "n=%{public}u runs=%{public}u entries=%{public}u lead=%{public}llu flush=%{public}llu "
 +                             "m0=%{public}llu m1=%{public}llu m2=%{public}llu m3=%{public}llu "
 +                             "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu "
-+                             "probe=%{public}u after=%{public}u items=%{public}u prefix=%{public}llu probed=%{public}llu",
++                             "probe=%{public}u after=%{public}u items=%{public}u prefix=%{public}llu probed=%{public}llu "
++                             "endExclusive=%{public}u middle=%{public}llu",
 +                             identity, _value, _batchIndex, _submitStart, ordinal, unsigned(r.kinds.size()), p.entries, p.lead, p.run[8],
 +                             p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7],
-+                             r.probeRun, r.probeAfter, r.probeAfter ? r.work[r.probeRun].draws : 0u, p.prefix, p.probed);
++                             r.probeRun, r.probeAfter, r.probeAfter ? r.work[r.probeRun].draws : 0u, p.prefix, p.probed,
++                             r.probeEnd, p.middle);
 +            if (valid && r.probeAfter) {
 +                const auto items = runItems(s, r.probeRun);
 +                for (unsigned i = 0; i < items.size(); ++i) {
@@ -1386,7 +1408,7 @@ index e3c245e..be7bfc6 100644
  Recording::~Recording() = default;
  
  VkCommandBuffer Recording::commands() {
-@@ -118,14 +396,18 @@
+@@ -118,14 +398,18 @@
  Recording::Times Recording::finish(bool ran) {
      const uint64_t now = mach_absolute_time();
      Times times = {now, now};
@@ -2156,7 +2178,7 @@ index bad55b7..45ef27f 100644
  0056-ir3-Keep-liveness-and-next-uses-only-for-what-is-liv.patch
 +0057-tu-Trace-sampled-desktop-passes.patch
 diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
-index cb99a1c..125872e 100644
+index cb99a1c..e56b7f8 100644
 --- a/tests/backend/backend_test.cpp
 +++ b/tests/backend/backend_test.cpp
 @@ -171,10 +171,12 @@ static shader::SamplerState linear(float lodMax) {
@@ -2183,14 +2205,14 @@ index cb99a1c..125872e 100644
      VkCommandBuffer first = commands();
      CHECK(run(queue, first));
      recycle(device, first);
-@@ -1221,6 +1227,268 @@ static std::set<std::string> about(char letter, const std::string &seen) {
+@@ -1221,6 +1227,296 @@ static std::set<std::string> about(char letter, const std::string &seen) {
  
  constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
  
 +// A timestamp slot in tu_query_pool.cc holds availability then result. Use an ordinary timestamp at slot
 +// zero to locate this pool in the executed IBs, and check that every marker writes its own complete slot.
 +static void checkPhaseWrites(const fake::Job &job, uint32_t count, uint32_t capacity, bool detailed,
-+                             std::span<const unsigned> atRun = {}, bool orderedReads = true) {
++                             unsigned expectedDraws, std::span<const unsigned> atRun = {}, bool orderedReads = true) {
 +    uint64_t result = 0, base = 0;
 +    unsigned writes = 0, starts = 0, ends = 0, draws = 0, fences = 0;
 +    uint32_t previous = 0, before = 0, counter = 0, reference = 0;
@@ -2229,7 +2251,7 @@ index cb99a1c..125872e 100644
 +                    if (pos == 1) CHECK(!draws);
 +                    if (pos >= 2 && pos < stride - 1) CHECK(draws == atRun[pos - 2]);
 +                    if (orderedReads && !atRun.empty() && (pos == 4 || pos == 7)) CHECK(fences == 1);
-+                    if (pos == stride - 1) CHECK(atRun.empty() ? draws != 0 : draws == 6);
++                    if (pos == stride - 1) CHECK(draws == expectedDraws);
 +                }
 +                fences = 0;
 +                ++writes;
@@ -2295,17 +2317,18 @@ index cb99a1c..125872e 100644
 +            if (base == 1) CHECK(!both.prior && !both.sources && !both.blends);
 +            else CHECK(both.prior == uint64_t(3) << 61 && both.sources == 48 && both.blends == 6);
 +        }
-+        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {atRun, r.kinds.size()});
++        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, 6, {atRun, r.kinds.size()});
 +        recycle(device, buffer);
 +        for (auto child : children) recycle(device, child);
 +        vkDestroyQueryPool(device->handle, pool, nullptr);
 +    }
-+    // Adjacent equal masks from different children must remain distinct. The tight pool
-+    // could hold both original runs, but cannot also hold the interior timestamp.
-+    enum Input { NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate };
-+    for (Input input : {NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate}) {
-+        const bool tight = input == Tight, flush = input == AfterFlush;
-+        const uint32_t capacity = tight ? 2 + 5 * tiles : 4096;
++    // Adjacent equal masks from different children must remain distinct. The tight pools
++    // have room for the original runs and all but the last interior timestamp per tile.
++    enum Input { NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate, Interior, TightInterior };
++    for (Input input : {NoneGiven, Matching, Reordered, Short, Tight, AfterFlush, Aggregate, Interior, TightInterior}) {
++        const bool paired = input == Interior || input == TightInterior;
++        const bool tight = input == Tight || input == TightInterior, flush = input == AfterFlush;
++        const uint32_t capacity = tight ? 2 + (paired ? 6 : 5) * tiles : 4096;
 +        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 +                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
 +        VkQueryPool pool;
@@ -2314,15 +2337,16 @@ index cb99a1c..125872e 100644
 +        VkCommandBuffer buffer = commands(), children[2];
 +        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
 +        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
-+        DrawItem items[6] = {};
++        DrawItem items[7] = {};
 +        unsigned n = 0;
 +        for (auto &child : children) {
 +            child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
-+            for (unsigned i = 0; i < 3; ++i) {
++            const unsigned count = paired && &child != children ? 4 : 3;
++            for (unsigned i = 0; i < count; ++i) {
 +                auto &d = items[n++];
 +                d.pipeline = 1;
 +                // An undivided first run is one cut for three draws. Only the second has a shape change.
-+                d.plane(&child == children || i ? 128 : 64, 64, 2);
++                d.plane(&child == children || (i && i < 3) ? 128 : 64, 64, 2);
 +                d.pixels = i + 1;
 +                d.full = !i;
 +                d.sources = d.blends = 1u << i;
@@ -2334,10 +2358,32 @@ index cb99a1c..125872e 100644
 +        }
 +        // Same masks, dimensions and total pixels, but the two individual costs are swapped.
 +        if (input == Reordered) std::swap(items[4].pixels, items[5].pixels);
-+        const unsigned length = input == NoneGiven ? 0 : input == Short ? 5 : 6;
++        const unsigned length = input == NoneGiven ? 0 : input == Short ? n - 1 : n;
 +        const auto r = finishRendering(buffer, {pool, 1, true, flush ? UINT32_MAX : 1u, flush}, {items, length});
-+        CHECK(r.targeted == (input == Matching || input == Aggregate || flush));
++        CHECK(r.targeted == (input == Matching || input == Aggregate || flush || input == Interior));
 +        if (r.targeted) CHECK(r.probeAfter == 1);
++        CHECK(r.probeEnd == (input == Interior ? 3u : 0u));
++        CHECK(r.validProbe(paired ? 4 : 3));
++        if (input == Interior) {
++            auto bad = r;
++            bad.probeAfter = 0;
++            CHECK(!bad.validProbe(4));
++            bad.probeAfter = 2;
++            CHECK(!bad.validProbe(4));
++            bad.probeAfter = 1;
++            bad.targeted = false;
++            CHECK(!bad.validProbe(4));
++            bad.targeted = true;
++            bad.probeEnd = 4;
++            CHECK(!bad.validProbe(4));
++            bad.probeEnd = 0;
++            bad.probeAfter = 3;
++            CHECK(!bad.validProbe(4));
++            bad.targeted = false;
++            CHECK(bad.validProbe(4));
++            bad.probeAfter = 4;
++            CHECK(!bad.validProbe(4));
++        }
 +        if (flush) {
 +            // The first secondary contributes one draw, a flush, then two ordered draws in one cut.
 +            CHECK(r.probeRun == 3 && r.work.size() == 4 && r.tiles == tiles && !r.overflow);
@@ -2345,20 +2391,24 @@ index cb99a1c..125872e 100644
 +            CHECK(r.count == 1 + 8 * tiles);
 +            CHECK(run(queue, buffer));
 +            const unsigned cuts[] = {0, 1, 1, 3, 4};
-+            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, cuts, false);
++            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, n, cuts, false);
 +        } else {
 +            CHECK(r.tiles == tiles && !r.overflow && r.kinds.size() == (tight ? 0u : 2u));
-+            CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : 6) * tiles);
++            CHECK(r.work.size() == r.kinds.size() && r.count == 1 + (tight ? 3 : paired ? 7 : 6) * tiles);
 +            if (tight) CHECK(!r.probeRun && !r.probeAfter);
 +            else {
 +                CHECK(r.probeRun == 1 && (r.probeAfter == 1 || r.probeAfter == 2));
 +                CHECK(r.kinds[0] == 6 && r.kinds[1] == 6);
-+                for (const auto &w : r.work)
-+                    CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
++                for (const auto &w : r.work) {
++                    if (paired && &w == &r.work.back())
++                        CHECK(w.draws == 4 && w.pixels == 10 && w.full == 1 && w.sources == 15 && w.blends == 15);
++                    else
++                        CHECK(w.draws == 3 && w.pixels == 6 && w.full == 1 && w.sources == 7 && w.blends == 7);
++                }
 +            }
 +            CHECK(run(queue, buffer));
-+            const unsigned cuts[] = {0, 3, 3 + r.probeAfter};
-+            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, {cuts, tight ? 0u : 3u}, false);
++            const unsigned cuts[] = {0, 3, 3 + r.probeAfter, 6};
++            checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, n, {cuts, tight ? 0u : paired ? 4u : 3u}, false);
 +        }
 +        recycle(device, buffer);
 +        for (auto child : children) recycle(device, child);
@@ -2405,7 +2455,7 @@ index cb99a1c..125872e 100644
 +                vkCmdEndRendering(buffer);
 +                CHECK(run(queue, buffer));
 +                CHECK(look(fake::jobs.back()).tiles == 2 * tiles);
-+                checkPhaseWrites(fake::jobs.back(), traced.count, capacity, tiled && split);
++                checkPhaseWrites(fake::jobs.back(), traced.count, capacity, tiled && split, 1);
 +                recycle(device, buffer);
 +                vkDestroyQueryPool(device->handle, pool, nullptr);
 +            }
@@ -2452,7 +2502,7 @@ index cb99a1c..125872e 100644
  // The commands for two pictures are those for one that has both, but for the addresses.
  static void depthAndStencilMayBeTwoPictures(Queue *queue) {
      constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
-@@ -1899,7 +2167,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
+@@ -1899,7 +2195,10 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
              CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS);
          const EventPoint waits[] = {{event, 0}}, signals[] = {{event, count}};
          const size_t before = fake::jobs.size();
@@ -2464,7 +2514,7 @@ index cb99a1c..125872e 100644
          size_t streams = 0, begins = 0;
          for (size_t i = before; i < fake::jobs.size(); i++) {
              const fake::Job &job = fake::jobs[i];
-@@ -1975,11 +2246,24 @@ static void waitingReadsMemoryFirst(Queue *queue) {
+@@ -1975,11 +2274,24 @@ static void waitingReadsMemoryFirst(Queue *queue) {
      other.join();
      recycle(device, buffer);
  
@@ -2491,7 +2541,7 @@ index cb99a1c..125872e 100644
      fake::finishAtOnce(true);
  }
  
-@@ -2097,6 +2381,8 @@ int main(int, char **arguments) {
+@@ -2097,6 +2409,8 @@ int main(int, char **arguments) {
      memorylessMemoryGetsItsPagesOnce(queue);
      aBarrierForVertexFunctionsLeavesTileMemory(queue);
      onlyTilesOfTheRenderAreaAreDrawn(queue);
@@ -2592,7 +2642,7 @@ index d9e4520..e074ab1 100644
      layout.push_constant_size = pushConstantBytes;
  
 diff --git a/tests/hazards.cpp b/tests/hazards.cpp
-index 702e71f..83118d2 100644
+index 702e71f..cf303c7 100644
 --- a/tests/hazards.cpp
 +++ b/tests/hazards.cpp
 @@ -1,5 +1,6 @@
@@ -2602,7 +2652,7 @@ index 702e71f..83118d2 100644
  #include "../driver/Hazards.h"
  
  #include <cstdio>
-@@ -197,9 +198,258 @@ void tablesOfBothKinds() {
+@@ -197,9 +198,283 @@ void tablesOfBothKinds() {
      }
  }
  
@@ -2643,6 +2693,18 @@ index 702e71f..83118d2 100644
 +    if (p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
 +    if (p.decode(0, 29, later, 15, 2, true, repeated, 1) || p.decode(0, 29, later, 15, 2, true, repeated, 3) ||
 +        p.decode(0, 29, uneven, 13, 2, true, repeated, 0) || p.decode(0, 29, later, 15, 2, true, repeated)) failures++;
++    // The second tile contributes a zero-length interval to the first group.
++    const uint64_t inner[] = {0, 1, 2, 4, 7, 11, 12, 17, 18, 19, 20, 20, 20, 21, 22, 28, 29};
++    const uint64_t final[] = {0, 1, 2, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 28, 29};
++    if (!p.decode(0, 29, inner, 17, 2, true, repeated, 0, true) || p.probed != 10 || p.prefix != 2 ||
++        p.middle != 3 || p.run[6] != 21 || p.run[4] != 2 || p.body != 25 || p.hot != 2 || p.hotTicks != 11) failures++;
++    if (!p.decode(0, 29, final, 17, 2, true, repeated, 2, true) || p.probed != 11 || p.prefix != 2 ||
++        p.middle != 4 || p.hot != 2 || p.peakTile != 1 || p.peakTicks != 6 || p.groups != 2 ||
++        p.blends().size() != 2 || p.blends()[0] != 10 || p.blends()[1] != 11) failures++;
++    if (p.decode(0, 29, inner, 17, 2, true, repeated, 1, true) ||
++        p.decode(0, 29, uneven, 13, 2, true, repeated, UINT32_MAX, true) ||
++        p.decode(0, 29, earlier, 15, 2, true, repeated, 0, true) ||
++        p.decode(0, 29, inner, 17, 2, true, repeated, 0)) failures++;
 +    DrawItem item = {};
 +    item.plane(10, 10, 1);
 +    item.plane(7, 20, 2);
@@ -2653,16 +2715,29 @@ index 702e71f..83118d2 100644
 +        d.pipeline = 1;
 +        d.plane(128, 64, 2);
 +    }
-+    if (DrawItem::boundary({}) || DrawItem::boundary(draws)) failures++;
++    uint32_t end = 0;
++    if (DrawItem::boundary({}, end) || DrawItem::boundary(draws, end) || end) failures++;
 +    draws[0].width = 64;
-+    if (DrawItem::boundary(draws) != 1 || DrawItem::boundary({draws, 2})) failures++;
++    if (DrawItem::boundary(draws, end) != 1 || end || DrawItem::boundary({draws, 2}, end) || end) failures++;
 +    draws[1].pipeline = 2;
-+    if (DrawItem::boundary(draws) != 2) failures++;
++    if (DrawItem::boundary(draws, end) != 2 || end) failures++;
 +    draws[2].format = 1;
-+    if (DrawItem::boundary(draws)) failures++;
++    if (DrawItem::boundary(draws, end) || end) failures++;
 +    draws[2].format = 2;
 +    draws[3].plane(1, 1, 3);
-+    if (DrawItem::boundary(draws)) failures++;
++    if (DrawItem::boundary(draws, end) || end) failures++;
++    // Two full-screen scissors can cover more area than a longer strip of smaller tiles.
++    DrawItem groups[8] = {};
++    for (unsigned i = 1; i < 7; ++i) {
++        auto &draw = groups[i];
++        draw.pipeline = 1;
++        draw.plane(i < 3 ? 128 : 3296, i < 3 ? 128 : 544, 2);
++        draw.pixels = i < 3 ? 8140800 : 1750000;
++    }
++    if (DrawItem::boundary(groups, end) != 3 || end != 7) failures++;
++    groups[5].pipeline = 2;
++    if (DrawItem::boundary(groups, end) != 1 || end != 3) failures++;
++    if (DrawItem::boundary({groups + 1, 2}, end) || end) failures++;
 +    const uint64_t equal[] = {0, 1, 2, 5, 6, 8, 9, 10, 11, 14, 15, 19, 20};
 +    if (!p.decode(0, 20, equal, 13, 2, true, repeated) || p.groups != 2 || p.hot || p.hotTicks != 6 ||
 +        p.peakTile || p.peakTicks != 3 || p.run[6] != 12) failures++;
@@ -2672,7 +2747,7 @@ index 702e71f..83118d2 100644
 +    if (!p.decode(0, 0, zero, 7, 1, true, last) || p.groups != 1 || p.hot != 2 || p.hotTicks || p.peakTicks) failures++;
 +    if (p.blends().size() != 1 || p.blends()[0]) failures++;
 +    if (!p.decode(7, 40, marks, 7, 2, true) || p.lead || p.entries || p.run[8] || p.run[6] || p.groups || p.hot ||
-+        p.prefix || p.probed || !p.blends().empty()) failures++;
++        p.prefix || p.middle || p.probed || !p.blends().empty()) failures++;
 +}
 +
 +void blendDetails() {
