@@ -7,6 +7,8 @@ struct PrimeReversals {
     uint64_t down = 0;
     bool fromLoad = false;
     uint64_t counts[8]{};
+    // Last increment on cores supplying the floor: carry only, handoff, rapid wake, both.
+    uint64_t interactive[4]{};
 
     void record(bool falling, unsigned cause, uint64_t stamp, uint64_t ms) {
         if (falling) {
@@ -68,10 +70,11 @@ struct FcGuard {
 // The scheduler keeps 64 bytes per thread for the controller (osfmk/arm/thread.h perfcontrol_state).
 static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
 // With the domain's lock held once the callbacks are in: the last report is then the last frequency's.
-void setFrequency(unsigned d, uint32_t khz, unsigned cause = governor::Causes) {
+void setFrequency(unsigned d, uint32_t khz, unsigned cause = governor::Causes, unsigned sources = 0) {
     const uint32_t old = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     if (cause < governor::Causes && old && old != khz) {
         __atomic_fetch_add(&schedState.transitions[d][cause + (old > khz ? governor::Causes : 0)], 1ULL, __ATOMIC_RELAXED);
+        if (d == 1 && old < khz && cause == governor::Interactive) ++schedState.prime.interactive[sources & 3];
         if (d == 1) schedState.prime.record(old > khz, cause,
             __atomic_load_n(&schedState.sched[d].lastUpdate, __ATOMIC_RELAXED), tracker.halfLife / 32);
     } else if (d == 1 && cause == governor::Causes) {
@@ -106,12 +109,13 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
-    unsigned cause = governor::Load;
+    unsigned cause = governor::Load, sources = 0;
     const uint32_t reqKhz =
-        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d), &cause);
-    unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
+        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d),
+                                &cause, d == 1 ? &sources : nullptr);
+    const unsigned requested = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-    target = ds.clampLevel(target);
+    const unsigned target = ds.clampLevel(requested);
     if (target == curTarget || (quantum && target < curTarget)) return;
     auto commit = [&] {
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
@@ -122,7 +126,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
-            setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz, unsigned(appliedTarget) < target ? unsigned(governor::Ceiling) : cause);
+            setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz,
+                         unsigned(appliedTarget) < requested ? unsigned(governor::Ceiling) : cause, sources);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
         }

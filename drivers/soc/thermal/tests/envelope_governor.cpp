@@ -723,6 +723,27 @@ void testJointBudget()
     CHECK(b.pressure == 2 && b.cpuSteps == 2 && b.gpuSteps == 1);
 }
 
+static void testInteractiveSources()
+{
+    governor::Tracker tr{};
+    tr.halfLife = 32000;
+    governor::ThreadLoad a{}, b{};
+    unsigned sources = 0;
+    for (unsigned t : {100u, 200u, 300u})
+        tr.contextSwitch(0, t, t == 100 ? nullptr : &a, &a);
+    CHECK(tr.domainInteractiveFloorKhz(1, 300, &sources) && sources == 1);
+    for (unsigned t : {100u, 300u, 500u, 700u}) {
+        tr.contextSwitch(1, t, nullptr, &b);
+        if (t < 700) tr.contextSwitch(1, t+100, &b, nullptr);
+    }
+    CHECK(tr.domainInteractiveFloorKhz(2, 700, &sources) && sources == 2);
+    CHECK(tr.domainInteractiveFloorKhz(3, 700, &sources) && sources == 3);
+    tr.contextSwitch(1, 800, &b, nullptr);
+    CHECK(!tr.domainInteractiveFloorKhz(2, 800, &sources) && !sources);
+    tr.contextSwitch(1, 1900, nullptr, &b);
+    CHECK(tr.domainInteractiveFloorKhz(2, 1900, &sources) && !sources);
+}
+
 static void testPrimeIdleProjection()
 {
     using namespace sm8750thermal;
@@ -748,6 +769,54 @@ static void testPrimeIdleProjection()
               kPrimeOpps[1]);
         tr.contextSwitch(6, 33001, &light, nullptr);
         CHECK(tr.domainDemandKhz(3ULL << 6, 33001 + 32 * tr.halfLife, kPrimeOpps[15], kPrimeOpps[15], 0, 1) == 0);
+    }
+}
+
+static void testPredictionWindow()
+{
+    using namespace sm8750thermal;
+    for (uint32_t rate : kPrimeOpps) CHECK(governor::windowCode(rate) * governor::kWindowUnitKhz == rate);
+    for (uint32_t rate : kPerfOpps) CHECK(governor::windowCode(rate) * governor::kWindowUnitKhz == rate);
+    // The opening frequency changed after a partly busy first window.
+    governor::Tracker partial{};
+    governor::ThreadLoad task{};
+    partial.halfLife = 32;
+    partial.adaptive = 1;
+    partial.contextSwitch(0, 1, nullptr, nullptr, 2438400, 4320000);
+    partial.contextSwitch(0, 2, nullptr, &task, 2438400, 4320000, true, 0, true);
+    partial.contextSwitch(0, 9, &task, &task, 3072000, 4320000, true, 0, true);
+    CHECK(partial.domainDemandKhz(1, 17, 3072000, 4320000, 0, 1) == 3840000);
+    partial.contextSwitch(0, 17, &task, &task, 4089600, 4320000, true, 0, true);
+    CHECK(partial.domainDemandKhz(1, 17, 4089600, 4320000, 0, 1) == 3840000);
+
+    const scmi::Domain dom = makeDomain(kPrimeOpps);
+    for (uint64_t start : {1ULL, 0xfffffffcULL}) {
+        governor::Tracker tr{};
+        governor::ThreadLoad ui{};
+        tr.halfLife = 32;
+        tr.adaptive = 1;
+        unsigned why = 0;
+        uint32_t clock = kPrimeOpps[6];
+        auto demand = [&](unsigned age, uint32_t cap = 0) {
+            const auto req = tr.domainDemandKhz(3, start+age, clock, kPrimeOpps[15], cap, 1, &why);
+            clock = dom.levels[scmi::slowestAtLeast(dom, req)].khz;
+            return clock;
+        };
+        tr.contextSwitch(0, start, nullptr, &ui, clock, kPrimeOpps[15], true, 0, true);
+        CHECK(demand(8) == 3072000 && why == governor::Prediction);
+        CHECK(demand(9) == 3072000 && why == governor::Prediction);
+        // Close the projected window at the already raised clock, then switch again within it.
+        tr.contextSwitch(0, start+10, &ui, &ui, clock, kPrimeOpps[15], true, 0, true);
+        CHECK(demand(10) == 3072000);
+        tr.contextSwitch(0, start+11, &ui, &ui, clock, kPrimeOpps[15], true, 0, true);
+        CHECK(demand(11, kPrimeOpps[3]) == kPrimeOpps[3] && why == governor::Ceiling);
+        CHECK(demand(12) == 3072000);
+        tr.contextSwitch(0, start+16, &ui, &ui, clock, kPrimeOpps[15], true, 0, true);
+        CHECK(demand(16) == kPrimeOpps[15] && why == governor::Sustained);
+        tr.adaptive = 2;
+        CHECK(demand(17) < kPrimeOpps[15] && why != governor::Sustained);
+        tr.contextSwitch(0, start+17, &ui, &ui, clock, kPrimeOpps[15], true, 0, true);
+        CHECK(demand(17) < kPrimeOpps[15] && why != governor::Sustained);
     }
 }
 
@@ -780,10 +849,13 @@ static void testShortDemand()
     tr.contextSwitch(0, 18, &ui, nullptr);
     tr.contextSwitch(1, 19, nullptr, &ui, 2400000, 4000000, true, 0, true);
     CHECK(ui.lastCore == 2 && !(tr.cores[1].burstSlot & 2048));
-    CHECK((tr.cores[1].shortSlot & (1u<<21)) != 0);
+    CHECK((tr.cores[1].shortSlot & governor::Moved) != 0);
     CHECK(!tr.occupancy(0, 19));
-    CHECK(tr.occupancy(3, 400) == 500);
+    uint64_t peaks[2]{};
+    CHECK(tr.occupancy(3, 400, peaks) == 500 && peaks[0] == 1000 && peaks[1] == 1000);
     CHECK(tr.occupancy(2, 400) == 1000);
+    tr.contextSwitch(1, 401, &ui, &ui, 2400000, 4000000);
+    CHECK(tr.occupancy(3, 440, peaks) == 500 && peaks[0] == 1000 && peaks[1] == 0);
     governor::ThreadLoad worker{};
     tr.contextSwitch(2, 1, nullptr, &worker);
     tr.contextSwitch(2, 9, &worker, &worker);
@@ -827,6 +899,8 @@ int main()
     testSharedGuard();
     testJointBudget();
     testPrimeIdleProjection();
+    testInteractiveSources();
+    testPredictionWindow();
     testShortDemand();
     using namespace sm8750thermal;
     {

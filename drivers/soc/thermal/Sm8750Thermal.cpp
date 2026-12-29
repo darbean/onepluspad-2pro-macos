@@ -545,9 +545,10 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     auto &ds = schedState.sched[d];
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
-    unsigned cause = governor::Ceiling;
+    unsigned cause = governor::Ceiling, sources = 0;
     const uint32_t reqKhz = (taskDemand && !critical)
-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d, &cause)
+        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d,
+                                  &cause, d == 1 ? &sources : nullptr)
         : 0;
 
     int status = 0;
@@ -569,7 +570,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
             const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
             if (committed >= 0) {
                 setFrequency(d, dom.levels[committed].khz,
-                    critical || effectiveMode != 2 || current > ceiling ? unsigned(governor::Ceiling) : cause);
+                    critical || effectiveMode != 2 || current > ceiling || unsigned(committed) < desired
+                        ? unsigned(governor::Ceiling) : cause, sources);
                 if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                 applied[d] = committed;
@@ -647,7 +649,10 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
-    if (d == 1 && fastSwitchReady) setArray(this, "cpu1-down-up", reversals.counts, 8);
+    if (d == 1 && fastSwitchReady) {
+        setArray(this, "cpu1-down-up", reversals.counts, 8);
+        setArray(this, "cpu1-interactive-sources", reversals.interactive, 4);
+    }
     snprintf(name, sizeof(name), "cpu%u-csw-updates", d);
     setProperty(name, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);
     uint64_t ms[scmi::kMaxLevels];

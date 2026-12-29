@@ -470,16 +470,16 @@ void testPrimeReversals()
     auto &ds = schedState.sched[1];
     const auto &dom = schedState.domains[1];
     const auto &bins = schedState.prime.counts;
-    const auto writeLevel = [&](uint64_t t, unsigned level, governor::Cause reason) {
+    const auto writeLevel = [&](uint64_t t, unsigned level, governor::Cause reason, unsigned sources = 0) {
         clockNow = t;
         FcGuard lock(schedState.fcLock[1]);
         CHECK(ds.commitFast(schedState.fcSet[1], dom, level, mach_absolute_time,
                             governor::FastRequest::Clamp) == int(level));
-        setFrequency(1, dom.levels[level].khz, reason);
+        setFrequency(1, dom.levels[level].khz, reason, sources);
     };
     writeLevel(100, 3, governor::Input);
     writeLevel(200, 0, governor::Load);
-    writeLevel(450, 3, governor::Interactive);
+    writeLevel(450, 3, governor::Interactive, 2);
     CHECK(bins[0] == 1 && bins[4] == 1);
     writeLevel(500, 2, governor::Load);
     writeLevel(600, 1, governor::Load);
@@ -498,7 +498,9 @@ void testPrimeReversals()
         FcGuard lock(schedState.fcLock[1]);
         setFrequency(1, dom.levels[0].khz);
     }
-    writeLevel(3700, 3, governor::Interactive);
+    writeLevel(3700, 3, governor::Interactive, 1);
+    const auto &src = schedState.prime.interactive;
+    CHECK(src[0] == 3 && src[1] == 1 && src[2] == 1 && !src[3]);
     CHECK(bins[0] == 1 && bins[4] == 1);
 }
 
