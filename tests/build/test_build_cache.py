@@ -824,6 +824,34 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertNotEqual(build_mod['video_version'](), v0, f'{rel} did not invalidate video_version()')
             p.write_text(orig)
 
+    def test_keyboard_agent_after_relocation(self):
+        # Stand in for the native toolchain. Keep the real plist generation, file modes and project image paths.
+        def tool(argv, check):
+            if '-o' in argv:
+                Path(argv[argv.index('-o') + 1]).touch()
+
+        with patch.dict(os.environ, SDK='sdk', CC='cc', LD='ld', SIGNER='signer'), \
+                patch.object(sys, 'path', sys.path.copy()), patch.object(subprocess, 'run', tool):
+            for name in ('osk', 'vkeyboard'):
+                runpy.run_path(str(REPO / 'userland' / name / 'build.py'))['build'](self.root)
+
+        root = self.root / 'install'
+        util = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))
+        files = [dict(volume='Project', path=p.relative_to(root).as_posix(), source=str(p), mode=mode)
+                 for p, mode in util['install_entries'](root)]
+        self.assertTrue({f['path'] for f in files}.issubset(util['REQUIRED_RELEASE']))
+        desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+        desktop['relocate'](files, self.root)
+        project = {f['path']: f for f in files if f['volume'] == 'Project'}
+        agent, = [f for name, f in project.items() if name.startswith('System/Library/LaunchAgents/')]
+        launch = plistlib.loads(Path(agent['source']).read_bytes())
+        self.assertEqual(launch['Label'], 'org.erhai.vkeyboard')
+        self.assertEqual(set(launch['LimitLoadToSessionType']), {'LoginWindow', 'Aqua'})
+        self.assertTrue(launch['RunAtLoad'] and launch['KeepAlive'] and not launch.get('Disabled'))
+        executable, = launch['ProgramArguments']
+        self.assertEqual(executable, '/opt/erhai/Applications/ErhaiVKeyboard.app/Contents/MacOS/ErhaiVKeyboard')
+        self.assertEqual(project[executable[1:]]['mode'], 0o755)
+
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])
         self.assertFalse((repo / 'tools/build-support/bluetooth.py').exists())
@@ -840,9 +868,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(w0), 64)
         self.assertEqual(len(r0), 64)
         self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
-        self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
-        self.assertIn('Library/LaunchAgents/org.erhai.touchkeyboard.plist', util['REQUIRED'])
-        self.assertIn('Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard', util['BINARIES'])
+        self.assertIn('Library/LaunchAgents/org.erhai.vkeyboard.plist', util['REQUIRED'])
+        self.assertNotIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
+        self.assertNotIn('Library/LaunchAgents/org.erhai.touchkeyboard.plist', util['REQUIRED'])
+        self.assertIn('Applications/ErhaiVKeyboard.app/Contents/MacOS/ErhaiVKeyboard', util['BINARIES'])
         self.assertIn('usr/local/libexec/erhai-panel-rate', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.panel-rate.plist', util['REQUIRED'])
         self.assertIn('usr/local/libexec/erhai-thermald', util['BINARIES'])
@@ -867,7 +896,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/torch/erhai-torch.c',
             'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
-            'userland/osk/TouchKeyboard.m',
+            'userland/osk/OskPolicy.h',
+            'userland/osk/ScreenshotKeys.h',
+            'userland/vkeyboard/VKeyHidBridge.m',
+            'userland/vkeyboard/main.m',
+            'userland/vkeyboard/org.erhai.vkeyboard.plist',
+            'drivers/common/include/Sm8750BoardServices.h',
             'userland/thermald/erhai-thermald.m',
             'userland/thermald/build.py',
             'userland/bt-probe/erhai-bt-probe.m',

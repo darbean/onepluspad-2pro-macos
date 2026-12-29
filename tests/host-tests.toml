@@ -989,9 +989,9 @@ paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
-name = "touch-keys"
-paths = ["userland/osk/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/touch_keys.cpp -o $OUT/t && $OUT/t"
+name = "vkeyboard-layout"
+paths = ["userland/vkeyboard/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/vkeyboard/VKeyLayout.c userland/vkeyboard/tests/vkey_layout_host.c -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "thermald-notify-map"
@@ -1104,7 +1104,7 @@ run = "python3 -m unittest tests/build/test_desktop_collection.py"
 
 [[test]]
 name = "build-cache"
-paths = ["tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
+paths = ["tests/build/", "userland/vkeyboard/", "userland/osk/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"
 
 [[test]]
