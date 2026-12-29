@@ -690,8 +690,10 @@ void testJointBudget()
     for (auto &v : s.value) v = {30000, 10000};
     CHECK(!s.invalid(10000));
     for (unsigned i = 0; i < joint::Count; ++i) {
-        s.value[i].stamp = 1;
-        CHECK(s.invalid(10000) == (1u << i));
+        const unsigned ttl = i < joint::Skin ? 7000 : i == joint::Pack ? 10000 : 1800;
+        s.value[i].stamp = 10002 - ttl;
+        CHECK(!s.invalid(10002));
+        CHECK(s.invalid(10003) == (1u << i));
         s.value[i] = {30000, 10000};
     }
     CHECK(s.invalid(9999) == (1u << joint::Count)-1);
@@ -714,13 +716,52 @@ void testJointBudget()
     b.update(s, 11100, 0, 1000, false);
     CHECK(!b.pressure && b.gpuRun == 1);
     for (unsigned ms = 11200; ms <= 16100; ms += 100) {
-        s.value[joint::Pm].mc = 79000;
+        s.value[joint::Pm] = {79000, ms};
         b.update(s, ms, 0, 1000, false);
     }
     CHECK(b.trend == 2000 && b.pressure == 1 && b.cpuSteps == 1 && !b.gpuSteps);
     s.value[joint::Pm].mc = 86000;
     for (unsigned ms = 16200; ms <= 17100; ms += 100) b.update(s, ms, 0, 1000, false);
     CHECK(b.pressure == 2 && b.cpuSteps == 2 && b.gpuSteps == 1);
+}
+
+static void testStaggeredProbes()
+{
+    using namespace sm8750thermal::joint;
+    Sensors s{};
+    for (auto &v : s.value) v = {30000, 10000};
+    s.value[Pm].mc = 77000;
+    s.value[Pmk].mc = 79500;
+    Budget b{};
+    for (unsigned ms = 10000; ms <= 15100; ms += 100) {
+        if (ms % 1000 == 0)
+            for (auto i : {Skin, Xo, Usb, BatteryPlug}) s.value[i].stamp = ms;
+        CHECK(!s.invalid(ms));
+        b.update(s, ms, 1000, 900, false);
+    }
+    CHECK(!b.pressure && !b.trend);
+    s.value[Pm] = {79000, 15200}; // still cooler than Pmk, but rising
+    CHECK(!s.invalid(15200));
+    b.update(s, 15200, 1000, 900, false);
+    CHECK(b.rise[Pm] == 1923 && b.trend == 1423 && b.pressure == 1);
+    b.update(s, 15300, 1000, 900, false);
+    CHECK(b.rise[Pm] == 1923 && b.anchor[Pm].stamp == 15200);
+    s.value[Pm] = {76000, 15100};
+    b.update(s, 15400, 1000, 900, false);
+    CHECK(!b.rise[Pm]);
+
+    // With the ADC unavailable a fresh battery sample can still trip and
+    // eventually release its own guard. A stale reading cannot release it.
+    s = {};
+    Guard g{};
+    s.value[Pack] = {43000, 20000};
+    g.update(s, s.invalid(20000) | (1u<<10), 20000, false, true, true);
+    CHECK(g.steps == 1 && g.source == (1u << Pack));
+    g.update(s, s.invalid(31000) | (1u<<10), 31000, false, false, false);
+    CHECK(g.steps == 1);
+    s.value[Pack] = {39000, 32000};
+    g.update(s, s.invalid(32000) | (1u<<10), 32000, false, false, true);
+    CHECK(!g.steps && !g.source);
 }
 
 static void testInteractiveSources()
@@ -871,13 +912,24 @@ static void testShortDemand()
     joint::Delivery v{};
     for (unsigned i = 0; i < 4; ++i) v.sample(4000, 3100, 1);
     CHECK(v.stable == 3 && v.below == 3 && v.streak == 3);
+    CHECK(v.confirmed(950, 4000, 1) == 3);
+    CHECK(!v.confirmed(949, 4000, 1));
+    CHECK(!v.confirmed(1000, 4100, 1));
+    CHECK(!v.confirmed(1000, 4000, 3));  // changed away and back
     v.sample(4000, 3600, 1);
     CHECK(v.stable == 4 && v.below == 3 && !v.streak);
     v.sample(4000, 3100, 2);
     v.sample(4000, 0, 2);
     v.sample(4000, 3100, 2);
     CHECK(v.stable == 4 && !v.streak);
-    s.value[joint::Skin].mc = 66000;
+    // An effective one-step deferral requires board pressure without a
+    // stronger raw guard. Repeat the same load at the upper trip below.
+    for (auto &reading : s.value) reading.stamp = 100;
+    s.value[joint::Skin].mc = 56000;
+    for (auto i : {joint::Gpio2, joint::Subboard, joint::Xo}) s.value[i].mc = 55000;
+    joint::Guard g{};
+    g.update(s, s.invalid(1600), 1600, false, true, true);
+    CHECK(!g.steps);
     joint::Budget b{};
     for (unsigned ms = 100; ms <= 1100; ms += 100) b.update(s, ms, 0, 0, false, 1000);
     CHECK(b.pressure == 2 && b.perfSteps == 1 && b.cpuSteps == 0);
@@ -885,6 +937,10 @@ static void testShortDemand()
     for (unsigned ms = 1200; ms <= 1600; ms += 100)
         mixed.update(s, ms, 1000, ms == 1200 ? 0 : 850, false, 1000, 0, 3);
     CHECK(mixed.perfSteps == 2 && mixed.cpuSteps == 1 && mixed.deferred[1]);
+    CHECK(mixed.cpuSteps > g.steps);
+    s.value[joint::Skin].mc = 66000;
+    g.update(s, s.invalid(1650), 1650, false, true, true);
+    CHECK(g.steps == 2 && g.steps > mixed.cpuSteps);
     auto urgent = mixed;
     urgent.update(s, 1650, 1000, 850, true, 1000, 0, 3);
     CHECK(urgent.cpuSteps == 2 && !urgent.deferred[1]);
@@ -898,6 +954,7 @@ int main()
 {
     testSharedGuard();
     testJointBudget();
+    testStaggeredProbes();
     testPrimeIdleProjection();
     testInteractiveSources();
     testPredictionWindow();
@@ -929,6 +986,7 @@ int main()
     sensors.value[joint::Pm].mc = 75000;
     joint::Budget budget{};
     for (unsigned ms = 100; ms <= 5100; ms += 100) {
+        for (auto &v : sensors.value) v.stamp = ms;
         if (ms == 5100) sensors.value[joint::Pm].mc = 79000;
         budget.update(sensors, ms, 0, 0, false);
     }

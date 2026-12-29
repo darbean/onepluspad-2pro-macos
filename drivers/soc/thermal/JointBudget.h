@@ -79,6 +79,9 @@ inline unsigned gpuDuty(uint64_t times, uint64_t elapsedMs) {
 struct Delivery {
     uint64_t changes = 0, stable = 0, below = 0;
     unsigned target = 0, streak = 0;
+    unsigned confirmed(unsigned occupancy, unsigned requested, uint64_t writes) const {
+        return occupancy >= 950 && target && requested == target && changes == writes ? streak : 0;
+    }
     void sample(unsigned requested, unsigned actual, uint64_t writes) {
         if (requested && actual && requested == target && writes == changes) {
             ++stable;
@@ -92,41 +95,48 @@ struct Delivery {
     }
 };
 struct Budget {
-    int board = 0, rail = 0, battery = 0, trend = 0, anchor[3]{};
-    int rise[3]{};
+    Reading anchor[Count]{};
+    int rise[Count]{}, trend = 0;
     unsigned pressure = 0, cpuSteps = 0, gpuSteps = 0, cpuRun = 0, gpuRun = 0;
     unsigned perfRun = 0, perfSteps = 0;
     unsigned mixed = 0;
     bool deferred[2]{};
     uint64_t mixedSince = 0;
-    uint64_t anchorMs = 0, lastMs = 0, changeMs = 0;
+    uint64_t lastMs = 0, changeMs = 0;
     void update(const Sensors &s, uint64_t now, unsigned cpu, unsigned gpu, bool miss, unsigned perf = 0,
                 unsigned perfGap = 0, unsigned primeGap = 0) {
         if (now <= lastMs || now - lastMs > 350) *this = {};
         lastMs = now;
-        auto t = [&](Input i) { return s.value[i].mc; };
-        // Give Skin half the weight. A local hot spot cannot be averaged away.
-        const int local = higher(t(Gpio2), higher(t(Subboard), t(Xo)));
-        board = higher((3*t(Skin)+t(Gpio2)+t(Subboard)+t(Xo))/6 - 50000,
-                       higher(t(Skin)-57000, local-60000));
-        rail = higher(higher(t(Pmk), t(Pm))-80000, t(Mos)-60000);
-        battery = higher(t(Pack)-42000, higher(t(Usb), t(BatteryPlug))-50000);
-        const int peak = higher(board, higher(rail, battery));
-        // A steady hot group can hide a rising one. Project each margin
-        // from its own five-second baseline before selecting the maximum.
-        const int margins[] = {board, rail, battery};
-        int predicted = peak;
-        const bool rotate = !anchorMs || now-anchorMs >= 5000;
-        for (unsigned i = 0; i < 3; ++i) {
-            if (rotate) {
-                const int delta = anchorMs ? margins[i]-anchor[i] : 0;
-                rise[i] = delta > 2000 ? 2000 : higher(0, delta);
-                anchor[i] = margins[i];
+        // The ADC rotates channels. A poll of an unchanged reading is not
+        // a new baseline. Project the measured rate over the existing 5 s horizon.
+        constexpr unsigned horizon = 5000;
+        for (unsigned i = 0; i < Count; ++i) {
+            const Reading v = s.value[i];
+            auto &a = anchor[i];
+            if (!a.stamp || v.stamp < a.stamp) {
+                a = v;
+                rise[i] = 0;
+            } else if (v.stamp - a.stamp >= horizon) {
+                const uint64_t delta = uint64_t(higher(0, v.mc-a.mc))*horizon / (v.stamp-a.stamp);
+                rise[i] = delta > 2000 ? 2000 : int(delta);
+                a = v;
             }
-            predicted = higher(predicted, margins[i]+rise[i]);
         }
-        if (rotate) anchorMs = now;
-        trend = predicted-peak;
+        // Project channels before taking maxima so a warm, steady sensor
+        // cannot hide a rising neighbour. Keep the half-weight for Skin.
+        auto peak = [&](bool forecast, int &rail, int &battery) {
+            auto t = [&](Input i) { return s.value[i].mc + (forecast ? rise[i] : 0); };
+            const int local = higher(t(Gpio2), higher(t(Subboard), t(Xo)));
+            const int board = higher((3*t(Skin)+t(Gpio2)+t(Subboard)+t(Xo))/6 - 50000,
+                                     higher(t(Skin)-57000, local-60000));
+            rail = higher(higher(t(Pmk), t(Pm))-80000, t(Mos)-60000);
+            battery = higher(t(Pack)-42000, higher(t(Usb), t(BatteryPlug))-50000);
+            return higher(board, higher(rail, battery));
+        };
+        int rail, battery;
+        const int actual = peak(false, rail, battery);
+        const int predicted = peak(true, rail, battery);
+        trend = predicted-actual;
         // At most one step per second, with 2 C hysteresis. The hardware limits
         // and existing Skin/TSENS paths operate independently of this budget.
         if (!changeMs || now-changeMs >= 1000) {
@@ -159,7 +169,7 @@ struct Budget {
         // Keep an existing one-step cap for up to two polls on a board-only
         // transition. Never undo a tighter cap or defer a power constraint.
         if (shared && mixed < 3 && now-mixedSince < 200 && !miss &&
-            rail+rise[1] < 0 && battery+rise[2] < 0) {
+            rail < 0 && battery < 0) {
             deferred[0] = perfSteps == 2 && previous[0] == 1 && perfGap >= 2;
             deferred[1] = cpuSteps == 2 && previous[1] == 1 && primeGap >= 2;
             if (deferred[0]) perfSteps = 1;
