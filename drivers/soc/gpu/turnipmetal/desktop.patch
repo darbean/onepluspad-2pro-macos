@@ -1,5 +1,5 @@
 diff --git a/backend/adreno.h b/backend/adreno.h
-index 45d0cc9..5d32477 100644
+index 45d0cc9..8c38315 100644
 --- a/backend/adreno.h
 +++ b/backend/adreno.h
 @@ -8,6 +8,7 @@
@@ -42,7 +42,7 @@ index 45d0cc9..5d32477 100644
  // ---- recording
  
  // A command buffer with the heap bound, ready for vkCmd calls. When the GPU has no memory for it, what is recorded goes nowhere and
-@@ -89,6 +101,42 @@ ShaderLink link(ShaderCode *);
+@@ -89,6 +101,46 @@ ShaderLink link(ShaderCode *);
  VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
  void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
  
@@ -67,11 +67,15 @@ index 45d0cc9..5d32477 100644
 +    bool overflow;
 +    uint32_t probeRun, probeAfter;                    // zero draws before the cut means no probe
 +    uint32_t probeEnd;                               // exclusive draw index, zero for a single cut
-+    bool targeted;                                   // selected a repeated shape
++    bool targeted;                                   // chosen from a repeated shape or its successor
++    uint32_t single;                                 // DrawItem::Cut, zero keeps the original interval
 +    std::vector<uint8_t> kinds;
 +    std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
 +
 +    bool validProbe(uint32_t draws) const {
++        if (single)
++            return (single == DrawItem::Cut::inside || single == DrawItem::Cut::following) &&
++                   targeted && probeAfter && probeAfter < draws && probeEnd == probeAfter + 1 && probeEnd < draws;
 +        if (!probeAfter) return !probeEnd && !targeted;
 +        if (probeAfter >= draws || (probeEnd && (!targeted || probeEnd >= draws))) return false;
 +        return !targeted || (probeEnd ? probeEnd : draws) > probeAfter + 1;
@@ -85,7 +89,7 @@ index 45d0cc9..5d32477 100644
  struct Dispatch {
      uint32_t threadsPerThreadgroup[3];
      uint32_t threadgroups[3];                          // or, when indirect is set, read from there
-@@ -217,6 +265,7 @@ constexpr uint32_t compactedSizeOffset = 48;           // in a structure, of the
+@@ -217,6 +269,7 @@ constexpr uint32_t compactedSizeOffset = 48;           // in a structure, of the
  
  struct Queue;
  Queue *makeQueue(Device *);
@@ -107,10 +111,10 @@ index 8742ae8..d03aac7 100644
      std::vector<const char *> extensions = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
 diff --git a/backend/draw_trace.h b/backend/draw_trace.h
 new file mode 100644
-index 0000000..ab451b5
+index 0000000..6eeaf5c
 --- /dev/null
 +++ b/backend/draw_trace.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,82 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include <stddef.h>
@@ -137,7 +141,8 @@ index 0000000..ab451b5
 +    uint32_t planes, width, height, format, vkFormat, filters, sources, blends;
 +    uint32_t views, full, x, y, w, h, topology, flags, count, instances;
 +
-+    enum : uint32_t { dynamicPipeline = 8 };           // the indirect commands choose it on the GPU
++    // A range of indirect commands can encode multiple draws even when the pipeline is inherited.
++    enum : uint32_t { indirectCommands = 4, dynamicPipeline = 8 };
 +
 +    void plane(uint32_t cols, uint32_t rows, uint32_t pixelFormat, uint32_t actualFormat) {
 +        if (planes++ && uint64_t(cols) * rows <= uint64_t(width) * height) return;
@@ -168,6 +173,28 @@ index 0000000..ab451b5
 +        }
 +        endExclusive = after && after + longest < items.size() ? uint32_t(after + longest) : 0;
 +        return uint32_t(after);
++    }
++
++    struct Cut {
++        enum : uint32_t { inside = 1, following = 2 };
++        uint32_t after, end, single;
++    };
++
++    // The checked run has at most 32 draws. Split the slots equally between the
++    // original interval, an item in it, and its immediate successor. Every sample
++    // keeps both timestamps and a nonempty prefix and suffix.
++    static Cut sample(std::span<const DrawItem> items, uint32_t after, uint32_t end, uint32_t slot) {
++        const Cut group{after, end, 0};
++        if (!after || after >= end || end >= items.size() || end - after < 2) return group;
++        const uint32_t length = end - after;
++        if (slot < length || slot >= 3 * length) return group;
++        const bool next = slot >= 2 * length;
++        const uint32_t index = next ? end : after + (slot - length);
++        if (index + 1 >= items.size()) return group;
++        const auto &d = items[index];
++        if (d.planes != 1 || !d.width || !d.height || !d.format || !d.vkFormat ||
++            !d.pipeline || (d.flags & (indirectCommands | dynamicPipeline))) return group;
++        return {index, index + 1, next ? Cut::following : Cut::inside};
 +    }
 +};
 diff --git a/backend/heap.cc b/backend/heap.cc
@@ -206,7 +233,7 @@ index 4ad5eab..b5b39f8 100644
  
  static Event *event(const GpuEventCreate &request) {
 diff --git a/backend/record.cc b/backend/record.cc
-index e014413..c43ca97 100644
+index e014413..387b7e8 100644
 --- a/backend/record.cc
 +++ b/backend/record.cc
 @@ -2,6 +2,7 @@
@@ -217,7 +244,7 @@ index e014413..c43ca97 100644
  
  namespace adreno {
  
-@@ -36,6 +37,120 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
+@@ -36,6 +37,128 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
      return commands;
  }
  
@@ -280,6 +307,13 @@ index e014413..c43ca97 100644
 +                result.probeRun = queries.probeRun;
 +                result.probeAfter = shapeCut(items, *t, drawsBefore, first, i, result.probeEnd);
 +                result.targeted = result.probeAfter != 0;
++                if (queries.sampleBlend && result.probeEnd) {
++                    const auto sample = DrawItem::sample(items.subspan(drawsBefore, i - first), result.probeAfter,
++                        result.probeEnd, arc4random_uniform(3 * (result.probeEnd - result.probeAfter)));
++                    result.probeAfter = sample.after;
++                    result.probeEnd = sample.end;
++                    result.single = sample.single;
++                }
 +                if (!result.targeted) result.probeAfter = 1 + arc4random_uniform(i - first - 1);
 +                cut = first + result.probeAfter;
 +                if (result.probeEnd) stop = first + result.probeEnd;
@@ -331,6 +365,7 @@ index e014413..c43ca97 100644
 +        result.probeRun = 0;
 +        result.probeAfter = result.probeEnd = 0;
 +        result.targeted = false;
++        result.single = 0;
 +    }
 +    return result;
 +}
@@ -527,7 +562,7 @@ index 900ad7f..811435a 100644
      Recording &_recording;
      RenderPass &_pass;
 diff --git a/driver/Draws.mm b/driver/Draws.mm
-index 2b9dea1..16be00a 100644
+index 2b9dea1..44ae578 100644
 --- a/driver/Draws.mm
 +++ b/driver/Draws.mm
 @@ -4,6 +4,7 @@
@@ -693,12 +728,13 @@ index 2b9dea1..16be00a 100644
      readArguments();
      if (!indices.address) return adreno::drawIndirect(_commands, arguments);
      // With indices Vulkan's arguments have a base vertex, which is zero, before the base instance.
-@@ -489,7 +556,8 @@
+@@ -489,7 +556,9 @@
          _recording.fail(@"a render pipeline of patches for an indirect command buffer that draws none");
          return false;
      }
 -    if (!(patched ? prepare(patches) : prepare(MTLPrimitiveTypeTriangle))) return false;
-+    const uint32_t flags = any ? 4u | DrawItem::dynamicPipeline : 4u;
++    uint32_t flags = DrawItem::indirectCommands;
++    if (any) flags |= DrawItem::dynamicPipeline;
 +    if (!(patched ? prepare(patches, false, 0, 0, flags) : prepare(MTLPrimitiveTypeTriangle, 0, 0, flags))) return false;
      if (any) expectPipelines(commands);
      if (commands->_layout.patches) adreno::expectPatches(_commands);
@@ -1176,7 +1212,7 @@ index 2686f60..36b7471 100644
      std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
      std::vector<AdrenoResidencySet *> _residencySets;
 diff --git a/driver/Recording.mm b/driver/Recording.mm
-index e3c245e..ede66cb 100644
+index e3c245e..a0f26bc 100644
 --- a/driver/Recording.mm
 +++ b/driver/Recording.mm
 @@ -4,13 +4,319 @@
@@ -1335,7 +1371,7 @@ index e3c245e..ede66cb 100644
 +            marks.resize(r.count);
 +            const bool detailed = _phases.split && r.mode && !strcmp(r.mode, "gmem");
 +            const auto probeItems = r.probeAfter ? runItems(s, r.probeRun) : std::span<const DrawItem>{};
-+            // Only a targeted, validated cut has a single known variant and plane format throughout its repeated span.
++            // Both the repeated span and a selected single draw have a known variant and plane format.
 +            const auto *target = r.targeted && !probeItems.empty() ? &probeItems[r.probeAfter] : nullptr;
 +            const PipelineTrace probe{target ? target->pipeline : 0};
 +            const uint32_t vkFormat = target ? target->vkFormat : 0;
@@ -1365,11 +1401,11 @@ index e3c245e..ede66cb 100644
 +                             "m4=%{public}llu m5=%{public}llu m6=%{public}llu m7=%{public}llu "
 +                             "probe=%{public}u after=%{public}u items=%{public}u prefix=%{public}llu probed=%{public}llu "
 +                             "endExclusive=%{public}u middle=%{public}llu pipe=%{public}llu rated=%{public}u "
-+                             "tenBitColors=%{public}u vkFormat=%{public}u",
++                             "tenBitColors=%{public}u vkFormat=%{public}u single=%{public}u",
 +                             identity, _value, _batchIndex, _submitStart, ordinal, unsigned(r.kinds.size()), p.entries, p.lead, p.run[8],
 +                             p.run[0], p.run[1], p.run[2], p.run[3], p.run[4], p.run[5], p.run[6], p.run[7],
 +                             r.probeRun, r.probeAfter, r.probeAfter ? r.work[r.probeRun].draws : 0u, p.prefix, p.probed,
-+                             r.probeEnd, p.middle, probe.pipe, probe.rated(), probe.tenBitColors(), vkFormat);
++                             r.probeEnd, p.middle, probe.pipe, probe.rated(), probe.tenBitColors(), vkFormat, r.single);
 +            if (valid && r.probeAfter) {
 +                for (unsigned i = 0; i < probeItems.size(); ++i) {
 +                    const auto &d = probeItems[i];
@@ -2249,7 +2285,7 @@ index 3af04bb..6edc0c1 100644
  0067-nir-copy_prop_vars-Skip-unrelated-arrays-at-barriers.patch
 +0068-tu-Trace-sampled-desktop-passes.patch
 diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
-index 9457c10..8eab0b4 100644
+index 9457c10..c90c3bf 100644
 --- a/tests/backend/backend_test.cpp
 +++ b/tests/backend/backend_test.cpp
 @@ -171,10 +171,12 @@ static shader::SamplerState linear(float lodMax) {
@@ -2276,7 +2312,7 @@ index 9457c10..8eab0b4 100644
      VkCommandBuffer first = commands();
      CHECK(run(queue, first));
      recycle(device, first);
-@@ -1222,6 +1228,296 @@ static std::set<std::string> about(char letter, const std::string &seen) {
+@@ -1222,6 +1228,357 @@ static std::set<std::string> about(char letter, const std::string &seen) {
  
  constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
  
@@ -2432,6 +2468,7 @@ index 9457c10..8eab0b4 100644
 +        const unsigned length = input == NoneGiven ? 0 : input == Short ? n - 1 : n;
 +        const auto r = finishRendering(buffer, {pool, 1, true, flush ? UINT32_MAX : 1u, flush}, {items, length});
 +        CHECK(r.targeted == (input == Matching || input == Aggregate || flush || input == Interior));
++        CHECK(!r.single);
 +        if (r.targeted) CHECK(r.probeAfter == 1);
 +        CHECK(r.probeEnd == (input == Interior ? 3u : 0u));
 +        CHECK(r.validProbe(paired ? 4 : 3));
@@ -2441,6 +2478,26 @@ index 9457c10..8eab0b4 100644
 +            CHECK(!bad.validProbe(4));
 +            bad.probeAfter = 2;
 +            CHECK(!bad.validProbe(4));
++            auto single = bad;
++            for (unsigned kind : {1u, 2u}) {
++                single = bad;
++                single.single = kind;
++                CHECK(single.validProbe(4));
++                CHECK(!single.validProbe(3));
++                single.targeted = false;
++                CHECK(!single.validProbe(4));
++                single.targeted = true;
++                single.probeAfter = 1;
++                CHECK(!single.validProbe(4));
++                single.probeEnd = 0;
++                CHECK(!single.validProbe(4));
++                single.probeAfter = 0;
++                single.probeEnd = 1;
++                CHECK(!single.validProbe(4));
++            }
++            single = bad;
++            single.single = 3;
++            CHECK(!single.validProbe(4));
 +            bad.probeAfter = 1;
 +            bad.targeted = false;
 +            CHECK(!bad.validProbe(4));
@@ -2483,6 +2540,46 @@ index 9457c10..8eab0b4 100644
 +        }
 +        recycle(device, buffer);
 +        for (auto child : children) recycle(device, child);
++        vkDestroyQueryPool(device->handle, pool, nullptr);
++    }
++    // One eligible run. Every random choice must emit exactly two interior cuts,
++    // at the draw positions reported by the production sampler.
++    {
++        constexpr unsigned capacity = 4096;
++        const VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = capacity};
++        VkQueryPool pool;
++        CHECK(vkCreateQueryPool(device->handle, &info, nullptr, &pool) == VK_SUCCESS);
++        vkResetQueryPool(device->handle, pool, 0, capacity);
++        VkCommandBuffer buffer = commands();
++        vkCmdWriteTimestamp2(buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
++        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
++        VkCommandBuffer child = begin(device, VK_COMMAND_BUFFER_LEVEL_SECONDARY, &inheritance);
++        DrawItem items[5] = {};
++        const uint32_t widths[] = {16, 128, 128, 64, 32};
++        for (unsigned i = 0; i < 5; ++i) {
++            auto &item = items[i];
++            item.pipeline = i == 3 ? 2 : 1;
++            item.plane(widths[i], 64, 2, uint32_t(format));
++            item.pixels = i + 1;
++            item.sources = item.blends = 1;
++            traceDraw(child, capacity, 1, 1, 0, item.pixels, false, true);
++            draw(child, plain, {1024, 1024}, i);
++        }
++        CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
++        vkCmdExecuteCommands(buffer, 1, &child);
++        const auto r = finishRendering(buffer, {pool, 1, true, UINT32_MAX, true}, items);
++        CHECK(r.targeted && !r.probeRun && r.validProbe(5) && r.tiles == tiles && !r.overflow);
++        CHECK(r.kinds.size() == 1 && r.kinds[0] == 6 && r.work.size() == 1 && r.work[0].draws == 5);
++        CHECK(r.count == 1 + 6 * tiles);
++        if (!r.single) CHECK(r.probeAfter == 1 && r.probeEnd == 3);
++        else if (r.single == DrawItem::Cut::inside) CHECK(r.probeAfter == 1 || r.probeAfter == 2);
++        else CHECK(r.single == DrawItem::Cut::following && r.probeAfter == 3);
++        CHECK(run(queue, buffer));
++        const unsigned cuts[] = {0, r.probeAfter, r.probeEnd};
++        checkPhaseWrites(fake::jobs.back(), r.count, capacity, true, 5, cuts, false);
++        recycle(device, buffer);
++        recycle(device, child);
 +        vkDestroyQueryPool(device->handle, pool, nullptr);
 +    }
 +    vkDestroyPipeline(device->handle, fetch, nullptr);
@@ -2573,7 +2670,7 @@ index 9457c10..8eab0b4 100644
  // The commands for two pictures are those for one that has both, but for the addresses.
  static void depthAndStencilMayBeTwoPictures(Queue *queue) {
      constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
-@@ -2119,6 +2415,8 @@ int main(int, char **arguments) {
+@@ -2119,6 +2476,8 @@ int main(int, char **arguments) {
      memorylessMemoryGetsItsPagesOnce(queue);
      aBarrierForVertexFunctionsLeavesTileMemory(queue);
      onlyTilesOfTheRenderAreaAreDrawn(queue);
@@ -2638,7 +2735,7 @@ index 56789c7..0a7595e 100644
      layout.push_constant_size = pushConstantBytes;
  
 diff --git a/tests/hazards.cpp b/tests/hazards.cpp
-index 702e71f..8349b3d 100644
+index 702e71f..4695e4e 100644
 --- a/tests/hazards.cpp
 +++ b/tests/hazards.cpp
 @@ -1,5 +1,6 @@
@@ -2648,7 +2745,7 @@ index 702e71f..8349b3d 100644
  #include "../driver/Hazards.h"
  
  #include <cstdio>
-@@ -197,9 +198,321 @@ void tablesOfBothKinds() {
+@@ -197,9 +198,363 @@ void tablesOfBothKinds() {
      }
  }
  
@@ -2747,6 +2844,48 @@ index 702e71f..8349b3d 100644
 +        draw.pixels = i < 3 ? 8140800 : 1750000;
 +    }
 +    if (DrawItem::boundary(groups, end) != 3 || end != 7) failures++;
++    // [3,7) and its immediate successor. A final draw cannot have a second interior timestamp.
++    DrawItem items[9] = {};
++    for (unsigned i = 0; i < 7; ++i) items[i] = groups[i];
++    items[7].plane(640, 2144, 3, 21);
++    items[7].pipeline = 2;
++    auto expectCut = [&](unsigned slot, unsigned after, unsigned stop, unsigned single) {
++        auto cut = DrawItem::sample(items, 3, 7, slot);
++        if (cut.after != after || cut.end != stop || cut.single != single) failures++;
++    };
++    for (unsigned i = 0; i < 4; ++i) {
++        expectCut(i, 3, 7, 0);
++        expectCut(i + 4, 3 + i, 4 + i, 1);
++        expectCut(i + 8, 7, 8, 2);
++    }
++    expectCut(12, 3, 7, 0);
++    const auto lastCut = DrawItem::sample({items, 8}, 3, 7, 8);
++    if (lastCut.after != 3 || lastCut.end != 7 || lastCut.single) failures++;
++    if (DrawItem::sample(items, 0, 7, 7).single || DrawItem::sample(items, 3, 0, 4).single ||
++        DrawItem::sample(items, 3, 4, 1).single || DrawItem::sample(items, 3, 9, 6).single) failures++;
++    for (unsigned i : {3u, 7u}) {
++        auto &d = items[i];
++        const auto valid = d;
++        // Both types of single draw require known, non-dynamic, single-plane metadata.
++        for (auto field : {&DrawItem::width, &DrawItem::height, &DrawItem::format, &DrawItem::vkFormat}) {
++            d.*field = 0;
++            expectCut(i + 1, 3, 7, 0);
++            d = valid;
++        }
++        d.planes = 2;
++        expectCut(i + 1, 3, 7, 0);
++        d = valid;
++        d.pipeline = 0;
++        expectCut(i + 1, 3, 7, 0);
++        d = valid;
++        d.flags = DrawItem::indirectCommands;
++        expectCut(i + 1, 3, 7, 0);
++        d.flags |= DrawItem::dynamicPipeline;
++        expectCut(i + 1, 3, 7, 0);
++        d.flags = DrawItem::dynamicPipeline;
++        expectCut(i + 1, 3, 7, 0);
++        d = valid;
++    }
 +    groups[5].pipeline = 2;
 +    if (DrawItem::boundary(groups, end) != 1 || end != 3) failures++;
 +    if (DrawItem::boundary({groups + 1, 2}, end) || end) failures++;
