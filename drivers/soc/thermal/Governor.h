@@ -676,6 +676,23 @@ struct SchedutilDomain {
     return target > cap ? cap : target;
   }
 
+  struct Feedback {
+    uint32_t target, key;
+    uint64_t changes, updated, begin, end;
+  };
+
+  // With the domain writer lock held and GET mapped, pair the raw key with
+  // the completed SET. Resolve the key and publish only after unlocking.
+  template <typename Clock>
+  Feedback readFast(const scmi::FastChannel &get, uint64_t changes, Clock clock) const
+  {
+    const auto begin = clock();
+    const auto key = get.readKey();
+    const auto end = clock();
+    return {__atomic_load_n(&nextLevel, __ATOMIC_RELAXED), key, changes,
+            __atomic_load_n(&lastUpdate, __ATOMIC_RELAXED), begin, end};
+  }
+
   // Caller holds the domain lock. Measure the firmware interval from the completed
   // register/doorbell write, even when the load sample originated much earlier.
   template <typename Clock>

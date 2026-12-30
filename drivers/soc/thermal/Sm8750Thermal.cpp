@@ -249,7 +249,8 @@ class Sm8750Thermal : public IOService {
     }
     void sampleProbe(bool due);
     void publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC);
-    unsigned scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical);
+    unsigned scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical,
+                      const envelope::PassiveSample &fresh);
     void poll();
     void cleanup();
     static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<Sm8750Thermal *>(owner)->poll(); }
@@ -529,7 +530,8 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
     }
 }
 
-unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical) {
+unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned coolingState, uint64_t now, bool critical,
+                                 const envelope::PassiveSample &fresh) {
     auto &dom = domains[d];
     if (!dom.count) return 0;
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
@@ -562,6 +564,9 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
 
     int status = 0;
     PrimeReversals reversals{};
+    governor::SchedutilDomain::Feedback feedback{};
+    const bool paired = policy && !critical && effectiveMode == 2 && dom.canSet &&
+                        schedState.fcSet[d].ready() && fcGet[d].ready();
     if (schedState.fcSet[d].ready()) {
         FcGuard guard(schedState.fcLock[d]);
         // A fast write between the poll and this lock cancels a provisional
@@ -598,6 +603,10 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
             }
         }
         if (d == 1) reversals = schedState.prime;
+        if (paired) {
+            const auto changes = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
+            feedback = ds.readFast(fcGet[d], changes, mach_absolute_time);
+        }
     } else {
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet && (critical || applied[d] < 0 || int(ceiling) != applied[d])) {
@@ -617,10 +626,13 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
     if (residencyLevel[d] >= 0 && now > residencyStamp[d]) residency[d][residencyLevel[d]] += now - residencyStamp[d];
     residencyStamp[d] = now;
 
-    const auto beforeRead = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
+    const auto beforeRead = paired ? feedback.changes : __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
     int current = -1;
     int readStatus = 0;
-    if (fcGet[d].ready()) {
+    if (paired) {
+        current = scmi::indexOfKey(dom, feedback.key);
+        if (current < 0) readStatus = -2;
+    } else if (fcGet[d].ready()) {
         if (!scmi::fastLevelGet(fcGet[d], dom, current)) readStatus = -2;
     } else {
         readStatus = scmi::levelGet(channel, dom, d, current);
@@ -629,9 +641,10 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
     if (!status) status = readStatus;
     residencyLevel[d] = (!status && current >= 0) ? current : -1;
 
-    const unsigned publishedTarget = (schedState.fcSet[d].ready() && dom.canSet)
-        ? __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)
-        : ceiling;
+    unsigned publishedTarget = ceiling;
+    if (paired) publishedTarget = feedback.target;
+    else if (schedState.fcSet[d].ready() && dom.canSet)
+        publishedTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
 
     char name[48];
@@ -649,11 +662,22 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
     if (policy) {
         auto &v = delivery[d];
         const unsigned target = occupancy[d] >= 950 ? dom.levels[publishedTarget].khz : 0;
+        // A writer after the snapshot invalidates policy feedback even if the target returned to the same level.
         const auto writes = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
-        const bool valid = residencyLevel[d] >= 0 && beforeRead == writes;
-        v.sample(target, valid ? dom.levels[current].khz : 0, writes);
+        v.sample(target, residencyLevel[d] >= 0 ? dom.levels[current].khz : 0, beforeRead, writes);
         const uint64_t values[] = {v.stable, v.below, v.streak};
         setArray(this, name, values, 3);
+    } else removeProperty(name);
+    snprintf(name, sizeof(name), "cpu%u-fast-sample", d);
+    if (paired) {
+        // One little-endian u64 record per poll. Zero SET ticks means no known
+        // write this session. Zero readback kHz means an unrecognised key.
+        uint64_t sample[] = {polls, feedback.updated > tracker.base ? feedback.updated : 0,
+                             feedback.begin, feedback.end, feedback.changes, dom.levels[feedback.target].khz,
+                             feedback.key, current < 0 ? 0u : dom.levels[current].khz, occupancy[d],
+                             dom.levels[ceiling].khz, coolingState, fresh.accepted, fresh.verified,
+                             fresh.sensor, uint64_t(int64_t(fresh.peak)), fresh.begin, fresh.end, now};
+        setProperty(name, sample, sizeof(sample));
     } else removeProperty(name);
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
@@ -666,7 +690,7 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
     }
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
-    setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
+    setProperty(name, paired ? feedback.changes : __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
     if (d == 1 && fastSwitchReady) {
         setArray(this, "cpu1-down-up", reversals.counts, 8);
         setArray(this, "cpu1-interactive-sources", reversals.interactive, 4);
@@ -784,9 +808,12 @@ void Sm8750Thermal::poll() {
     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
     bool critical = false;
+    envelope::PassiveSample passive[3]{};
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].base) continue;
-        int peak = -2049, passivePeak = -2049;
+        // The slower ADC conversions can separate this sweep from the SCMI read.
+        if (policy && c < 2) passive[c].begin = mach_absolute_time();
+        int peak = -2049;
         unsigned hottest = 0, valid = 0;
         for (unsigned s = 0; s < erhai::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
             // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
@@ -808,9 +835,10 @@ void Sm8750Thermal::poll() {
             ++valid;
             if (temp * 100 >= erhai::criticalMilliC) critical = true;
             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
-            if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
+            if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast) passive[c].record(s, temp, got);
         }
-        if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
+        if (policy && c < 2) passive[c].end = mach_absolute_time();
+        if (c < 3 && passive[c].sensor) hottestDeciC[c] = passive[c].peak;
         if (doLog || critical) {
             if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
             else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
@@ -820,7 +848,7 @@ void Sm8750Thermal::poll() {
         const uint64_t critNow = mach_absolute_time();
         uint32_t speedPct = 100u;
         for (unsigned d = 0; d < 2; ++d) {
-            scaleCpu(d, 0u, 0u, critNow, true);
+            scaleCpu(d, 0u, 0u, critNow, true, passive[d]);
             if (domains[d].count) {
                 const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[0].khz,
                                                                     domains[d].levels[domains[d].count - 1].khz);
@@ -834,6 +862,8 @@ void Sm8750Thermal::poll() {
             IOLog("Sm8750Thermal: critical trip, requesting halt\n");
             thread_call_enter(shutdownCall);
         }
+        removeProperty("cpu0-fast-sample");
+        removeProperty("cpu1-fast-sample");
         timer->setTimeoutMS(1000);
         return;
     }
@@ -882,7 +912,7 @@ void Sm8750Thermal::poll() {
         const unsigned allocated = d ? budget.cpuSteps : budget.perfSteps;
         const unsigned steps = guard.steps > allocated ? guard.steps : allocated;
         const unsigned limit = envelope::cpuCeilingLevel(domains[d], state > steps ? state : steps);
-        const unsigned level = scaleCpu(d, limit, state, now, false);
+        const unsigned level = scaleCpu(d, limit, state, now, false, passive[d]);
         const uint32_t pct = envelope::cpuSpeedLimitPercent(domains[d].levels[level].khz,
                                                             domains[d].levels[domains[d].count - 1].khz);
         if (pct < speedPct) speedPct = pct;
@@ -1050,6 +1080,8 @@ void Sm8750Thermal::stop(IOService *provider) {
         loop->removeEventSource(timer);
     }
     taskDemand = false;
+    removeProperty("cpu0-fast-sample");
+    removeProperty("cpu1-fast-sample");
     selectPolicy(0, true);
     polls = 0;
     adcReady = false;

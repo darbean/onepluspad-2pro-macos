@@ -68,6 +68,52 @@ void sampleCluster(Zones &z, unsigned cluster, int milliC, uint64_t ms)
     for (unsigned s = 1; s <= erhai::tsens[cluster].passiveLast; ++s) z.sample(z.tsens[cluster][s], milliC, ms);
 }
 
+void testPollFeedback()
+{
+    const auto dom = makeDomain(kPrimeOpps);
+    governor::SchedutilDomain ds{};
+    ds.maxLevel = dom.count - 1;
+    uint32_t get = dom.levels[0].key, set = get;
+    scmi::FastChannel feedback{&get}, command{&set};
+    uint64_t ticks = 100;
+    const auto clock = [&] { return ++ticks; };
+    CHECK(ds.readFast(feedback, 0, clock).updated == 0);
+    CHECK(ds.commitFast(command, dom, 15, clock) == 15);
+    get = dom.levels[9].key;
+    const auto sample = ds.readFast(feedback, 1, clock);
+    CHECK(sample.updated == ds.lastUpdate && sample.updated < sample.begin && sample.begin < sample.end);
+    // Two writes after releasing the guard restore the target, not the generation.
+    CHECK(ds.commitFast(command, dom, 2, clock) == 2);
+    get = set;
+    const auto changed = ds.readFast(feedback, 2, clock);
+    CHECK(changed.target == 2 && sample.target == 15 && scmi::indexOfKey(dom, sample.key) == 9);
+    CHECK(ds.commitFast(command, dom, 15, clock) == 15);
+    get = UINT32_MAX;
+    const auto again = ds.readFast(feedback, 3, clock);
+    CHECK(again.target == sample.target && again.updated > sample.end && sample.changes != again.changes);
+    CHECK(scmi::indexOfKey(dom, again.key) < 0);
+    joint::Delivery delivery{};
+    for (unsigned i = 0; i < 3; ++i)
+        delivery.sample(kPrimeOpps[15], kPrimeOpps[9], sample.changes, sample.changes);
+    CHECK(delivery.confirmed(999, kPrimeOpps[15], sample.changes) == 2);
+    CHECK(!delivery.confirmed(999, kPrimeOpps[15], again.changes));
+    delivery.sample(kPrimeOpps[15], kPrimeOpps[9], sample.changes, again.changes);
+    CHECK(!delivery.target && !delivery.streak && delivery.stable == 2);
+    // The first clean read after an invalid one re-establishes the baseline.
+    delivery.sample(kPrimeOpps[15], kPrimeOpps[9], again.changes, again.changes);
+    CHECK(delivery.stable == 2 && !delivery.streak);
+
+    PassiveSample fresh{};
+    fresh.record(1, 1035, true);
+    fresh.record(3, 1051, false);
+    fresh.record(4, 1051, true);
+    CHECK(fresh.accepted == 0x1a && fresh.verified == 0x12 && fresh.sensor == 3 && fresh.peak == 1051);
+    fresh = {};
+    CHECK(!fresh.sensor && !fresh.accepted && !fresh.verified);
+    fresh.record(12, -2048, false);
+    CHECK(fresh.peak == -2048 && fresh.sensor == 12 && fresh.accepted == 4096 && !fresh.verified);
+}
+
 void testCpuFullSpeedBelowPassiveTrip()
 {
     const scmi::Domain prime = makeDomain(kPrimeOpps);
@@ -969,17 +1015,17 @@ static void testShortDemand()
     joint::Sensors s{};
     for (auto &v : s.value) v.mc = 30000;
     joint::Delivery v{};
-    for (unsigned i = 0; i < 4; ++i) v.sample(4000, 3100, 1);
+    for (unsigned i = 0; i < 4; ++i) v.sample(4000, 3100, 1, 1);
     CHECK(v.stable == 3 && v.below == 3 && v.streak == 3);
     CHECK(v.confirmed(950, 4000, 1) == 3);
     CHECK(!v.confirmed(949, 4000, 1));
     CHECK(!v.confirmed(1000, 4100, 1));
     CHECK(!v.confirmed(1000, 4000, 3));  // changed away and back
-    v.sample(4000, 3600, 1);
+    v.sample(4000, 3600, 1, 1);
     CHECK(v.stable == 4 && v.below == 3 && !v.streak);
-    v.sample(4000, 3100, 2);
-    v.sample(4000, 0, 2);
-    v.sample(4000, 3100, 2);
+    v.sample(4000, 3100, 2, 2);
+    v.sample(4000, 0, 2, 2);
+    v.sample(4000, 3100, 2, 2);
     CHECK(v.stable == 4 && !v.streak);
     // An effective one-step deferral requires board pressure without a
     // stronger raw guard. Repeat the same load at the upper trip below.
@@ -1011,6 +1057,7 @@ static void testShortDemand()
 
 int main()
 {
+    testPollFeedback();
     testSharedGuard();
     testJointBudget();
     testStaggeredProbes();

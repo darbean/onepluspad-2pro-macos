@@ -82,7 +82,8 @@ struct Delivery {
     unsigned confirmed(unsigned occupancy, unsigned requested, uint64_t writes) const {
         return occupancy >= 950 && target && requested == target && changes == writes ? streak : 0;
     }
-    void sample(unsigned requested, unsigned actual, uint64_t writes) {
+    void sample(unsigned requested, unsigned actual, uint64_t captured, uint64_t writes) {
+        if (captured != writes) actual = 0;
         if (requested && actual && requested == target && writes == changes) {
             ++stable;
             if (uint64_t(actual)*10 < uint64_t(requested)*9) {

@@ -18,6 +18,19 @@ enum Cdev : uint8_t { kCpu0, kCpu1, kGpu, kCdevs };
 constexpr int kNoTarget = -1;   // THERMAL_NO_TARGET
 enum class Trend : uint8_t { stable, raising, dropping };
 
+// One TSENS sweep. Passive sensor IDs start at one. An accepted reading
+// without VALID came from two matching temperature fields in this sweep.
+struct PassiveSample {
+    uint64_t begin = 0, end = 0;
+    int peak = -2049;
+    unsigned sensor = 0, accepted = 0, verified = 0;
+    void record(unsigned id, int temp, bool valid) {
+        accepted |= 1u << id;
+        if (valid) verified |= 1u << id;
+        if (temp > peak) { peak = temp; sensor = id; }
+    }
+};
+
 struct TripState {
     bool reached = false;
     int threshold(const erhai::Trip &t) const { return reached ? t.milliC - t.hystMilliC : t.milliC; }
