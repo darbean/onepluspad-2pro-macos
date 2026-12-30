@@ -141,6 +141,7 @@ struct CoreLoad {
   uint64_t fiSlot;
   uint64_t burstSlot;      // (stamp - base) << 14 | last increment << 12 | eligible << 11 | score
   uint64_t rqSlot;        // runqueue only, no migrating thread estimate
+  uint64_t origin;        // same switch stamp, both utilization seed masks and migration flags
   uint64_t shortSlot;     // switch ms, window clock, flags and load (one atomic snapshot)
   uint32_t windowEpoch;  // publish a new epoch only after its first snapshot
   uint64_t windowStart, runningTime;
@@ -150,6 +151,7 @@ struct CoreLoad {
   uint32_t rqFiUtil;       // single-writer (core csw): decaying per-CPU busy freq-invariant util (kUtilOne)
   uint32_t peak;           // kSlotOne units
   bool rqRunning;          // single-writer (core csw): whether a non-idle thread was running
+  bool enteredMoved;       // single-writer: previous dispatch on this core
 };
 
 constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
@@ -201,6 +203,13 @@ struct PrimeFeedback {
 };
 
 enum Cause : unsigned { Load, Saturated, Interactive, Input, Ceiling, Prediction, Sustained, Causes };
+
+struct Demand {
+  enum { Jump = 1, Wall, Invariant, Equal };
+  static constexpr unsigned Queue = 1, Leaving = 2, Entering = 4, Estimate = 8, MovedIn = 256, MovedOutSeed = 512;
+  uint64_t cores = 0, slot = 0;
+  unsigned path = 0, projected = 0;
+};
 
 class Tracker {
  public:
@@ -459,6 +468,17 @@ class Tracker {
     } else {
       core.lastIdleStamp = now;
     }
+    // Preserve ties in the switch seeds. Subsequent live projection can change
+    // utilization without any further thread handoff.
+    const unsigned w = slot & 2047, f = fiSlot & 2047;
+    const unsigned wallSeed = (w == rqWallSlot ? Demand::Queue : 0) | (off && w == leftWall ? Demand::Leaving : 0) |
+                              (on && w == (on->util >> 10) ? Demand::Entering : 0);
+    const unsigned fiSeed = (f == rqFiSlot ? Demand::Queue : 0) | (off && f == leftFi ? Demand::Leaving : 0) |
+                            (on && on->fiUtil >= on->fiEst && f == (on->fiUtil >> 10) ? Demand::Entering : 0) |
+                            (on && on->fiEst >= on->fiUtil && f == (on->fiEst >> 10) ? Demand::Estimate : 0);
+    const unsigned travel = (moved ? Demand::MovedIn : 0) | (off && core.enteredMoved ? Demand::MovedOutSeed : 0);
+    core.enteredMoved = moved;
+    __atomic_store_n(&core.origin, (since << 12) | travel | (fiSeed << 4) | wallSeed, __ATOMIC_RELAXED);
     __atomic_store_n(&core.rqSlot, (since << 12) | (uint64_t(on != nullptr)<<11) | rqWallSlot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.slot, slot, __ATOMIC_RELAXED);
     __atomic_store_n(&core.fiSlot, fiSlot, __ATOMIC_RELAXED);
@@ -482,7 +502,7 @@ class Tracker {
   // with 25% headroom (get_next_freq) and saturation jump. Project idle time with the
   // same decay as contextSwitch(), or a wake can restore demand without any new work.
   uint32_t liveKhz(unsigned cpu, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
-                   unsigned target = kTargetPermille, unsigned jump = kBoostPermille) const
+                   unsigned target = kTargetPermille, unsigned jump = kBoostPermille, Demand *vote = nullptr) const
   {
     if (cpu >= kCores || !maxKhz) return 0;
     const CoreLoad &core = cores[cpu];
@@ -493,7 +513,10 @@ class Tracker {
     const uint32_t wUtil0 = uint32_t(slot & 2047);
     const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
     const uint32_t wall = (slot >> 11 & 1) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
-    if (wall * 1000u >= jump * kSlotOne) return maxKhz;
+    if (wall * 1000u >= jump * kSlotOne) {
+      if (vote) *vote = {1ULL << cpu, slot, Demand::Jump, wall};
+      return maxKhz;
+    }
 
     const uint32_t effCur = curKhz ? curKhz : maxKhz;
     const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(target) * kSlotOne));
@@ -512,6 +535,13 @@ class Tracker {
     }
     const uint32_t fiKhz = uint32_t(uint64_t(maxKhz) * fi * 1000u / (uint64_t(target) * kSlotOne));
     const uint32_t req = wallKhz > fiKhz ? wallKhz : fiKhz;
+    if (vote) {
+      // The slots are independent atomic reads. A tie across two switches has no common seed.
+      const bool tie = wallKhz == fiKhz, invariant = fiKhz > wallKhz;
+      const uint64_t used = tie && ((slot ^ fiSlot) >> 11) ? 0 : invariant ? fiSlot : slot;
+      *vote = {1ULL << cpu, used, tie ? Demand::Equal : invariant ? Demand::Invariant : Demand::Wall,
+               invariant ? fi : wall};
+    }
     return req > maxKhz ? maxKhz : req;
   }
 
@@ -551,10 +581,12 @@ class Tracker {
   // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
                            uint32_t thermalCapKhz = 0, unsigned domain = 0, unsigned *cause = nullptr,
-                           unsigned *sources = nullptr) const
+                           unsigned *sources = nullptr, Demand *winner = nullptr) const
   {
     uint32_t peak = 0;
     uint32_t demandLimit = maxKhz, prediction = 0;
+    uint64_t predictedCores = 0;
+    if (winner) *winner = {};
     const unsigned trial = halfLife >= 32 ? __atomic_load_n(&adaptive, __ATOMIC_ACQUIRE) : 0;
     bool sustained = false;
     bool usePrediction = trial != 0;
@@ -581,7 +613,10 @@ class Tracker {
     }
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
-      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump);
+      Demand vote;
+      const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz, target, jump, winner ? &vote : nullptr);
+      if (winner && req > peak) *winner = vote;
+      else if (winner && req && req == peak) winner->cores |= vote.cores;
       if (req > peak) peak = req;
       if (!usePrediction || __atomic_load_n(&cores[cpu].windowEpoch, __ATOMIC_ACQUIRE) != trial) continue;
       const uint64_t hint = __atomic_load_n(&cores[cpu].shortSlot, __ATOMIC_RELAXED);
@@ -596,16 +631,20 @@ class Tracker {
       const bool priorFull = age >= 16 ||
           (!gap && (age >= 8 ? (hint & 1023) >= kBoostPermille : (hint & PriorFull) != 0));
       if (recent >= kBoostPermille && priorFull) {
+        predictedCores = (sustained ? predictedCores : 0) | (1ULL << cpu);
         prediction = maxKhz;
         sustained = true;
       } else if ((hint & Critical) && recent > kTargetPermille && (age >= 8 || (hint & Rising))) {
         const uint32_t basis = uint8_t(hint >> (age >= 8 ? 24 : 16)) * kWindowUnitKhz;
         const uint64_t scaled = uint64_t(basis)*recent/kTargetPermille;
+        if (!sustained && scaled >= prediction)
+          predictedCores = (scaled == prediction || prediction == maxKhz ? predictedCores : 0) | (1ULL << cpu);
         if (scaled > prediction) prediction = scaled > maxKhz ? maxKhz : uint32_t(scaled);
       }
     }
     if (peak > demandLimit) peak = demandLimit;
     const bool predicted = prediction > peak;
+    if (winner && predicted) *winner = {predictedCores, 0, 0, 0};
     if (predicted) peak = prediction;
     const uint32_t boostFloor = boostFloorKhz(domain, now);
     // Load wins ties with a floor, and input wins ties with the burst.

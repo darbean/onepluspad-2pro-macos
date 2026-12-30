@@ -676,6 +676,103 @@ void testPrimeMigrationCarry()
     exercise(PERFCONTROL_CLASS_UI, false, true);
 }
 
+void testCommittedTopSources()
+{
+    using D = governor::Demand;
+    const uint32_t full = governor::kUtilOne, max = kPerfOpps[15];
+    perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, nullptr};
+    {
+        TestDomain hw;
+        const auto &stats = schedState.top[0];
+        clockNow = 100000;
+        governor::ThreadLoad load{clockNow, full/16, full/16, full*49/64, 7};
+        perfcontrol_thread_data worker{PERFCONTROL_CLASS_NONUI, &load};
+        tracker.contextSwitch(0, clockNow, nullptr, &load, kPerfOpps[0], max);
+        hw.lock.held = true;
+        installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &worker, nullptr);
+        CHECK(!stats.hit.reason && !stats.counts[TopSources::Estimate] && !schedState.levelChanges[0]);
+        hw.lock.held = false;
+        installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &worker, nullptr);
+        CHECK(hw.mmio == 15 && stats.counts[TopSources::Estimate] == 1);
+        CHECK(stats.hit.reason == governor::Load + 1 && stats.hit.request > kPerfOpps[14] &&
+              stats.hit.request < max && stats.hit.cores == 1 && stats.hit.stamp == clockNow);
+        CHECK(stats.hit.path == D::Invariant && stats.hit.projected == 784 &&
+              (stats.hit.origin & D::MovedIn) && ((stats.hit.origin >> 4) & 15) == D::Estimate);
+        clockNow += 100;
+        installed.state_update(QUANTUM_EXPIRY, 0, clockNow, 0, &worker, nullptr);
+        CHECK(stats.counts[TopSources::Estimate] == 1 && schedState.levelChanges[0] == 1);
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &worker, &idle, nullptr, nullptr);
+        CHECK(hw.mmio != 15 && !stats.hit.reason && stats.counts[TopSources::Estimate] == 1);
+    }
+    {
+        TestDomain hw;
+        const auto &stats = schedState.top[0];
+        clockNow = 100000;
+        governor::ThreadLoad heavy{clockNow, full, full, 0, 7}, light{clockNow, full/16, full/16, 0, 0};
+        perfcontrol_thread_data former{PERFCONTROL_CLASS_NONUI, &heavy}, next{PERFCONTROL_CLASS_BACKGROUND, &light};
+        tracker.contextSwitch(0, clockNow, nullptr, &heavy, kPerfOpps[0], max);
+        clockNow += 100;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &former, &next, nullptr, nullptr);
+        CHECK(stats.hit.reason == governor::Saturated + 1 && stats.hit.request == max);
+        CHECK(stats.hit.path == D::Jump && (stats.hit.origin & 15) == D::Leaving &&
+              (stats.hit.origin & D::MovedOutSeed) && !(stats.hit.origin & D::MovedIn));
+        CHECK(stats.counts[TopSources::Leaving] == 1);
+        FcGuard guard(&hw.lock);
+        setFrequency(0, max, governor::Ceiling);
+        CHECK(!stats.hit.reason && stats.counts[TopSources::Leaving] == 1);
+        setFrequency(0, kPerfOpps[0]);
+        CHECK(!stats.counts[TopSources::Leaving]);
+    }
+}
+
+void testIndependentTopSlots()
+{
+    using D = governor::Demand;
+    TestDomain hw;
+    const uint64_t now = 100000;
+    const uint32_t max = kPerfOpps[15];
+    auto &a = tracker.cores[0];
+    D winner;
+    unsigned cause;
+    TopSources stats{};
+    auto observe = [&](uint64_t mask) {
+        const auto khz = tracker.domainDemandKhz(mask, now, max, max, 0, 0, &cause, nullptr, &winner);
+        CHECK(khz == max);
+        stats.record(cause, khz, winner);
+    };
+    a.slot = ((now-1) << 12) | 100;
+    a.fiSlot = (now << 12) | 850;
+    a.origin = (now << 12) | (D::Entering << 4);
+    observe(1);
+    CHECK(stats.hit.path == D::Invariant && stats.counts[TopSources::Entering] == 1);
+    a.origin += 1ULL << 12;
+    stats.record(cause, max, winner);
+    CHECK(!stats.hit.origin && stats.counts[TopSources::Unknown] == 1);
+    a.slot = ((now-1) << 12) | 850;
+    a.origin = (now << 12) | (D::Entering << 4);
+    observe(1);
+    CHECK(stats.hit.path == D::Equal && !stats.hit.stamp && !stats.hit.origin);
+    a.slot = a.fiSlot;
+    a.origin |= D::Queue;
+    observe(1);
+    CHECK(stats.hit.origin == a.origin % 4096 && stats.counts[TopSources::Tied] == 1);
+    a.fiSlot = ((now-1) << 12) | 100;
+    observe(1);
+    CHECK(stats.hit.path == D::Wall && stats.counts[TopSources::Queue] == 1);
+    tracker.cores[1] = a;
+    observe(3);
+    CHECK(stats.hit.cores == 3 && stats.counts[TopSources::Tied] == 2);
+    a = {};
+    a.windowEpoch = tracker.adaptive = 1;
+    a.shortSlot = ((now/1000) << 32) | (uint64_t(governor::windowCode(max)) << 16) |
+                  governor::Running | governor::Critical | governor::Rising | 900;
+    observe(1);
+    CHECK(!stats.hit.origin && stats.hit.cores == 1 && stats.counts[TopSources::Prediction] == 1);
+    a.shortSlot |= governor::PriorFull;
+    observe(1);
+    CHECK(!stats.hit.origin && stats.hit.cores == 1 && stats.counts[TopSources::Sustained] == 1);
+}
+
 void testEstimateFallsPerSleepNotPerPreemption()
 {
     TestDomain hw;

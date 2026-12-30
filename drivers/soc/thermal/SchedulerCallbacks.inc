@@ -32,6 +32,47 @@ struct PrimeReversals {
         down = 0;
     }
 };
+// Under fcLock. Counts survive short visits to the top between polls. Only
+// the currently committed write can supply a detail record for readFast().
+struct TopSources {
+    enum { Unknown, Queue, Leaving, Entering, Estimate, Tied, Prediction, Sustained, Other, Bins };
+    struct {
+        uint64_t reason, request, cores, path, stamp, seed, projected, origin;
+    } hit{};
+    uint64_t counts[Bins]{};
+
+    void record(unsigned cause, uint32_t request, const governor::Demand &winner) {
+        using D = governor::Demand;
+        hit = {cause + 1u, cause == governor::Ceiling ? 0u : request, 0, 0, 0, 0, 0, 0};
+        unsigned bin = Other;
+        if (cause == governor::Prediction || cause == governor::Sustained) {
+            hit.cores = winner.cores;
+            bin = cause == governor::Prediction ? Prediction : Sustained;
+        } else if (cause == governor::Load || cause == governor::Saturated) {
+            bin = Unknown;
+            hit.cores = winner.cores;
+            hit.path = winner.path;
+            hit.projected = winner.projected;
+            const uint64_t since = winner.slot >> 12;
+            if (hit.cores && since) {
+                // First maximum in the existing scan. Never substitute a newer switch's seed.
+                const auto &core = tracker.cores[__builtin_ctzll(hit.cores)];
+                const uint64_t word = __atomic_load_n(&core.origin, __ATOMIC_RELAXED);
+                hit.stamp = tracker.base + since;
+                hit.seed = winner.slot & 4095;
+                if ((word >> 12) == since) {
+                    hit.origin = word & 1023;
+                    const unsigned w = word & 15, f = word >> 4 & 15;
+                    const unsigned mask = hit.path == D::Invariant ? f : hit.path == D::Equal ? w | f : w;
+                    if (mask) bin = (hit.cores & (hit.cores-1)) || (mask & (mask-1)) || hit.path == D::Equal
+                        ? Tied : mask == D::Queue ? Queue : mask == D::Leaving ? Leaving :
+                          mask == D::Entering ? Entering : Estimate;
+                }
+            }
+        }
+        ++counts[bin];
+    }
+};
 // Shared by scheduler callbacks and the thermal work loop.
 struct SchedState {
     scmi::Domain domains[2]{};
@@ -44,6 +85,7 @@ struct SchedState {
     IOSimpleLock *fcLock[2]{};
     uint64_t levelChanges[2]{};
     uint64_t transitions[2][2*governor::Causes]{};
+    TopSources top[2]{};
     PrimeReversals prime;
     uint64_t cswUpdates[2]{};
     uint64_t inputBoostDurationAbs = 0;
@@ -76,8 +118,13 @@ struct FcGuard {
 // The scheduler keeps 64 bytes per thread for the controller (osfmk/arm/thread.h perfcontrol_state).
 static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
 // With the domain's lock held once the callbacks are in: the last report is then the last frequency's.
-void setFrequency(unsigned d, uint32_t khz, unsigned cause = governor::Causes, unsigned sources = 0) {
+void setFrequency(unsigned d, uint32_t khz, unsigned cause = governor::Causes, unsigned sources = 0,
+                  uint32_t request = 0, const governor::Demand &winner = {}) {
     const uint32_t old = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+    auto &top = schedState.top[d];
+    if (cause == governor::Causes) top = {};
+    else if (old && old < khz && khz == schedState.maxKhz[d]) top.record(cause, request, winner);
+    else if (top.hit.reason) top.hit = {};
     if (cause < governor::Causes && old && old != khz) {
         __atomic_fetch_add(&schedState.transitions[d][cause + (old > khz ? governor::Causes : 0)], 1ULL, __ATOMIC_RELAXED);
         if (d == 1 && old < khz && cause == governor::Interactive) ++schedState.prime.interactive[sources & 3];
@@ -123,9 +170,10 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
     unsigned cause = governor::Load, sources = 0;
+    governor::Demand winner;
     const uint32_t reqKhz =
         tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d),
-                                &cause, d == 1 ? &sources : nullptr);
+                                &cause, d == 1 ? &sources : nullptr, &winner);
     const unsigned requested = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     const unsigned target = ds.clampLevel(requested);
@@ -140,7 +188,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
             setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz,
-                         unsigned(appliedTarget) < requested ? unsigned(governor::Ceiling) : cause, sources);
+                         unsigned(appliedTarget) < requested ? unsigned(governor::Ceiling) : cause, sources, reqKhz, winner);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
         }
@@ -189,7 +237,7 @@ void raiseToBoost(uint64_t now) {
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
                                                 mach_absolute_time, governor::FastRequest::RiseOnly);
         if (appliedTarget >= 0) {
-            setFrequency(d, dom.levels[appliedTarget].khz, governor::Input);
+            setFrequency(d, dom.levels[appliedTarget].khz, governor::Input, 0, governor::boostTargetKhz(d));
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
         }
     }

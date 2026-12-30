@@ -340,6 +340,11 @@ void Sm8750Thermal::initScmi() {
             uint32_t levels[scmi::kMaxLevels];
             for (unsigned i = 0; i < domains[d].count; ++i) levels[i] = domains[d].levels[i].khz;
             setProperty(name, levels, domains[d].count * sizeof(uint32_t));
+            snprintf(name, sizeof(name), "cpu%u-levels-key", d);
+            for (unsigned i = 0; i < domains[d].count; ++i) levels[i] = domains[d].levels[i].key;
+            setProperty(name, levels, domains[d].count * sizeof(uint32_t));
+            snprintf(name, sizeof(name), "cpu%u-sustained-khz", d);
+            setProperty(name, domains[d].sustainedKhz, 32);
             snprintf(name, sizeof(name), "cpu%u-max-khz", d);
             setProperty(name, domains[d].levels[domains[d].count - 1].khz, 32);
             snprintf(name, sizeof(name), "cpu%u-can-set", d);
@@ -557,14 +562,20 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
     unsigned cause = governor::Ceiling, sources = 0;
+    governor::Demand winner;
     const uint32_t reqKhz = (taskDemand && !critical)
         ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d,
-                                  &cause, d == 1 ? &sources : nullptr)
+                                  &cause, d == 1 ? &sources : nullptr, &winner)
         : 0;
 
     int status = 0;
     PrimeReversals reversals{};
     governor::SchedutilDomain::Feedback feedback{};
+    struct {
+        uint64_t poll, updated, changes;
+        TopSources sources;
+    } top{};
+    static_assert(sizeof(top) == 20 * sizeof(uint64_t), "top source layout");
     const bool paired = policy && !critical && effectiveMode == 2 && dom.canSet &&
                         schedState.fcSet[d].ready() && fcGet[d].ready();
     if (schedState.fcSet[d].ready()) {
@@ -594,7 +605,7 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
             if (committed >= 0) {
                 setFrequency(d, dom.levels[committed].khz,
                     critical || effectiveMode != 2 || current > ceiling || unsigned(committed) < desired
-                        ? unsigned(governor::Ceiling) : cause, sources);
+                        ? unsigned(governor::Ceiling) : cause, sources, reqKhz, winner);
                 if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                 applied[d] = committed;
@@ -606,6 +617,7 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
         if (paired) {
             const auto changes = __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED);
             feedback = ds.readFast(fcGet[d], changes, mach_absolute_time);
+            top.sources = schedState.top[d];
         }
     } else {
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
@@ -678,6 +690,13 @@ unsigned Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsig
                              dom.levels[ceiling].khz, coolingState, fresh.accepted, fresh.verified,
                              fresh.sensor, uint64_t(int64_t(fresh.peak)), fresh.begin, fresh.end, now};
         setProperty(name, sample, sizeof(sample));
+    } else removeProperty(name);
+    snprintf(name, sizeof(name), "cpu%u-top-source", d);
+    if (paired) {
+        top.poll = polls;
+        top.updated = feedback.updated > tracker.base ? feedback.updated : 0;
+        top.changes = feedback.changes;
+        setProperty(name, &top, sizeof(top));
     } else removeProperty(name);
     snprintf(name, sizeof(name), "cpu%u-target-khz", d); setProperty(name, dom.levels[publishedTarget].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
@@ -864,6 +883,8 @@ void Sm8750Thermal::poll() {
         }
         removeProperty("cpu0-fast-sample");
         removeProperty("cpu1-fast-sample");
+        removeProperty("cpu0-top-source");
+        removeProperty("cpu1-top-source");
         timer->setTimeoutMS(1000);
         return;
     }
@@ -1082,6 +1103,8 @@ void Sm8750Thermal::stop(IOService *provider) {
     taskDemand = false;
     removeProperty("cpu0-fast-sample");
     removeProperty("cpu1-fast-sample");
+    removeProperty("cpu0-top-source");
+    removeProperty("cpu1-top-source");
     selectPolicy(0, true);
     polls = 0;
     adcReady = false;

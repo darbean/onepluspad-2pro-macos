@@ -1149,6 +1149,8 @@ int main()
     testMemorySteps();
     registered_callbacks::testPolicyTransitions();
     registered_callbacks::testRegisteredQuantum();
+    registered_callbacks::testCommittedTopSources();
+    registered_callbacks::testIndependentTopSlots();
     registered_callbacks::testUnregister(false);
     registered_callbacks::testUnregister(true);
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
