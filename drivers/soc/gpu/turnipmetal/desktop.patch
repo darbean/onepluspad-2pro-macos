@@ -1,5 +1,5 @@
 diff --git a/backend/adreno.h b/backend/adreno.h
-index 45d0cc9..8c38315 100644
+index 45d0cc9..0e548d6 100644
 --- a/backend/adreno.h
 +++ b/backend/adreno.h
 @@ -8,6 +8,7 @@
@@ -42,7 +42,7 @@ index 45d0cc9..8c38315 100644
  // ---- recording
  
  // A command buffer with the heap bound, ready for vkCmd calls. When the GPU has no memory for it, what is recorded goes nowhere and
-@@ -89,6 +101,46 @@ ShaderLink link(ShaderCode *);
+@@ -89,6 +101,47 @@ ShaderLink link(ShaderCode *);
  VkCommandBuffer begin(Device *, VkCommandBufferLevel, const VkCommandBufferInheritanceInfo *);
  void recycle(Device *, VkCommandBuffer);               // once its submission is done or abandoned
  
@@ -69,6 +69,7 @@ index 45d0cc9..8c38315 100644
 +    uint32_t probeEnd;                               // exclusive draw index, zero for a single cut
 +    bool targeted;                                   // chosen from a repeated shape or its successor
 +    uint32_t single;                                 // DrawItem::Cut, zero keeps the original interval
++    std::vector<VkRect2D> windows;                     // emitted GMEM order, empty extent for unsupported geometry
 +    std::vector<uint8_t> kinds;
 +    std::vector<DrawWork> work;                        // one per logical run, empty work for flushes
 +
@@ -89,7 +90,7 @@ index 45d0cc9..8c38315 100644
  struct Dispatch {
      uint32_t threadsPerThreadgroup[3];
      uint32_t threadgroups[3];                          // or, when indirect is set, read from there
-@@ -217,6 +269,7 @@ constexpr uint32_t compactedSizeOffset = 48;           // in a structure, of the
+@@ -217,6 +270,7 @@ constexpr uint32_t compactedSizeOffset = 48;           // in a structure, of the
  
  struct Queue;
  Queue *makeQueue(Device *);
@@ -233,7 +234,7 @@ index 4ad5eab..b5b39f8 100644
  
  static Event *event(const GpuEventCreate &request) {
 diff --git a/backend/record.cc b/backend/record.cc
-index e014413..387b7e8 100644
+index e014413..22a143a 100644
 --- a/backend/record.cc
 +++ b/backend/record.cc
 @@ -2,6 +2,7 @@
@@ -244,7 +245,7 @@ index e014413..387b7e8 100644
  
  namespace adreno {
  
-@@ -36,6 +37,128 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
+@@ -36,6 +37,137 @@ VkCommandBuffer begin(Device *d, VkCommandBufferLevel level, const VkCommandBuff
      return commands;
  }
  
@@ -343,7 +344,14 @@ index e014413..387b7e8 100644
 +    cmd->phase_tiles = 0;
 +    cmd->phase_split = queries.split;
 +    cmd->phase_overflow = false;
++    // Mesa emits the tiles synchronously here, skipping invisible tiles and reversing alternate rows.
++    const bool paired = queries.sampleBlend && result.probeEnd;
++    if (paired)
++        cmd->phase_windows = {&result.windows, [](void *data, VkRect2D window) {
++            static_cast<std::vector<VkRect2D> *>(data)->push_back(window);
++        }};
 +    vkCmdEndRendering(commands);
++    if (paired) cmd->phase_windows = {};
 +    cmd->phase_pool = VK_NULL_HANDLE;
 +    result.mode = cmd->last_render_mode;
 +    result.reason = cmd->last_render_reason;
@@ -359,6 +367,8 @@ index e014413..387b7e8 100644
 +    result.count = cmd->phase_next - queries.first;
 +    result.tiles = cmd->phase_tiles;
 +    result.overflow = cmd->phase_overflow;
++    if (paired && (!cmd->phase_runs || result.overflow || result.windows.size() != result.tiles))
++        result.windows.clear();
 +    if (!cmd->phase_runs) {
 +        result.kinds.clear();
 +        result.work.clear();
@@ -741,10 +751,10 @@ index 2b9dea1..44ae578 100644
      readArguments();
 diff --git a/driver/FrameTrace.h b/driver/FrameTrace.h
 new file mode 100644
-index 0000000..c3d9280
+index 0000000..a921f48
 --- /dev/null
 +++ b/driver/FrameTrace.h
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include "../backend/draw_trace.h"
@@ -775,7 +785,7 @@ index 0000000..c3d9280
 +        return {blendTicks, groups <= blendLimit ? groups : 0u};
 +    }
 +
-+    static constexpr auto ignoreTile = [](uint32_t, uint64_t, uint64_t, uint64_t) {};
++    static constexpr auto ignoreTile = [](uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {};
 +
 +    template <typename Visit = decltype(ignoreTile)>
 +    bool decode(uint64_t begin, uint64_t end, const uint64_t *marks, uint32_t count, uint32_t tiles, bool detailed,
@@ -800,13 +810,14 @@ index 0000000..c3d9280
 +                body += marks[j] - marks[i];
 +                tileEnd += marks[j + 1] - marks[j];
 +            }
++            auto runMark = [&](uint32_t t, size_t i) { return 2 + i + t * step + (i > split ? extra : 0); };
 +            for (uint32_t i = 0; i < kinds.size(); ++i) {
 +                const auto k = kinds[i];
 +                entries += k == 8;
 +                uint64_t sum = 0, peak = 0;
 +                uint32_t tile = 0;
 +                for (uint32_t t = 0; t < tiles; ++t) {
-+                    const auto j = 2 + i + t * step + (i > split ? extra : 0);
++                    const auto j = runMark(t, i);
 +                    const uint64_t ticks = marks[j + 1 + (i == split ? extra : 0)] - marks[j];
 +                    if (i == split) {
 +                        const uint64_t before = marks[j + 1] - marks[j];
@@ -814,7 +825,15 @@ index 0000000..c3d9280
 +                        if (paired) {
 +                            const uint64_t inside = marks[j + 2] - marks[j + 1];
 +                            middle += inside;
-+                            visit(t, before, inside, ticks - before - inside);
++                            // Later runs have not yet contributed to run[]. Read both sides from the validated tile.
++                            uint64_t left = 0, right = 0;
++                            for (size_t r = 0; r < kinds.size(); ++r) {
++                                if (r == split || kinds[r] != texturedBlend) continue;
++                                const auto pos = runMark(t, r);
++                                (r < split ? left : right) += marks[pos + 1] - marks[pos];
++                            }
++                            const uint64_t tileBody = marks[runMark(t, kinds.size())] - marks[1 + t * step];
++                            visit(t, before, inside, ticks - before - inside, tileBody, left, right);
 +                        }
 +                    }
 +                    sum += ticks;
@@ -1212,10 +1231,10 @@ index 2686f60..36b7471 100644
      std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;        // and the units that did
      std::vector<AdrenoResidencySet *> _residencySets;
 diff --git a/driver/Recording.mm b/driver/Recording.mm
-index e3c245e..a0f26bc 100644
+index e3c245e..1c7c039 100644
 --- a/driver/Recording.mm
 +++ b/driver/Recording.mm
-@@ -4,13 +4,319 @@
+@@ -4,13 +4,324 @@
  #import "MeshDraws.h"
  
  #include <algorithm>
@@ -1375,14 +1394,19 @@ index e3c245e..a0f26bc 100644
 +            const auto *target = r.targeted && !probeItems.empty() ? &probeItems[r.probeAfter] : nullptr;
 +            const PipelineTrace probe{target ? target->pipeline : 0};
 +            const uint32_t vkFormat = target ? target->vkFormat : 0;
-+            // Tile numbers are execution ordinals. All marks have been checked before the first callback.
-+            auto logTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix) {
-+                if (probeItems.empty()) return;
++            auto logTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix,
++                               uint64_t body, uint64_t beforeBlend, uint64_t afterBlend) {
++                if (probeItems.empty() || r.windows.size() != r.tiles) return;
++                const auto &window = r.windows[tile];
 +                os_log_debug(frameLog(), "ErhaiTile q=%{public}llu last=%{public}llu index=%{public}u submit=%{public}llu "
 +                             "n=%{public}u probe=%{public}u tile=%{public}u prefix=%{public}llu middle=%{public}llu suffix=%{public}llu "
-+                             "pipe=%{public}llu rated=%{public}u tenBitColors=%{public}u vkFormat=%{public}u",
++                             "pipe=%{public}llu rated=%{public}u tenBitColors=%{public}u vkFormat=%{public}u "
++                             "x=%{public}d y=%{public}d w=%{public}u h=%{public}u "
++                             "body=%{public}llu beforeBlend=%{public}llu afterBlend=%{public}llu",
 +                             identity, _value, _batchIndex, _submitStart, ordinal, r.probeRun, tile, prefix, middle, suffix,
-+                             probe.pipe, probe.rated(), probe.tenBitColors(), vkFormat);
++                             probe.pipe, probe.rated(), probe.tenBitColors(), vkFormat,
++                             window.offset.x, window.offset.y, window.extent.width, window.extent.height,
++                             body, beforeBlend, afterBlend);
 +            };
 +            const bool valid = r.mode && r.count && !r.overflow &&
 +                vkGetQueryPoolResults(device->_gpu->handle, _phases.pool, r.first, r.count, r.count * sizeof(uint64_t),
@@ -1536,7 +1560,7 @@ index e3c245e..a0f26bc 100644
  Recording::~Recording() = default;
  
  VkCommandBuffer Recording::commands() {
-@@ -118,14 +424,18 @@
+@@ -118,14 +429,18 @@
  Recording::Times Recording::finish(bool ran) {
      const uint64_t now = mach_absolute_time();
      Times times = {now, now};
@@ -1859,10 +1883,10 @@ index 4559ac7..fcda6be 100644
          if (one->tail.pass) owner = one.get();
 diff --git a/mesa/0068-tu-Trace-sampled-desktop-passes.patch b/mesa/0068-tu-Trace-sampled-desktop-passes.patch
 new file mode 100644
-index 0000000..8bc14aa
+index 0000000..632bce6
 --- /dev/null
 +++ b/mesa/0068-tu-Trace-sampled-desktop-passes.patch
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,424 @@
 +Subject: [PATCH] tu: record sampled compositor timings and depth state
 +
 +Origin: darbean/onepluspad-2pro-macos 30875835b7523f657fd5e7ccc479282e033d0132
@@ -1873,7 +1897,22 @@ index 0000000..8bc14aa
 +diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 +--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 ++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-+@@ -3260,6 +3260,15 @@
++@@ -1874,6 +1874,14 @@
++    const uint32_t y2 =
++       MIN2(y1 + tiling->tile0.height * tile->gmem_extent.height,
++            MAX_VIEWPORT_SIZE);
+++
+++   /* Keep execution order even when a scaled tile has no comparable window. */
+++   if (cmd->phase_pool && cmd->phase_runs && cmd->phase_windows.add) {
+++      VkRect2D window = {};
+++      if (!cmd->state.pass->has_fdm && !fdm_offsets && !bin_is_scaled && !bin_scale_en && x1 < x2 && y1 < y2)
+++         window = {{(int32_t) x1, (int32_t) y1}, {x2 - x1, y2 - y1}};
+++      cmd->phase_windows.add(cmd->phase_windows.data, window);
+++   }
++ 
++    if (bin_scale_en) {
++       if (CHIP >= A8XX) {
++@@ -3260,6 +3268,15 @@
 + tu_trace_end_render_pass(struct tu_cmd_buffer *cmd, bool gmem,
 +                          struct tu_bin_layout_data *bin_info)
 + {
@@ -1889,7 +1928,7 @@ index 0000000..8bc14aa
 +    if (!u_trace_enabled(&cmd->device->trace_context))
 +       return;
 + 
-+@@ -4058,6 +4067,84 @@
++@@ -4058,6 +4075,84 @@
 +    tu_cs_emit_qw(cs, attachments | BINDLESS_DESCRIPTOR_64B);
 + }
 + 
@@ -1974,7 +2013,7 @@ index 0000000..8bc14aa
 + template <chip CHIP>
 + static void
 + tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-+@@ -4067,6 +4154,8 @@
++@@ -4067,6 +4162,8 @@
 +                 const struct tu_vsc_config *vsc,
 +                 uint64_t attachments)
 + {
@@ -1983,7 +2022,7 @@ index 0000000..8bc14aa
 +    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
 +    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
 +    tu_lrz_before_tile<CHIP>(cmd, &cmd->cs);
-+@@ -4089,9 +4178,16 @@
++@@ -4089,9 +4186,16 @@
 +    if (cmd->state.prim_generated_query_running_before_rp)
 +       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 + 
@@ -2001,7 +2040,7 @@ index 0000000..8bc14aa
 + 
 +    if (cmd->state.prim_generated_query_running_before_rp)
 +       tu_emit_event_write<CHIP>(cmd, cs, FD_START_PRIMITIVE_CTRS);
-+@@ -4128,6 +4224,8 @@
++@@ -4128,6 +4232,8 @@
 +    tu_cs_sanity_check(cs);
 + 
 +    trace_end_draw_ib_gmem(&cmd->trace, &cmd->cs);
@@ -2010,7 +2049,7 @@ index 0000000..8bc14aa
 + }
 + 
 + template <chip CHIP>
-+@@ -4340,6 +4438,9 @@
++@@ -4340,6 +4446,9 @@
 +       cmd->state.pass_blocks.count ? tu_describe_attachments<CHIP>(cmd, true) : 0;
 + 
 +    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
@@ -2020,7 +2059,7 @@ index 0000000..8bc14aa
 + 
 + #ifdef HAVE_PERFETTO
 +    const unsigned views = tu_fdm_num_layers(cmd);
-+@@ -4407,6 +4508,8 @@
++@@ -4407,6 +4516,8 @@
 +       }
 +    }
 + 
@@ -2029,7 +2068,7 @@ index 0000000..8bc14aa
 +    tu6_tile_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
 + 
 +    /* Outside of renderpasses we assume all draw states are disabled. We do
-+@@ -4457,6 +4560,8 @@
++@@ -4457,6 +4568,8 @@
 +    tu_trace_start_render_pass(cmd);
 + 
 +    tu6_sysmem_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx);
@@ -2038,7 +2077,7 @@ index 0000000..8bc14aa
 + 
 +    if (cmd->state.pass_blocks.count) {
 +       const struct tu_framebuffer *fb = cmd->state.framebuffer;
-+@@ -4473,6 +4578,8 @@
++@@ -4473,6 +4586,8 @@
 + 
 +    trace_end_draw_ib_sysmem(&cmd->trace, &cmd->cs);
 + 
@@ -2047,7 +2086,7 @@ index 0000000..8bc14aa
 +    tu6_sysmem_render_end<CHIP>(cmd, &cmd->cs, rp_ctx);
 + 
 +    /* Outside of renderpasses we assume all draw states are disabled. */
-+@@ -4507,6 +4614,8 @@
++@@ -4507,6 +4622,8 @@
 + 
 + static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
 + {
@@ -2056,7 +2095,7 @@ index 0000000..8bc14aa
 +    /* discard draw_cs and draw_epilogue_cs entries now that the tiles are
 +       rendered */
 +    tu_cs_discard_entries(&cmd_buffer->draw_cs);
-+@@ -4831,6 +4940,8 @@
++@@ -4831,6 +4948,8 @@
 +                       const VkCommandBufferBeginInfo *pBeginInfo)
 + {
 +    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
@@ -2065,7 +2104,7 @@ index 0000000..8bc14aa
 +    VkResult result = tu_cmd_buffer_begin(cmd_buffer, pBeginInfo);
 +    if (result != VK_SUCCESS)
 +       return result;
-+@@ -6925,6 +7036,23 @@
++@@ -6925,6 +7044,23 @@
 +          if (result != VK_SUCCESS) {
 +             vk_command_buffer_set_error(&cmd->vk, result);
 +             break;
@@ -2089,7 +2128,7 @@ index 0000000..8bc14aa
 +          }
 + 
 +          result = tu_cs_add_entries(&cmd->draw_epilogue_cs,
-+@@ -9165,6 +9293,19 @@
++@@ -9165,6 +9301,19 @@
 +    tu_cond_exec_end(cs);
 + }
 + 
@@ -2109,7 +2148,7 @@ index 0000000..8bc14aa
 + template <chip CHIP>
 + static VkResult
 + tu6_draw_common(struct tu_cmd_buffer *cmd,
-+@@ -9230,12 +9371,29 @@
++@@ -9230,12 +9379,29 @@
 +    const bool reads_attachments =
 +       cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
 +    /* Overlapping primitives take turns only with others in raster order. */
@@ -2140,7 +2179,7 @@ index 0000000..8bc14aa
 + 
 +    if (reads_attachments)
 +       tu_flush_attachments_for_sysmem_read<CHIP>(cmd, cs);
-+@@ -9277,8 +9435,10 @@
++@@ -9277,8 +9443,10 @@
 + 
 +    /* Early exit if there is nothing to emit, saves CPU cycles */
 +    uint32_t dirty = cmd->state.dirty;
@@ -2152,7 +2191,7 @@ index 0000000..8bc14aa
 + 
 +    struct tu_tess_params *tess_params = &cmd->state.tess_params;
 +    if ((dirty & TU_CMD_DIRTY_TESS_PARAMS) ||
-+@@ -9355,6 +9515,8 @@
++@@ -9355,6 +9523,8 @@
 +       tu6_emit_lrz<CHIP>(cmd, &cs);
 +       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
 +    }
@@ -2192,7 +2231,7 @@ index 0000000..8bc14aa
 + struct tu_cmd_buffer
 + {
 +    struct vk_command_buffer vk;
-+@@ -743,6 +764,17 @@
++@@ -743,6 +764,21 @@
 +    struct tu_device *device;
 + 
 +    struct u_trace_iterator trace_renderpass_start;
@@ -2202,6 +2241,10 @@ index 0000000..8bc14aa
 ++   const char *last_lrz_reason, *last_lrz_write_reason;
 ++   VkQueryPool phase_pool;
 ++   uint32_t phase_next, phase_tiles;
+++   struct {
+++      void *data;
+++      void (*add)(void *, VkRect2D);
+++   } phase_windows;
 ++   bool phase_split, phase_overflow;
 ++   struct tu_draw_trace *draw_trace;
 ++   uint32_t draw_limit, draw_tag, phase_runs;
@@ -2285,7 +2328,7 @@ index 3af04bb..6edc0c1 100644
  0067-nir-copy_prop_vars-Skip-unrelated-arrays-at-barriers.patch
 +0068-tu-Trace-sampled-desktop-passes.patch
 diff --git a/tests/backend/backend_test.cpp b/tests/backend/backend_test.cpp
-index 9457c10..c90c3bf 100644
+index 9457c10..3371d21 100644
 --- a/tests/backend/backend_test.cpp
 +++ b/tests/backend/backend_test.cpp
 @@ -171,10 +171,12 @@ static shader::SamplerState linear(float lodMax) {
@@ -2312,7 +2355,7 @@ index 9457c10..c90c3bf 100644
      VkCommandBuffer first = commands();
      CHECK(run(queue, first));
      recycle(device, first);
-@@ -1222,6 +1228,357 @@ static std::set<std::string> about(char letter, const std::string &seen) {
+@@ -1222,6 +1228,372 @@ static std::set<std::string> about(char letter, const std::string &seen) {
  
  constexpr uint64_t tileMemory = TU_DEBUG_GMEM, exactly = TU_DEBUG_GMEM | TU_DEBUG_UNALIGNED_STORE, noTileMemory = TU_DEBUG_SYSMEM;
  
@@ -2468,7 +2511,7 @@ index 9457c10..c90c3bf 100644
 +        const unsigned length = input == NoneGiven ? 0 : input == Short ? n - 1 : n;
 +        const auto r = finishRendering(buffer, {pool, 1, true, flush ? UINT32_MAX : 1u, flush}, {items, length});
 +        CHECK(r.targeted == (input == Matching || input == Aggregate || flush || input == Interior));
-+        CHECK(!r.single);
++        CHECK(!r.single && r.windows.empty());
 +        if (r.targeted) CHECK(r.probeAfter == 1);
 +        CHECK(r.probeEnd == (input == Interior ? 3u : 0u));
 +        CHECK(r.validProbe(paired ? 4 : 3));
@@ -2571,7 +2614,22 @@ index 9457c10..c90c3bf 100644
 +        const auto r = finishRendering(buffer, {pool, 1, true, UINT32_MAX, true}, items);
 +        CHECK(r.targeted && !r.probeRun && r.validProbe(5) && r.tiles == tiles && !r.overflow);
 +        CHECK(r.kinds.size() == 1 && r.kinds[0] == 6 && r.work.size() == 1 && r.work[0].draws == 5);
-+        CHECK(r.count == 1 + 6 * tiles);
++        CHECK(r.count == 1 + 6 * tiles && r.windows.size() == tiles);
++        uint64_t covered = 0;
++        for (size_t i = 0; i < r.windows.size(); ++i) {
++            const auto &w = r.windows[i];
++            const uint32_t x = uint32_t(w.offset.x), y = uint32_t(w.offset.y);
++            CHECK(x < 1024 && y < 1024 && w.extent.width && w.extent.height);
++            if (!i) CHECK(!x && !y);
++            covered += uint64_t(std::min(1024u - x, w.extent.width)) * std::min(1024u - y, w.extent.height);
++            for (size_t j = 0; j < i; ++j) {
++                const auto &a = r.windows[j];
++                const uint32_t u = uint32_t(a.offset.x), v = uint32_t(a.offset.y);
++                CHECK(u + a.extent.width <= x || x + w.extent.width <= u ||
++                      v + a.extent.height <= y || y + w.extent.height <= v);
++            }
++        }
++        CHECK(covered == 1024 * 1024);
 +        if (!r.single) CHECK(r.probeAfter == 1 && r.probeEnd == 3);
 +        else if (r.single == DrawItem::Cut::inside) CHECK(r.probeAfter == 1 || r.probeAfter == 2);
 +        else CHECK(r.single == DrawItem::Cut::following && r.probeAfter == 3);
@@ -2617,7 +2675,7 @@ index 9457c10..c90c3bf 100644
 +                draw(buffer, pipeline, {1024, 1024});
 +                const auto traced = finishRendering(buffer, {pool, 1, split});
 +                CHECK(traced.first == 1 && traced.tiles == tiles && traced.count == std::min(expected, capacity - 1));
-+                CHECK(traced.overflow == (capacity == expected));
++                CHECK(traced.overflow == (capacity == expected) && traced.windows.empty());
 +                beginPass(buffer, target, {{0, 0}, {1024, 1024}});
 +                draw(buffer, pipeline, {1024, 1024});
 +                vkCmdEndRendering(buffer);
@@ -2670,7 +2728,7 @@ index 9457c10..c90c3bf 100644
  // The commands for two pictures are those for one that has both, but for the addresses.
  static void depthAndStencilMayBeTwoPictures(Queue *queue) {
      constexpr VkFormat D32 = VK_FORMAT_D32_SFLOAT, S8 = VK_FORMAT_S8_UINT, D32S8 = VK_FORMAT_D32_SFLOAT_S8_UINT;
-@@ -2119,6 +2476,8 @@ int main(int, char **arguments) {
+@@ -2119,6 +2491,8 @@ int main(int, char **arguments) {
      memorylessMemoryGetsItsPagesOnce(queue);
      aBarrierForVertexFunctionsLeavesTileMemory(queue);
      onlyTilesOfTheRenderAreaAreDrawn(queue);
@@ -2735,7 +2793,7 @@ index 56789c7..0a7595e 100644
      layout.push_constant_size = pushConstantBytes;
  
 diff --git a/tests/hazards.cpp b/tests/hazards.cpp
-index 702e71f..4695e4e 100644
+index 702e71f..431e759 100644
 --- a/tests/hazards.cpp
 +++ b/tests/hazards.cpp
 @@ -1,5 +1,6 @@
@@ -2745,7 +2803,7 @@ index 702e71f..4695e4e 100644
  #include "../driver/Hazards.h"
  
  #include <cstdio>
-@@ -197,9 +198,363 @@ void tablesOfBothKinds() {
+@@ -197,9 +198,382 @@ void tablesOfBothKinds() {
      }
  }
  
@@ -2801,8 +2859,10 @@ index 702e71f..4695e4e 100644
 +    // Probe the last run. Distinct durations expose swapped tiles and swapped boundaries.
 +    uint64_t paired[] = {0, 1, 2, 11, 12, 13, 15, 18, 19, 20, 21, 22, 23, 27, 32, 38, 39};
 +    unsigned emitted = 0;
-+    auto checkTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix) {
++    auto checkTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix,
++                         uint64_t body, uint64_t before, uint64_t after) {
 +        if (tile != emitted || prefix != 3 * tile + 1 || middle != 3 * tile + 2 || suffix != 3 * tile + 3) failures++;
++        if (body != 17 + tile || before != (tile ? 1u : 9u) || after) failures++;
 +        ++emitted;
 +    };
 +    if (!p.decode(0, 39, paired, 17, 2, true, repeated, 2, true, checkTile) ||
@@ -2811,6 +2871,23 @@ index 702e71f..4695e4e 100644
 +    if (p.decode(0, 39, paired, 17, 2, true, repeated, 2, true, checkTile) ||
 +        !p.decode(0, 29, later, 15, 2, true, repeated, 2, false, checkTile) ||
 +        !p.decode(7, 40, marks, 2, 2, false, {}, UINT32_MAX, false, checkTile) || emitted != 2) failures++;
++    emitted = 0;
++    auto firstTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix,
++                         uint64_t body, uint64_t before, uint64_t after) {
++        if (tile != emitted || body != (tile ? 9u : 16u) || before || after != 5 + tile) failures++;
++        if (tile && (prefix || middle || suffix != 1)) failures++;
++        ++emitted;
++    };
++    if (!p.decode(0, 29, inner, 17, 2, true, repeated, 0, true, firstTile) || emitted != 2) failures++;
++    const uint8_t surrounding[] = {6, 6, 6, 8, 6};
++    const uint64_t mixed[] = {0, 1, 2, 4, 7, 11, 16, 22, 29, 37, 39};
++    emitted = 0;
++    auto midTile = [&](uint32_t tile, uint64_t prefix, uint64_t middle, uint64_t suffix,
++                       uint64_t body, uint64_t before, uint64_t after) {
++        if (tile || prefix != 4 || middle != 5 || suffix != 6 || body != 36 || before != 5 || after != 8) failures++;
++        ++emitted;
++    };
++    if (!p.decode(0, 39, mixed, 11, 1, true, surrounding, 2, true, midTile) || emitted != 1 || p.run[6] != 28) failures++;
 +    DrawItem item = {};
 +    item.plane(10, 10, 1, 10);
 +    item.plane(7, 20, 2, 20);
